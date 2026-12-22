@@ -3,6 +3,7 @@
 
   patches.py apply SRC       apply every patch; stops if one does not fit
   patches.py stamp SRC OUT   run after the earlier build output was restored
+  patches.py sources         list the patched files that ninja can compile on their own
 
 Sources are downloaded again in every round and all get one fixed date, so ninja would not notice an edited
 file. The build output therefore carries a manifest of the patched files (content hash and date). A file whose
@@ -32,8 +33,12 @@ def apply(src):
 def patched_files():
     files = set()
     for sub, patch in patches():
-        out = subprocess.run(["git", "apply", "--numstat", "-z", patch], cwd=ROOT, check=True, capture_output=True, text=True).stdout
-        files.update(os.path.join(sub, line.split("\t")[2]) for line in out.split("\0") if line)
+        # Not from inside our own repository: there git silently skips paths outside the current folder.
+        out = subprocess.run(["git", "apply", "--numstat", "-z", patch], cwd="/", check=True, capture_output=True, text=True).stdout
+        names = [os.path.join(sub, line.split("\t")[2]) for line in out.split("\0") if line]
+        if not names:
+            sys.exit(f"no files found in {patch}")
+        files.update(names)
     return files
 
 
@@ -73,5 +78,9 @@ def stamp(src, out):
         json.dump({"version": version, "files": files}, f, indent=1)
 
 
+def sources():
+    print("\n".join(sorted(f for f in patched_files() if f.endswith((".cc", ".mm", ".c", ".m")))))
+
+
 if __name__ == "__main__":
-    {"apply": apply, "stamp": stamp}[sys.argv[1]](*sys.argv[2:])
+    {"apply": apply, "stamp": stamp, "sources": sources}[sys.argv[1]](*sys.argv[2:])

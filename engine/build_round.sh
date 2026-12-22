@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One round of the engine build on a GitHub Mac. Steps: prepare | sync | restore | build | pack
+# One round of the engine build on a GitHub Mac. Steps: prepare | sync | restore | check | build | pack
 set -euo pipefail
 export LC_ALL=en_US.UTF-8 DEPOT_TOOLS_METRICS=0 DEPOT_TOOLS_UPDATE=0
 ROOT="${GITHUB_WORKSPACE:?}"; WORK="${RUNNER_TEMP:?}/engine"; SRC="$WORK/src"; OUT="$SRC/out/ios"
@@ -56,13 +56,38 @@ check_actool() {
     -P "$d/partial.plist" -o "$d/Assets.car" "$d/Assets.xcassets"
   ls -l "$d/Assets.car"
 }
-build() {
+configure() {
   cd "$SRC"
   cmp -s "$ROOT/engine/args.gn" "$OUT/args.gn" || cp "$ROOT/engine/args.gn" "$OUT/args.gn"
   gn gen out/ios
-  local n=third_party/ninja/ninja; [ -x "$n" ] || n=ninja
+  n=third_party/ninja/ninja; [ -x "$n" ] || n=ninja
+}
+# Compiles the files our patches touch, so a mistake in a patch shows up within minutes.
+check_patched() {
+  local goals
+  # Every object made from these files, for the phone and for the build tools on the Mac.
+  goals="$("$n" -C out/ios -t query $(python3 "$ROOT/engine/patches.py" sources | sed 's|^|../../|') | awk '/^[^ ]/{o=0} /^  outputs:/{o=1;next} o{print $1}' | grep '\.o$' | grep -v unittests | sort -u)"
+  echo "$goals"
+  "$n" -C out/ios -k 0 $goals > "$WORK/patched.log" 2>&1 || { grep -n -A25 '^FAILED' "$WORK/patched.log" | cut -c1-600 | head -200; exit 1; }
+  tail -1 "$WORK/patched.log" | cut -c1-200
+}
+check() {
+  local n; configure
+  local sdk; for sdk in iphoneos iphonesimulator; do
+    xcrun --sdk $sdk clang++ -fobjc-arc -arch arm64 $([ $sdk = iphoneos ] && echo -miphoneos-version-min=26.0 || echo -mios-simulator-version-min=26.0) \
+      -framework Foundation -framework QuartzCore "$ROOT/engine/check/layers.mm" -o "$WORK/layers-$sdk" && echo "links: $sdk"
+  done
+  local id; id="$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(x["udid"] for k in sorted(d, reverse=True) if "iOS" in k for x in d[k] if "iPhone" in x["name"]))')"
+  xcrun simctl boot "$id" && xcrun simctl bootstatus "$id" > /dev/null
+  xcrun simctl spawn "$id" "$WORK/layers-iphonesimulator" || echo "::warning::The layer check failed in the simulator"
+  xcrun simctl shutdown "$id" || true
+  check_patched
+}
+build() {
+  local n; configure
   echo "remaining: $("$n" -C out/ios -n "$GOAL" | tail -1 | cut -c1-120)"
   check_actool
+  check_patched
   # Everything written in Rust waits for these small generated files; stop within minutes if they cannot be made.
   "$n" -C out/ios gen/third_party/boringssl/raw_bssl_sys_bindings/bindgen.rs gen/build/rust/allocator/allocator_impls_ffi_generator/bindings.rs | tail -40 | cut -c1-1500
   # GitHub kills the job at 360 minutes; leave room to compress and upload.

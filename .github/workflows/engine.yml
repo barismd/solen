@@ -13,8 +13,8 @@ permissions:
   actions: read
 concurrency: { group: engine, cancel-in-progress: false }
 env:
-  TARGET: ${{ inputs.target }}
-  MINUTES: ${{ inputs.minutes }}
+  SOLEN_TARGET: ${{ inputs.target }}
+  SOLEN_MINUTES: ${{ inputs.minutes }}
 jobs:
   round1:
     runs-on: macos-26

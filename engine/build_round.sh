@@ -3,7 +3,9 @@
 set -euo pipefail
 export LC_ALL=en_US.UTF-8 DEPOT_TOOLS_METRICS=0 DEPOT_TOOLS_UPDATE=0
 ROOT="${GITHUB_WORKSPACE:?}"; WORK="${RUNNER_TEMP:?}/engine"; SRC="$WORK/src"; OUT="$SRC/out/ios"
-VERSION="$(cat "$ROOT/engine/VERSION")"; TARGET="${TARGET:-content_shell}"
+VERSION="$(cat "$ROOT/engine/VERSION")"; GOAL="${SOLEN_TARGET:-content_shell}"
+# Chromium's scripts read the environment (run_bindgen.py refuses to run when TARGET is set), so ours carry a prefix.
+unset TARGET
 export PATH="$WORK/depot_tools:$PATH"
 mkdir -p "$WORK"
 
@@ -57,11 +59,13 @@ build() {
   cmp -s "$ROOT/engine/args.gn" "$OUT/args.gn" || cp "$ROOT/engine/args.gn" "$OUT/args.gn"
   gn gen out/ios
   local n=third_party/ninja/ninja; [ -x "$n" ] || n=ninja
-  echo "remaining: $("$n" -C out/ios -n "$TARGET" | tail -1 | cut -c1-120)"
+  echo "remaining: $("$n" -C out/ios -n "$GOAL" | tail -1 | cut -c1-120)"
   check_actool
+  # Everything written in Rust waits for these small generated files; stop within minutes if they cannot be made.
+  "$n" -C out/ios gen/third_party/boringssl/raw_bssl_sys_bindings/bindgen.rs gen/build/rust/allocator/allocator_impls_ffi_generator/bindings.rs | tail -40 | cut -c1-1500
   # GitHub kills the job at 360 minutes; leave room to compress and upload.
-  local deadline=$(( $(cat "$WORK/started") + ${MINUTES:-315} * 60 )) code=0
-  NINJA_STATUS='[%f/%t %es] ' python3 "$ROOT/engine/ninja_timed.py" "$deadline" "$n" -C out/ios -k 50 "$TARGET" > "$WORK/ninja.log" 2>&1 &
+  local deadline=$(( $(cat "$WORK/started") + ${SOLEN_MINUTES:-315} * 60 )) code=0
+  NINJA_STATUS='[%f/%t %es] ' python3 "$ROOT/engine/ninja_timed.py" "$deadline" "$n" -C out/ios -k 50 "$GOAL" > "$WORK/ninja.log" 2>&1 &
   local pid=$!
   while kill -0 "$pid" 2>/dev/null; do sleep 60; tail -1 "$WORK/ninja.log" | cut -c1-160; done
   wait "$pid" || code=$?

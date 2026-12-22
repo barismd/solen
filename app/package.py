@@ -14,7 +14,7 @@ DROP = {"content_shell", "Extensions", "net", "Ahem.ttf", "ChromiumAATTest.ttf"}
 ENTITLEMENTS = {"com.apple.developer.kernel.increased-memory-limit": True, "get-task-allow": True}
 START_PAGE = "https://example.com/"
 SYSTEM = {
-    "/usr/lib/libSystem.B.dylib": "getenv snprintf dprintf rename open dup2 close usleep read sysctlbyname os_proc_available_memory clock_gettime_nsec_np pthread_create strstr memset bzero memcpy __stack_chk_fail __stack_chk_guard _dyld_image_count _dyld_get_image_header _dyld_get_image_name",
+    "/usr/lib/libSystem.B.dylib": "getenv snprintf dprintf rename open dup2 close usleep read sysctlbyname os_proc_available_memory clock_gettime_nsec_np pthread_create strstr strlen strncmp memset bzero memcpy __stack_chk_fail __stack_chk_guard _dyld_image_count _dyld_get_image_header _dyld_get_image_name",
     "/usr/lib/libobjc.A.dylib": "objc_msgSend sel_registerName",
     "/System/Library/Frameworks/Foundation.framework/Foundation": "NSSetUncaughtExceptionHandler",
     "/System/Library/Frameworks/Metal.framework/Metal": "MTLCreateSystemDefaultDevice",
@@ -36,6 +36,8 @@ def main(source, ipa):
         # Always copies: the build may hard-link these files to its own sources.
         for n in KEEP: (shutil.copytree if (source / n).is_dir() else shutil.copyfile)(source / n, app / n)
         folder = app / f"Frameworks/{FW}.framework"; engine = folder / FW
+        # An unpatched engine stops before main(), without a log. This text comes from engine/patches/src/0002.
+        assert b"--wasm-max-mem-pages=8192" in engine.read_bytes(), "this engine was built without our patches"
         assert f"(from {UNUSED})" not in run(LLVM / "llvm-nm", "-m", "-u", engine), f"{UNUSED} is needed after all"
         shutil.rmtree(app / f"Frameworks/{UNUSED}.framework"); macho.make_optional(engine, UNUSED)
         run(LLVM / "llvm-strip", "-x", "-S", "-D", engine)
@@ -46,14 +48,14 @@ def main(source, ipa):
         usage = {k: v.replace("content_shell", "Solen") for k, v in p.items() if k.endswith("UsageDescription") and not k.startswith("NFC")}
         orientations = {k: v for k, v in p.items() if k.startswith(("UISupportedInterfaceOrientations", "CADisable", "NSAppTransport"))}
         info = base | usage | orientations | dict(CFBundleExecutable="Solen", CFBundleName="Solen", CFBundleDisplayName="Solen", CFBundleIdentifier=BID, CFBundlePackageType="APPL",
-            LSRequiresIPhoneOS=True, UILaunchScreen={}, UIBackgroundModes=["audio"], UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True, UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False),
-            CFBundleURLTypes=[dict(CFBundleURLName=BID, CFBundleTypeRole="Viewer", CFBundleURLSchemes=["solen"])])
+            LSRequiresIPhoneOS=True, UILaunchScreen={}, UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True, UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False))
         assert not info["CFBundleExecutable"].endswith("Runner")  # PartitionAlloc treats that name as a test and takes V8's address range.
         for path, x in ((app, info), (folder, base | dict(CFBundleExecutable=FW, CFBundleName=FW, CFBundleIdentifier=BID + ".engine", CFBundlePackageType="FMWK"))):
             (path / "Info.plist").write_bytes(plistlib.dumps(x, fmt=plistlib.FMT_BINARY))
         macho.sign(engine, BID + ".engine", folder / "Info.plist", executable=False)
         macho.sign(app / "Solen", BID, app / "Info.plist", ENTITLEMENTS)
         for f in (engine, app / "Solen"): macho.check(f)
+        assert not list(app.rglob("*.appex"))
         with zipfile.ZipFile(ipa, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
             for f in sorted(app.rglob("*")):
                 if not f.is_file(): continue

@@ -11,7 +11,7 @@ extern int ContentAppMain(int argc, const char **argv);
 char *getenv(const char *); int snprintf(char *, size_t, const char *, ...); int dprintf(int, const char *, ...);
 int rename(const char *, const char *); int open(const char *, int, ...); int dup2(int, int); int close(int); int usleep(unsigned); long read(int, void *, size_t);
 int sysctlbyname(const char *, void *, size_t *, void *, size_t); size_t os_proc_available_memory(void); uint64_t clock_gettime_nsec_np(int);
-int pthread_create(void **, const void *, void *(*)(void *), void *); size_t strlen(const char *); char *strstr(const char *, const char *);
+int pthread_create(void **, const void *, void *(*)(void *), void *); size_t strlen(const char *); char *strstr(const char *, const char *); int strncmp(const char *, const char *, size_t);
 uint32_t _dyld_image_count(void); const Header *_dyld_get_image_header(uint32_t); const char *_dyld_get_image_name(uint32_t);
 void NSSetUncaughtExceptionHandler(void (*)(void *)); void *objc_msgSend(void *, void *, ...); void *sel_registerName(const char *);
 void *MTLCreateSystemDefaultDevice(void);
@@ -53,6 +53,24 @@ static void describe(void) {
   }
   LOG("Metal device: %s\n", MTLCreateSystemDefaultDevice() ? "yes" : "NO");
 }
+// The engine keeps only the last copy of a repeated switch, so these lists are joined with ours instead.
+static bool join(const char **args, const char *line) {
+  static char joined[2][4096];
+  static const char *const names[] = {"--disable-features=", "--js-flags="};
+  for (int k = 0; k < 2; k++) {
+    size_t length = strlen(names[k]);
+    if (strncmp(line, names[k], length)) continue;
+    for (int i = 1; args[i]; i++) {
+      if (strncmp(args[i], names[k], length)) continue;
+      size_t used = strlen(args[i]);
+      if (args[i] != joined[k]) snprintf(joined[k], sizeof joined[k], "%s", args[i]);
+      snprintf(joined[k] + used, sizeof joined[k] - used, ",%s", line + length);
+      args[i] = joined[k];
+      return true;
+    }
+  }
+  return false;
+}
 int main(int argc, char **argv) {
   static const char *args[64] = {
     "Solen", "--single-process", "--enable-logging=stderr", "--vmodule=gpu_init=1",
@@ -61,6 +79,7 @@ int main(int argc, char **argv) {
   };
   static char home[1024], path[1100], old[1100], extra[4096];
   int n = 0;
+  if (argc > 0) args[0] = argv[0];
   while (args[n]) n++;
   snprintf(home, sizeof home, "%s/Documents", getenv("HOME") ? getenv("HOME") : "");
   snprintf(path, sizeof path, "%s/solen-log.txt", home); snprintf(old, sizeof old, "%s/solen-log-previous.txt", home);
@@ -78,7 +97,7 @@ int main(int argc, char **argv) {
     long start = i;
     while (i < size && extra[i] != '\n' && extra[i] != '\r') i++;
     extra[i] = 0;
-    if (i > start && extra[start] != '#') { args[n++] = extra + start; address |= extra[start] != '-'; }
+    if (i > start && extra[start] != '#' && !join(args, extra + start)) { args[n++] = extra + start; address |= extra[start] != '-'; }
   }
   if (!address) args[n++] = START_PAGE;
   for (int i = 1; i < n; i++) LOG("switch %s\n", args[i]);

@@ -1,0 +1,155 @@
+name: Engine
+# Builds the Chromium engine on GitHub's Macs. A job is limited to 6 hours, so the build is split into rounds;
+# each round hands its intermediate output to the next one.
+on:
+  workflow_dispatch:
+    inputs:
+      target: { description: "ninja target", default: content_shell, type: string }
+      minutes: { description: "Time limit per round (minutes since job start)", default: "315", type: string }
+      resume_run: { description: "Run ID to resume from (empty: start from scratch)", default: "", type: string }
+      resume_artifact: { description: "Name of the partial artifact in that run", default: partial-1, type: string }
+permissions:
+  contents: read
+  actions: read
+concurrency: { group: engine, cancel-in-progress: false }
+env:
+  TARGET: ${{ inputs.target }}
+  MINUTES: ${{ inputs.minutes }}
+jobs:
+  round1:
+    runs-on: macos-26
+    timeout-minutes: 360
+    outputs: { result: "${{ steps.build.outputs.result }}" }
+    steps:
+      - uses: actions/checkout@v5
+      - run: engine/build_round.sh prepare
+      - run: engine/build_round.sh sync
+      - if: inputs.resume_run != ''
+        uses: actions/download-artifact@v5
+        with: { name: "${{ inputs.resume_artifact }}", run-id: "${{ inputs.resume_run }}", github-token: "${{ github.token }}", path: "${{ runner.temp }}/engine/downloaded" }
+      - run: engine/build_round.sh restore
+      - id: build
+        run: engine/build_round.sh build
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.build.outcome == 'success'
+        with: { name: log-1, path: "${{ runner.temp }}/engine/ninja.log" }
+      - run: engine/build_round.sh pack
+      - uses: actions/upload-artifact@v4
+        with: { name: partial-1, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 5 }
+      - if: steps.build.outputs.result == 'failed'
+        run: echo "Build failed; see the log." && exit 1
+  round2:
+    runs-on: macos-26
+    timeout-minutes: 360
+    outputs: { result: "${{ steps.build.outputs.result }}" }
+    needs: round1
+    if: needs.round1.outputs.result == 'partial'
+    steps:
+      - uses: actions/checkout@v5
+      - run: engine/build_round.sh prepare
+      - run: engine/build_round.sh sync
+      - uses: actions/download-artifact@v5
+        with: { name: partial-1, path: "${{ runner.temp }}/engine/downloaded" }
+      - run: engine/build_round.sh restore
+      - id: build
+        run: engine/build_round.sh build
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.build.outcome == 'success'
+        with: { name: log-2, path: "${{ runner.temp }}/engine/ninja.log" }
+      - run: engine/build_round.sh pack
+      - uses: actions/upload-artifact@v4
+        with: { name: partial-2, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 5 }
+      - if: steps.build.outputs.result == 'failed'
+        run: echo "Build failed; see the log." && exit 1
+  round3:
+    runs-on: macos-26
+    timeout-minutes: 360
+    outputs: { result: "${{ steps.build.outputs.result }}" }
+    needs: round2
+    if: needs.round2.outputs.result == 'partial'
+    steps:
+      - uses: actions/checkout@v5
+      - run: engine/build_round.sh prepare
+      - run: engine/build_round.sh sync
+      - uses: actions/download-artifact@v5
+        with: { name: partial-2, path: "${{ runner.temp }}/engine/downloaded" }
+      - run: engine/build_round.sh restore
+      - id: build
+        run: engine/build_round.sh build
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.build.outcome == 'success'
+        with: { name: log-3, path: "${{ runner.temp }}/engine/ninja.log" }
+      - run: engine/build_round.sh pack
+      - uses: actions/upload-artifact@v4
+        with: { name: partial-3, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 5 }
+      - if: steps.build.outputs.result == 'failed'
+        run: echo "Build failed; see the log." && exit 1
+  round4:
+    runs-on: macos-26
+    timeout-minutes: 360
+    outputs: { result: "${{ steps.build.outputs.result }}" }
+    needs: round3
+    if: needs.round3.outputs.result == 'partial'
+    steps:
+      - uses: actions/checkout@v5
+      - run: engine/build_round.sh prepare
+      - run: engine/build_round.sh sync
+      - uses: actions/download-artifact@v5
+        with: { name: partial-3, path: "${{ runner.temp }}/engine/downloaded" }
+      - run: engine/build_round.sh restore
+      - id: build
+        run: engine/build_round.sh build
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.build.outcome == 'success'
+        with: { name: log-4, path: "${{ runner.temp }}/engine/ninja.log" }
+      - run: engine/build_round.sh pack
+      - uses: actions/upload-artifact@v4
+        with: { name: partial-4, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 5 }
+      - if: steps.build.outputs.result == 'failed'
+        run: echo "Build failed; see the log." && exit 1
+  round5:
+    runs-on: macos-26
+    timeout-minutes: 360
+    outputs: { result: "${{ steps.build.outputs.result }}" }
+    needs: round4
+    if: needs.round4.outputs.result == 'partial'
+    steps:
+      - uses: actions/checkout@v5
+      - run: engine/build_round.sh prepare
+      - run: engine/build_round.sh sync
+      - uses: actions/download-artifact@v5
+        with: { name: partial-4, path: "${{ runner.temp }}/engine/downloaded" }
+      - run: engine/build_round.sh restore
+      - id: build
+        run: engine/build_round.sh build
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.build.outcome == 'success'
+        with: { name: log-5, path: "${{ runner.temp }}/engine/ninja.log" }
+      - run: engine/build_round.sh pack
+      - uses: actions/upload-artifact@v4
+        with: { name: partial-5, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 5 }
+      - if: steps.build.outputs.result == 'failed'
+        run: echo "Build failed; see the log." && exit 1
+  round6:
+    runs-on: macos-26
+    timeout-minutes: 360
+    outputs: { result: "${{ steps.build.outputs.result }}" }
+    needs: round5
+    if: needs.round5.outputs.result == 'partial'
+    steps:
+      - uses: actions/checkout@v5
+      - run: engine/build_round.sh prepare
+      - run: engine/build_round.sh sync
+      - uses: actions/download-artifact@v5
+        with: { name: partial-5, path: "${{ runner.temp }}/engine/downloaded" }
+      - run: engine/build_round.sh restore
+      - id: build
+        run: engine/build_round.sh build
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.build.outcome == 'success'
+        with: { name: log-6, path: "${{ runner.temp }}/engine/ninja.log" }
+      - run: engine/build_round.sh pack
+      - uses: actions/upload-artifact@v4
+        with: { name: partial-6, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 5 }
+      - if: steps.build.outputs.result != 'done'
+        run: echo "Not finished. See the log, or resume with this run ID and partial-6." && exit 1

@@ -1,7 +1,7 @@
 # Solen
 
-iPhone ve iPad için gerçek Chromium (Blink) motorunu kullanan, JIT istemeyen tarayıcı çalışması. Henüz erken aşamada; kurulabilir bir tarayıcı yok.
+An iPhone and iPad browser built on the real Chromium (Blink) engine that does not need JIT. Early stage: there is no installable browser yet.
 
-- `probe/`: cihazın bellek, adres alanı ve yardımcı süreç sınırlarını ölçen küçük deneme uygulaması.
-- `motor/`: Chromium sürümü, derleme ayarları ve derleme turu betiği.
-- `.github/workflows/motor.yml`: motoru GitHub'ın Mac'lerinde derleyen iş akışı (elle başlatılır).
+- `probe/`: a small test app that measures memory, address space and helper process limits on a device.
+- `engine/`: the Chromium version, build settings and the script for one build round.
+- `.github/workflows/engine.yml`: builds the engine on GitHub's Macs (started by hand).

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Solen deneme uygulamasını Linux'ta derler: Chromium'un clang/lld'si + elle yazılmış sembol listeleri."""
+"""Builds the Solen probe app on Linux with Chromium's clang/lld and hand-written symbol lists."""
 import pathlib, plistlib, shutil, subprocess, zipfile
 D = pathlib.Path(__file__).resolve().parent
 LLVM = D.parent / "chromium/src/third_party/llvm-build/Release+Asserts"
@@ -18,28 +18,28 @@ def link(objs, out, libs):
     run(LLVM / "bin/ld64.lld", "-arch", "arm64", "-platform_version", "ios", MIN, SDK, "-adhoc_codesign", "-fixup_chains", "-dead_strip", "-ObjC",
         "-o", out, *objs, *[ST / f"{l}.tbd" for l in libs], *(["-needed_library", ST / "IOSurface.tbd"]), next(LLVM.glob("lib/clang/*/lib/darwin/libclang_rt.ios.a")))
 def main():
-    [shutil.rmtree(OUT / d, ignore_errors=True) for d in ("Payload", "stubs")]; ST.mkdir(parents=True)  # out/bos-xcode kalır
+    [shutil.rmtree(OUT / d, ignore_errors=True) for d in ("Payload", "stubs")]; ST.mkdir(parents=True)  # leaves out/empty-xcode alone (used by the local gn check)
     for n, (inst, syms, cls) in LIBS.items():
         q = lambda xs: ", ".join(f"'{x}'" for x in xs)
         body = (f"    symbols: [ {q(syms)} ]\n" if syms else "") + (f"    objc-classes: [ {q(cls)} ]\n" if cls else "")
         (ST / f"{n}.tbd").write_text(f"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-ios ]\ninstall-name: '{inst}'\nexports:\n  - targets: [ arm64-ios ]\n{body}...\n")
-    for s in ("measure", "iz", "main", "helper"):
+    for s in ("measure", "trace", "main", "helper"):
         run(LLVM / "bin/clang", "-target", f"arm64-apple-ios{MIN}", "-ffreestanding", "-nostdlibinc", "-O2", "-Wall", "-Wno-objc-method-access", "-Wno-four-char-constants", "-Wno-multichar", "-Wno-incompatible-sysroot", "-fblocks", "-fobjc-exceptions", "-fexceptions", "-fno-objc-arc", "-fno-objc-msgsend-selector-stubs", "-fobjc-runtime=ios-15.0", "-c", D / f"{s}.m", "-o", OUT / f"{s}.o")
-    app = OUT / "Payload/SolenDeneme.app"; ex = app / "PlugIns/SolenHelper.appex"; ex.mkdir(parents=True)
-    link([OUT / "main.o", OUT / "measure.o", OUT / "iz.o"], app / "SolenDeneme", ["libSystem", "libobjc", "CoreFoundation", "Foundation", "UIKit"])
-    link([OUT / "helper.o", OUT / "measure.o", OUT / "iz.o"], ex / "SolenHelper", ["libSystem", "libobjc", "CoreFoundation", "Foundation"])
-    base = dict(CFBundleInfoDictionaryVersion="6.0", CFBundleShortVersionString="2.0", CFBundleVersion="2", MinimumOSVersion=MIN, CFBundleSupportedPlatforms=["iPhoneOS"], DTPlatformName="iphoneos", DTPlatformVersion=SDK, DTSDKName=f"iphoneos{SDK}", UIDeviceFamily=[1, 2], CFBundleDevelopmentRegion="tr")
+    app = OUT / "Payload/SolenProbe.app"; ex = app / "PlugIns/SolenHelper.appex"; ex.mkdir(parents=True)
+    link([OUT / "main.o", OUT / "measure.o", OUT / "trace.o"], app / "SolenProbe", ["libSystem", "libobjc", "CoreFoundation", "Foundation", "UIKit"])
+    link([OUT / "helper.o", OUT / "measure.o", OUT / "trace.o"], ex / "SolenHelper", ["libSystem", "libobjc", "CoreFoundation", "Foundation"])
+    base = dict(CFBundleInfoDictionaryVersion="6.0", CFBundleShortVersionString="2.1", CFBundleVersion="3", MinimumOSVersion=MIN, CFBundleSupportedPlatforms=["iPhoneOS"], DTPlatformName="iphoneos", DTPlatformVersion=SDK, DTSDKName=f"iphoneos{SDK}", UIDeviceFamily=[1, 2], CFBundleDevelopmentRegion="en")
     allor = [f"UIInterfaceOrientation{x}" for x in ("Portrait", "PortraitUpsideDown", "LandscapeLeft", "LandscapeRight")]
-    plistlib.dump(base | dict(CFBundleExecutable="SolenDeneme", CFBundleIdentifier=BID, CFBundleName="Solen Deneme", CFBundleDisplayName="Solen Deneme", CFBundlePackageType="APPL", LSRequiresIPhoneOS=True, UILaunchScreen={}, UISupportedInterfaceOrientations=allor, UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True), (app / "Info.plist").open("wb"))
+    plistlib.dump(base | dict(CFBundleExecutable="SolenProbe", CFBundleIdentifier=BID, CFBundleName="Solen Probe", CFBundleDisplayName="Solen Probe", CFBundlePackageType="APPL", LSRequiresIPhoneOS=True, UILaunchScreen={}, UISupportedInterfaceOrientations=allor, UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True), (app / "Info.plist").open("wb"))
     plistlib.dump(base | dict(CFBundleExecutable="SolenHelper", CFBundleIdentifier=BID + ".helper", CFBundleName="SolenHelper", CFBundleDisplayName="SolenHelper", CFBundlePackageType="XPC!",
         NSExtension=dict(NSExtensionAttributes=dict(NSExtensionActivationRule="FALSEPREDICATE"), NSExtensionPointIdentifier="com.apple.ar.viewer", NSExtensionPrincipalClass="SolenHelper", NSExtensionContextClass="NSExtensionContext", NSExtensionContextHostClass="NSExtensionContext"),
         XPCService=dict(ServiceType="Application", _MultipleInstances=True, _ProcessType="App")), (ex / "Info.plist").open("wb"))
-    ipa = D / "SolenDeneme.ipa"
+    ipa = D / "SolenProbe.ipa"
     with zipfile.ZipFile(ipa, "w", zipfile.ZIP_DEFLATED) as z:
         for p in sorted((OUT / "Payload").rglob("*")):
             if p.is_file():
                 i = zipfile.ZipInfo(str(p.relative_to(OUT)), (2026, 1, 1, 0, 0, 0)); i.create_system = 3
                 i.external_attr = (0o100755 if p.suffix == "" else 0o100644) << 16; i.compress_type = zipfile.ZIP_DEFLATED
                 z.writestr(i, p.read_bytes())
-    print(ipa, ipa.stat().st_size, "bayt")
+    print(ipa, ipa.stat().st_size, "bytes")
 main()

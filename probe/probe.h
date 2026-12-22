@@ -1,4 +1,4 @@
-// Solen deneme uygulaması: ortak bildirimler. Apple SDK'sı kullanılmaz; gereken her şey burada elle bildirilir.
+// Solen probe: shared declarations. No Apple SDK is used; everything needed is declared here by hand.
 #pragma once
 #include <stdarg.h>
 #include <stdbool.h>
@@ -35,9 +35,9 @@ __attribute__((objc_root_class)) @interface NSObject { Class_ isa; }
 @end
 @class NSString, IOSurface;
 @protocol NSExtensionRequestHandling - (void)beginRequestWithExtensionContext:(id)c; @end
-// Diğer sınıflar çalışma anında bulunur (K), yöntem imzaları burada bildirilir.
+// Other classes are looked up at run time (K); their method signatures are declared here.
 #define K(name) ((id)objc_getClass(#name))
-@interface NSObject (Bildirimler)
+@interface NSObject (Declarations)
 + (id)stringWithUTF8String:(const char *)s; - (const char *)UTF8String; - (id)description;
 + (id)arrayWithObject:(id)o; + (id)dictionaryWithObject:(id)o forKey:(id)k; - (id)objectForKey:(id)k;
 + (id)numberWithInt:(int)i; - (int)intValue; - (id)firstObject; - (unsigned long)count; - (id)objectAtIndex:(unsigned long)i;
@@ -52,7 +52,7 @@ __attribute__((objc_root_class)) @interface NSObject { Class_ isa; }
 + (id)interfaceWithProtocol:(Protocol *)p; - (void)setExportedInterface:(id)i; - (void)setExportedObject:(id)o;
 - (id)initWithListenerEndpoint:(id)e; - (void)setRemoteObjectInterface:(id)i;
 - (id)remoteObjectProxyWithErrorHandler:(void (^)(id))h;
-// Eklenti süreci (özel API)
+// Extension process (private API)
 + (id)extensionWithIdentifier:(id)i error:(id *)e;
 - (void)setRequestInterruptionBlock:(void (^)(id))b;
 - (void)beginExtensionRequestWithInputItems:(id)i completion:(void (^)(id))c;
@@ -83,8 +83,8 @@ static inline id S(const char *c) { return [K(NSString) stringWithUTF8String:c];
 void solen_measure(char *out, size_t cap);
 void appendf(char *out, size_t cap, const char *fmt, ...);
 
-// İz kanalı: yardımcı süreç XPC kurulamadan ölse bile nereye kadar geldiği Darwin bildirim durumlarından okunur.
-enum { IZ_YUKLENDI, IZ_MAIN, IZ_ISTEK, IZ_UC, IZ_OLCUM, IZ_BAGLANTI_HATASI, IZ_SINYAL, IZ_SINYAL_ADRESI, IZ_ISTISNA, IZ_CIKIS, IZ_MOD, IZ_METIN, IZ_SAYI = IZ_METIN + 24 };
-void iz_yaz(int slot, uint64_t v);
-uint64_t iz_oku(int slot);
-void iz_metin(const char *s);
+// Trace channel: even if the helper dies before XPC is up, Darwin notification states show how far it got.
+enum { T_LOADED, T_MAIN, T_REQUEST, T_ENDPOINT, T_MEASURED, T_CONN_ERROR, T_SIGNAL, T_SIGNAL_ADDR, T_EXCEPTION, T_EXITED, T_MODE, T_TEXT, T_COUNT = T_TEXT + 24 };
+void trace_set(int slot, uint64_t v);
+uint64_t trace_get(int slot);
+void trace_text(const char *s);

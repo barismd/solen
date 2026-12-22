@@ -1,4 +1,5 @@
 // Helper process: measures its own limits, fills an IOSurface and sends both to the main app over XPC.
+// Then it unpacks the launch message (ports, shared memory) and keeps counting, to show when iOS suspends it.
 // It leaves a trace at every stage; if it dies, the main app reads the reason from those traces.
 #include "probe.h"
 extern int NSExtensionMain(int, char **);
@@ -29,30 +30,49 @@ static bool allow_endpoint(id self, SEL cmd, id cls, id key, bool inv) {
 }
 static bool allow_all(id self, SEL cmd, id cls, id key, bool inv) { return true; }
 
-@interface SolenHelper : NSObject <NSExtensionRequestHandling> @end
+@interface SolenHelper : NSObject <NSExtensionRequestHandling> { id _conn, _surface; int _index; } @end
 @implementation SolenHelper
+- (void)ports:(SolenBox *)box {
+  @autoreleasepool {
+    char b[512]; b[0] = 0;
+    bool ok = ports_use(box, b, sizeof b);
+    [[_conn remoteObjectProxyWithErrorHandler:^(id e) {}] helperPorts:(NSString *)S(b) index:_index ok:ok];
+  }
+  volatile uint32_t *p = [_surface baseAddress];
+  while (p) { usleep(100000); p[1]++; }
+}
 - (void)beginRequestWithExtensionContext:(id)ctx {
   trace_set(T_REQUEST, 1);
   id info = [[[ctx inputItems] firstObject] userInfo];
   id endpoint = [info objectForKey:@"endpoint"];
-  int index = [[info objectForKey:@"index"] intValue];
+  _index = [[info objectForKey:@"index"] intValue];
   trace_set(T_ENDPOINT, endpoint ? 2 : info ? 1 : 3);
   static char buf[16384];
-  solen_measure(buf, sizeof buf);
+  solen_measure(buf, sizeof buf, _index % 16 == 1);
+  trace_set(T_STAGE, 20);  // 20 without 21: graphics crashed or hung in this process.
+  solen_metal(buf, sizeof buf);
+  trace_set(T_STAGE, 21);
   trace_set(T_MEASURED, (uint64_t)(os_proc_available_memory() >> 20) + 1);
   if (!endpoint) return;
+  // The engine reads its data files from the app bundle two levels up.
+  char path[1024]; snprintf(path, sizeof path, "%s/../../Info.plist", [[[K(NSBundle) mainBundle] bundlePath] UTF8String]);
+  FILE_ *f = fopen(path, "r"); if (f) fclose(f);
+  appendf(buf, sizeof buf, "app_files_readable=%s\n", f ? "yes" : "NO");
+  unsigned context = layer_make(_index % 16, buf, sizeof buf);
   id one = [K(NSNumber) numberWithInt:16], four = [K(NSNumber) numberWithInt:4], fmt = [K(NSNumber) numberWithInt:'BGRA'];
   id v[] = {one, one, four, fmt}, k[] = {@"IOSurfaceWidth", @"IOSurfaceHeight", @"IOSurfaceBytesPerElement", @"IOSurfacePixelFormat"};
-  id surface = [[K(IOSurface) alloc] initWithProperties:[K(NSDictionary) dictionaryWithObjects:v forKeys:k count:4]];
-  if (surface) { [surface lockWithOptions:0 seed:0]; *(uint32_t *)[surface baseAddress] = PIXEL; [surface unlockWithOptions:0 seed:0]; }
-  id conn = [[K(NSXPCConnection) alloc] initWithListenerEndpoint:endpoint];
-  [conn setRemoteObjectInterface:[K(NSXPCInterface) interfaceWithProtocol:@protocol(SolenProbeHost)]];
-  [conn resume];
-  [[conn remoteObjectProxyWithErrorHandler:^(id e) {
+  _surface = [[K(IOSurface) alloc] initWithProperties:[K(NSDictionary) dictionaryWithObjects:v forKeys:k count:4]];
+  if (_surface) { [_surface lockWithOptions:0 seed:0]; *(uint32_t *)[_surface baseAddress] = PIXEL; [_surface unlockWithOptions:0 seed:0]; }
+  _conn = [[K(NSXPCConnection) alloc] initWithListenerEndpoint:endpoint];
+  [_conn setRemoteObjectInterface:[K(NSXPCInterface) interfaceWithProtocol:@protocol(SolenProbeHost)]];
+  [_conn resume];
+  [self retain];  // Stays until the process ends.
+  [[_conn remoteObjectProxyWithErrorHandler:^(id e) {
     trace_text([[e description] UTF8String] ?: "?"); trace_set(T_CONN_ERROR, 1);
-  }] helperReport:(NSString *)S(buf) index:index surface:surface reply:^(int order) {
+  }] helperReport:(NSString *)S(buf) index:_index surface:(IOSurface *)_surface context:context reply:^(int order, SolenBox *box) {
     if (order == 1) abort();  // Crash isolation test: only this process should die.
     if (order == 2) _exit(0);
+    [self performSelectorInBackground:@selector(ports:) withObject:box];
   }];
 }
 @end

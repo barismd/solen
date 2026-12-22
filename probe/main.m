@@ -1,15 +1,20 @@
-// Main app: measures, runs the helper one at a time (to find where it dies), then three at once and crashes the last on purpose.
+// Main app: measures itself, starts one helper, then three; one is crashed and one is killed on purpose. Also shows layers drawn by
+// the helpers and records whether they keep running while the app is in the background.
 #include "probe.h"
 #define HELPERS 3
 extern int UIApplicationMain(int, char **, id, id);
 @interface UIResponder : NSObject @end
-@interface SolenDelegate : UIResponder <SolenProbeHost> { id _window, _text, _listener, _ident; volatile int _reports, _ended, _order, _round; } @property(nonatomic, retain) id window; @end
+@interface SolenDelegate : UIResponder <SolenProbeHost> {
+  id _window, _text, _listener, _ident, _slot[3], _surface, _page, _ext[HELPERS + 1]; volatile int _reports, _ended, _order, _round, _ports, _portsDone, _closed;
+  uint64_t _began[HELPERS + 1], _awayAt; volatile uint32_t _ticks; uint32_t _awayTicks, _awayHelper; volatile bool _ready;
+} @property(nonatomic, retain) id window; @end
 static char g_log[65536];
 @implementation SolenDelegate
 @synthesize window = _window;
 - (void)show:(id)s {
   appendf(g_log, sizeof g_log, "%s\n", [s UTF8String]);
   [_text setText:S(g_log)];
+  [_text scrollRangeToVisible:(Range){[S(g_log) length], 0}];
   char path[1024]; const char *home = getenv("HOME");
   snprintf(path, sizeof path, "%s/Documents/solen-probe.txt", home ? home : "");
   FILE_ *f = fopen(path, "w");
@@ -27,11 +32,34 @@ static char g_log[65536];
 - (void)measure {
   @autoreleasepool {
     static char b[16384]; b[0] = 0;
-    appendf(b, sizeof b, "SolenProbe 2.1\n== MAIN APP ==\nLiveContainer=%s\n", getenv("LC_HOME_PATH") ? "yes" : "no");
-    solen_measure(b, sizeof b);
+    appendf(b, sizeof b, "SolenProbe 3.0\n== MAIN APP ==\nLiveContainer=%s", getenv("LC_HOME_PATH") ? "yes" : "no");
+    if (getenv("LC_HOME_PATH")) {
+      id d = K(NSUserDefaults), info = [d respondsToSelector:@selector(guestAppInfo)] ? [d guestAppInfo] : nil;
+      appendf(b, sizeof b, " guest_helpers=%s setting=%s", K(LCLivePlugIn) ? "yes" : "NO", !info ? "unknown" : [[info objectForKey:@"helperProcessesSupport"] boolValue] ? "on" : "OFF");
+    }
+    appendf(b, sizeof b, "\n");
+    solen_measure(b, sizeof b, true);
+    [self log:b]; b[0] = 0;
+    solen_metal(b, sizeof b);
+    unsigned own = layer_make(0, b, sizeof b);
     [self log:b];
+    [self show:0 context:own];
     [self performSelectorInBackground:@selector(runHelpers) withObject:nil];
   }
+  for (;; _ticks++) usleep(100000);
+}
+// Puts a layer that belongs to another (or the same) process into one of the squares at the bottom.
+- (void)show:(int)slot context:(unsigned)context {
+  if (!context || slot > 2) return;
+  id n[] = {[K(NSNumber) numberWithInt:slot], [K(NSNumber) numberWithInt:(int)context]}, k[] = {@"slot", @"context"};
+  [self performSelectorOnMainThread:@selector(attach:) withObject:[K(NSDictionary) dictionaryWithObjects:n forKeys:k count:2] waitUntilDone:false];
+}
+- (void)attach:(id)d {
+  id host = [[K(CALayerHost) alloc] init];
+  [host setAnchorPoint:(Point){0, 0}];
+  [host setPosition:(Point){0, 0}];
+  [host setContextId:(unsigned)[[d objectForKey:@"context"] intValue]];
+  [[_slot[[[d objectForKey:@"slot"] intValue]] layer] addSublayer:host];
 }
 - (id)helperID {
   id url = [[K(NSBundle) mainBundle] builtInPlugInsURL];
@@ -53,6 +81,7 @@ static char g_log[65536];
   appendf(b, sizeof b, "[%s] trace: loaded_pid=%llu main=%s request=%llu endpoint=%s", label, trace_get(T_LOADED),
           m == 0 ? "NO" : m == 1 ? "yes" : m == 2 ? "yes+patched" : "yes,METHOD_MISSING", trace_get(T_REQUEST), u == 0 ? "-" : u == 1 ? "none" : u == 2 ? "received" : "NO_INFO");
   if (o) appendf(b, sizeof b, " memory_MB=%llu", o - 1); else appendf(b, sizeof b, " measured=NO");
+  appendf(b, sizeof b, " stage=%llu", trace_get(T_STAGE));
   if (sg) appendf(b, sizeof b, " SIGNAL=%llu addr=0x%llx", sg, trace_get(T_SIGNAL_ADDR));
   if (trace_get(T_EXITED)) appendf(b, sizeof b, " exited_by_itself");
   bool ex = trace_get(T_EXCEPTION), ce = trace_get(T_CONN_ERROR);
@@ -78,6 +107,7 @@ static char g_log[65536];
       char t[4096]; snprintf(t, sizeof t, "[%s] helper %d request cancelled: %s", label, index, e ? [[e description] UTF8String] : "no reason");
       if (round == _round) _ended |= 1 << index; [self log:t];
     }];
+    _ext[index] = ext; _began[index] = NOW_MS();
     id item = [[K(NSExtensionItem) new] autorelease];
     id v[] = {[K(NSNumber) numberWithInt:round * 16 + index], ep ? [_listener endpoint] : nil}, k[] = {@"index", @"endpoint"};
     [item setUserInfo:[K(NSDictionary) dictionaryWithObjects:v forKeys:k count:ep ? 2 : 1]];
@@ -97,45 +127,64 @@ static char g_log[65536];
 }
 - (void)runHelpers {
   @autoreleasepool {
-    char b[512];
+    char b[1024];
     _ident = [[self helperID] retain];
     snprintf(b, sizeof b, "== HELPER PROCESSES ==\nidentifier=%s", _ident ? [_ident UTF8String] : "NONE (extensions were removed)");
     [self log:b];
-    if (!_ident) { [self log:"== DONE: single-process fallback needed =="]; return; }
+    if (!_ident) { [self log:"== FINISHED: no helper, single process needed. Press Copy =="]; [self title:@"FINISHED"]; return; }
     _listener = [[K(NSXPCListener) anonymousListener] retain];
     [_listener setDelegate:self];
     [_listener resume];
-    // 1) Request without an endpoint: can the process start at all?
-    [self resetTraces:0]; _ended = 0;
-    if ([self start:1 endpoint:false name:"no endpoint"]) {
-      for (int i = 0; i < 50 && !trace_get(T_MEASURED) && !_ended; i++) usleep(100000);
-      usleep(500000);
-    }
-    [self logTraces:"no endpoint"];
-    // 2) Request with an endpoint in three permission modes; the first one that works is kept.
-    static const char *const label[] = {"endpoint, unpatched", "endpoint, narrow patch", "endpoint, full patch"};
-    int mode = -1;
+    // 1) One helper; allow only the endpoint class first (enough on iOS 27.2.1), everything as a fallback.
+    static const char *const label[] = {"", "one helper", "one helper, full patch"};
+    int mode = 0;
     _order = 2;
-    for (int m = 0; m < 3 && mode < 0; m++) {
+    for (int m = 1; m < 3 && !mode; m++) {
       [self resetTraces:m]; _reports = 0; _ended = 0;
-      if ([self start:1 endpoint:true name:label[m]]) [self waitReports:1 ended:2 limit:100];
+      if ([self start:1 endpoint:true name:label[m]]) [self waitReports:1 ended:2 limit:150];
       [self logTraces:label[m]];
       if (_reports) mode = m;
     }
-    // 3) Three processes at once; the last one crashes on purpose.
-    int reports = 0, ended = 0;
-    if (mode >= 0) {
-      [self resetTraces:mode]; _reports = 0; _ended = 0; _order = 0;
-      for (int i = 1; i <= HELPERS; i++) [self start:i endpoint:true name:"three"];
-      [self waitReports:HELPERS ended:14 limit:100];
+    // 2) Three processes, started one after the other like the engine will; the third crashes on purpose.
+    int reports = 0, crashed = 0, killed = 0, ports = 0;
+    if (mode) {
+      [self resetTraces:mode]; _reports = 0; _ended = 0; _order = 0; _ports = 0; _portsDone = 0;
+      for (int i = 1; i <= HELPERS; i++) { [self start:i endpoint:true name:"three"]; [self waitReports:i ended:1 << i limit:150]; }
+      for (int i = 0; i < 200 && _portsDone < 2; i++) usleep(100000);  // Longer than the handshake's own time limits.
       usleep(2000000);
-      reports = _reports; ended = _ended;
+      reports = _reports; crashed = _ended; ports = _ports;
       [self logTraces:"three (last writer)"];
+      // 3) Can the app end a helper that no longer answers?
+      if ([_ext[2] respondsToSelector:@selector(_kill:)]) [_ext[2] _kill:9]; else [self log:"kill method MISSING"];
+      usleep(2000000);
+      killed = _ended & ~crashed; _closed = _ended & 2;
     }
-    snprintf(b, sizeof b, "== RESULT ==\npatch_mode=%d three_reports=%d/%d closed=%s%s%s (expected: only 3)\nMulti-process: %s\n== DONE ==", mode, reports, HELPERS,
-             ended & 2 ? "1 " : "", ended & 4 ? "2 " : "", ended & 8 ? "3" : "", reports == HELPERS && ended == 8 ? "POSSIBLE" : reports ? "PARTLY" : "NOT YET");
+    snprintf(b, sizeof b, "== RESULT ==\npatch_mode=%d reports=%d/%d crashed=%s killed=%s ports=%d/2\nMulti-process: %s\n"
+             "1) The squares below should be BLUE, GREEN, EMPTY. Take a screenshot now.\n"
+             "2) Go to the Home Screen for 20 seconds and come back.\n3) Wait for FINISHED, then press Copy.", mode, reports, HELPERS,
+             crashed == 8 ? "only_3_ok" : crashed ? "WRONG" : "NO", killed == 4 ? "only_2_ok" : killed ? "WRONG" : "NO", ports,
+             reports == HELPERS && crashed == 8 && killed == 4 && ports == 2 ? "READY" : reports ? "PARTLY" : "NOT YET");
     [self log:b];
+    [self title:@"NOW: SCREENSHOT, HOME SCREEN"];
+    _ready = true;
   }
+}
+- (void)title:(id)t { [_page performSelectorOnMainThread:@selector(setTitle:) withObject:t waitUntilDone:false]; }
+- (uint32_t)helperTicks { return _surface ? ((volatile uint32_t *)[_surface baseAddress])[1] : 0; }
+- (void)applicationDidEnterBackground:(id)app { if (!_ready) [self log:"WARNING: left the app before the tests were finished; run it again"]; _awayAt = NOW_MS(); _awayTicks = _ticks; _awayHelper = [self helperTicks]; }
+- (void)applicationWillEnterForeground:(id)app {
+  if (!_awayAt) return;
+  char b[256]; uint64_t ms = NOW_MS() - _awayAt; _awayAt = 0;
+  snprintf(b, sizeof b, "background: away_s=%llu app_ran_s=%u helper_ran_s=%u", ms / 1000, (_ticks - _awayTicks) / 10, ([self helperTicks] - _awayHelper) / 10);
+  [self log:b];
+  [self performSelector:@selector(afterReturn:) withObject:[K(NSNumber) numberWithInt:(int)[self helperTicks]] afterDelay:2.0];
+}
+- (void)afterReturn:(id)before {
+  char b[256];
+  snprintf(b, sizeof b, "after return: helper_1_runs=%s closed_before=%s closed_now=%s%s", [self helperTicks] != (uint32_t)[before intValue] ? "yes" : "NO",
+           _closed ? "YES" : "no", _ended & 2 ? "YES" : "no", _ready ? "\n== FINISHED == Press Copy." : "");
+  [self log:b];
+  if (_ready) [self title:@"FINISHED: PRESS COPY"];
 }
 - (bool)listener:(id)l shouldAcceptNewConnection:(id)c {
   [c setExportedInterface:[K(NSXPCInterface) interfaceWithProtocol:@protocol(SolenProbeHost)]];
@@ -143,19 +192,36 @@ static char g_log[65536];
   [c resume];
   return true;
 }
-- (void)helperReport:(NSString *)text index:(int)index surface:(IOSurface *)surface reply:(void (^)(int))reply {
+- (void)helperReport:(NSString *)text index:(int)index surface:(IOSurface *)surface context:(unsigned)context reply:(void (^)(int, SolenBox *))reply {
   uint32_t px = 0; id s = (id)surface;
   if (s) { [s lockWithOptions:1 seed:0]; px = *(uint32_t *)[s baseAddress]; [s unlockWithOptions:1 seed:0]; }
-  if (index / 16 != _round) { reply(2); return; }  // Late report from an earlier round: tell that helper to exit.
+  if (index / 16 != _round) { reply(2, nil); return; }  // Late report from an earlier round: tell that helper to exit.
   index %= 16;
-  static char b[16384];
+  int order = _order ? _order : index == HELPERS;
+  static char b[17000]; void *state = 0; SolenBox *box = nil;
   @synchronized(self) {
     b[0] = 0;
-    appendf(b, sizeof b, "-- helper %d report --\n%sshared_surface=%s", index, [(id)text UTF8String], px == PIXEL ? "WORKS" : "NO");
+    appendf(b, sizeof b, "-- helper %d report after %llu ms --\n%sshared_surface=%s", index, NOW_MS() - _began[index], [(id)text UTF8String], px == PIXEL ? "WORKS" : "NO");
+    if (!order) {
+      if (index == 1) _surface = [s retain];
+      appendf(b, sizeof b, "\n"); box = ports_box(b, sizeof b, &state);
+      [self show:index context:context];
+    }
     [self log:b];
     _reports++;
   }
-  reply(_order ? _order : index == HELPERS);
+  reply(order, box);
+  if (state) {  // Answers on this connection's own queue; the helper's next message waits until this is finished.
+    char t[256]; t[0] = 0;
+    appendf(t, sizeof t, "[ports %d] ", index);
+    ports_serve(state, t, sizeof t);
+    [self log:t];
+  }
+}
+- (void)helperPorts:(NSString *)text index:(int)index ok:(bool)ok {
+  char t[600]; snprintf(t, sizeof t, "[ports %d] %s", index % 16, [(id)text UTF8String]);
+  if (index / 16 == _round) { if (ok) _ports++; _portsDone++; }
+  [self log:t];
 }
 - (void)copyLog { [[K(UIPasteboard) generalPasteboard] setString:S(g_log)]; }
 - (bool)application:(id)app didFinishLaunchingWithOptions:(id)opts {
@@ -165,8 +231,22 @@ static char g_log[65536];
   _text = [[K(UITextView) alloc] initWithFrame:r];
   [_text setEditable:false]; [_text setAutoresizingMask:18]; [_text setAlwaysBounceVertical:true];
   [_text setFont:[K(UIFont) monospacedSystemFontOfSize:11 weight:0]];
+  // Three squares at the bottom: this app's own layer, helper 1 and helper 2.
+  [_text setFrame:(Rect){0, 0, r.w, r.h - 130}];
   [[vc view] addSubview:_text];
-  [vc setTitle:@"Solen Probe"];
+  [[vc view] setBackgroundColor:[K(UIColor) colorWithRed:0.85 green:0.85 blue:0.85 alpha:1]];
+  static const char *const names[] = {"app", "helper 1", "helper 2"};
+  for (int i = 0; i < 3; i++) {
+    double x = 24 + i * 96;
+    _slot[i] = [[K(UIView) alloc] initWithFrame:(Rect){x, r.h - 118, 64, 64}];
+    [_slot[i] setBackgroundColor:[K(UIColor) colorWithRed:0.3 green:0.3 blue:0.3 alpha:1]];
+    [_slot[i] setClipsToBounds:true]; [_slot[i] setAutoresizingMask:8];
+    id name = [[K(UILabel) alloc] initWithFrame:(Rect){x - 10, r.h - 52, 84, 16}];
+    [name setText:S(names[i])]; [name setTextAlignment:1]; [name setAutoresizingMask:8];
+    [name setFont:[K(UIFont) monospacedSystemFontOfSize:11 weight:0]];
+    [[vc view] addSubview:_slot[i]]; [[vc view] addSubview:name];
+  }
+  _page = vc; [vc setTitle:@"RUNNING, DO NOT LEAVE"];
   [[vc navigationItem] setRightBarButtonItem:[[K(UIBarButtonItem) alloc] initWithTitle:@"Copy" style:0 target:self action:@selector(copyLog)]];
   [_window setRootViewController:[[K(UINavigationController) alloc] initWithRootViewController:vc]];
   [_window makeKeyAndVisible];

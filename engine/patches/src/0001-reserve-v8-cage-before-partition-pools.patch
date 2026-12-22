@@ -1,0 +1,128 @@
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/BUILD.gn b/base/allocator/partition_allocator/src/partition_alloc/BUILD.gn
+index d5d517b591..cceff701c5 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/BUILD.gn
++++ b/base/allocator/partition_allocator/src/partition_alloc/BUILD.gn
+@@ -498,6 +498,7 @@ if (is_clang_or_gcc) {
+       "page_allocator_constants.h",
+       "partition_address_space.cc",
+       "partition_address_space.h",
++      "small_address_space.h",
+       "partition_alloc-inl.h",
+       "partition_alloc.cc",
+       "partition_alloc.h",
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_address_space.cc b/base/allocator/partition_allocator/src/partition_alloc/partition_address_space.cc
+index c20d96c0c2..0a13c69085 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_address_space.cc
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_address_space.cc
+@@ -5,6 +5,7 @@
+ #include "partition_alloc/partition_address_space.h"
+ 
+ #include <array>
++#include <atomic>
+ #include <bit>
+ #include <cstddef>
+ #include <cstdint>
+@@ -27,6 +28,7 @@
+ #include "partition_alloc/partition_alloc_check.h"
+ #include "partition_alloc/partition_alloc_config.h"
+ #include "partition_alloc/partition_alloc_public_constants.h"
++#include "partition_alloc/small_address_space.h"
+ #include "partition_alloc/thread_isolation/thread_isolation.h"
+ #include "partition_alloc/zero_segment.h"
+ 
+@@ -104,6 +106,11 @@ constinit PartitionAddressSpace::PoolSetup PartitionAddressSpace::setup_;
+ #if !PA_BUILDFLAG(IS_IOS)
+ #error Dynamic pool size is only supported on iOS.
+ #endif
++namespace {
++constinit bool g_small_address_space = false;
++constinit std::atomic<uintptr_t> g_reserved_v8_cage{0};
++}  // namespace
++
+ bool PartitionAddressSpace::is_core_pool_size_reduced_ = false;
+ 
+ bool PartitionAddressSpace::IsIOSTestProcess() {
+@@ -180,6 +187,24 @@ void PartitionAddressSpace::Init() {
+     setup_.regular_pool_base_address_ = map_base_pages(glued_pool_sizes);
+     // Nothing to free since we failed originally.
+   }
++  if (!setup_.regular_pool_base_address_) {
++    // Order matters: V8's cage first, it has only one possible place.
++    g_small_address_space = true;
++    g_reserved_v8_cage.store(
++        AllocPages(kReservedV8CageSize, kReservedV8CageSize,
++                   PageAccessibilityConfiguration(
++                       PageAccessibilityConfiguration::kInaccessible),
++                   PageTag::kV8),
++        std::memory_order_relaxed);
++    for (size_t size : {size_t{512} << 20, size_t{256} << 20}) {
++      core_pool_size = size;
++      glued_pool_sizes = core_pool_size * 2;
++      setup_.regular_pool_base_address_ = map_base_pages(glued_pool_sizes);
++      if (setup_.regular_pool_base_address_) {
++        break;
++      }
++    }
++  }
+ #endif
+ 
+ #if PA_BUILDFLAG(IS_ANDROID)
+@@ -499,3 +524,23 @@ PageCharacteristics page_characteristics;
+ #endif  // PA_BUILDFLAG(HAS_64_BIT_POINTERS)
+ 
+ }  // namespace partition_alloc::internal
++
++namespace partition_alloc {
++
++#if PA_BUILDFLAG(HAS_64_BIT_POINTERS) && PA_CONFIG(DYNAMICALLY_SELECT_POOL_SIZE)
++bool HasSmallAddressSpace() {
++  return internal::g_small_address_space;
++}
++uintptr_t TakeReservedV8Cage() {
++  return internal::g_reserved_v8_cage.exchange(0, std::memory_order_relaxed);
++}
++#else
++bool HasSmallAddressSpace() {
++  return false;
++}
++uintptr_t TakeReservedV8Cage() {
++  return 0;
++}
++#endif
++
++}  // namespace partition_alloc
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/small_address_space.h b/base/allocator/partition_allocator/src/partition_alloc/small_address_space.h
+new file mode 100644
+index 0000000000..1996fc320d
+--- /dev/null
++++ b/base/allocator/partition_allocator/src/partition_alloc/small_address_space.h
+@@ -0,0 +1,29 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef PARTITION_ALLOC_SMALL_ADDRESS_SPACE_H_
++#define PARTITION_ALLOC_SMALL_ADDRESS_SPACE_H_
++
++#include <cstdint>
++
++#include "partition_alloc/partition_alloc_base/component_export.h"
++
++// Without Apple's memory entitlements an iOS process has a single free range of
++// about 6 GiB, with only one place for V8's 4 GiB aligned pointer compression
++// cage. PartitionAlloc starts first and would take that place, so in this case
++// it reserves the cage before its own (smaller) pools and V8 collects it later.
++namespace partition_alloc {
++
++// True if the regular pool sizes did not fit into this process.
++PA_COMPONENT_EXPORT(PARTITION_ALLOC) bool HasSmallAddressSpace();
++
++inline constexpr uint64_t kReservedV8CageSize = uint64_t{4} << 30;
++
++// Returns the inaccessible, `kReservedV8CageSize` aligned range once and gives
++// up its ownership. Returns 0 if there is none or it was already taken.
++PA_COMPONENT_EXPORT(PARTITION_ALLOC) uintptr_t TakeReservedV8Cage();
++
++}  // namespace partition_alloc
++
++#endif  // PARTITION_ALLOC_SMALL_ADDRESS_SPACE_H_

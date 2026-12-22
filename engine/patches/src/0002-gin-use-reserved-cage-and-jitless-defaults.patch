@@ -1,0 +1,58 @@
+diff --git a/gin/v8_initializer.cc b/gin/v8_initializer.cc
+index 87a0e906b7..2de05b72db 100644
+--- a/gin/v8_initializer.cc
++++ b/gin/v8_initializer.cc
+@@ -44,6 +44,7 @@
+ #include "gin/gin_features.h"
+ #include "partition_alloc/page_allocator.h"
+ #include "partition_alloc/partition_address_space.h"
++#include "partition_alloc/small_address_space.h"
+ #include "tools/v8_context_snapshot/buildflags.h"
+ #include "v8/include/v8-initialization.h"
+ #include "v8/include/v8-snapshot.h"
+@@ -330,6 +331,19 @@ void SetFlags(IsolateHolder::ScriptMode mode,
+     SetV8Flags("--use_strict");
+   }
+ 
++#if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS)
++  // Ordinary apps cannot create executable memory. Set here rather than on the
++  // command line so that every process that runs V8 gets it. V8 turns on its
++  // WebAssembly interpreter by itself only on tvOS.
++  SetV8Flags("--jitless");
++  SetV8Flags("--wasm-jitless");
++  if (partition_alloc::HasSmallAddressSpace()) {
++    // A Wasm memory without a declared maximum would otherwise reserve all the
++    // address space that is left. 8192 pages are 512 MiB.
++    SetV8Flags("--wasm-max-mem-pages=8192");
++  }
++#endif
++
+   // Apply any --js-flags explicitly specified by the caller.
+   if (!js_command_line_flags.empty()) {
+     std::vector<std::string_view> flag_list = base::SplitStringPiece(
+diff --git a/gin/v8_platform_page_allocator.cc b/gin/v8_platform_page_allocator.cc
+index 46a517bc00..fcd27807d2 100644
+--- a/gin/v8_platform_page_allocator.cc
++++ b/gin/v8_platform_page_allocator.cc
+@@ -12,6 +12,7 @@
+ #include "partition_alloc/address_space_randomization.h"
+ #include "partition_alloc/page_allocator_constants.h"
+ #include "partition_alloc/random.h"
++#include "partition_alloc/small_address_space.h"
+ 
+ namespace {
+ 
+@@ -88,6 +89,13 @@ void* PageAllocator::AllocatePages(void* address,
+                                    v8::PageAllocator::Permission permissions) {
+   partition_alloc::PageAccessibilityConfiguration config =
+       GetPageConfig(permissions);
++  // V8's pointer compression cage was set aside at startup.
++  if (length == ::partition_alloc::kReservedV8CageSize && alignment == length &&
++      permissions == v8::PageAllocator::Permission::kNoAccess) {
++    if (uintptr_t cage = ::partition_alloc::TakeReservedV8Cage()) {
++      return reinterpret_cast<void*>(cage);
++    }
++  }
+   return partition_alloc::AllocPages(address, length, alignment, config,
+                                      ::partition_alloc::PageTag::kV8);
+ }

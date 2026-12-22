@@ -35,7 +35,7 @@ jobs:
         with: { name: log-1, path: "${{ runner.temp }}/engine/ninja.log" }
       - run: engine/build_round.sh pack
       - uses: actions/upload-artifact@v4
-        with: { name: partial-1, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 5 }
+        with: { name: partial-1, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 30 }
       - if: steps.build.outputs.result == 'failed'
         run: echo "Build failed; see the log." && exit 1
   round2:
@@ -58,7 +58,7 @@ jobs:
         with: { name: log-2, path: "${{ runner.temp }}/engine/ninja.log" }
       - run: engine/build_round.sh pack
       - uses: actions/upload-artifact@v4
-        with: { name: partial-2, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 5 }
+        with: { name: partial-2, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 30 }
       - if: steps.build.outputs.result == 'failed'
         run: echo "Build failed; see the log." && exit 1
   round3:
@@ -81,7 +81,7 @@ jobs:
         with: { name: log-3, path: "${{ runner.temp }}/engine/ninja.log" }
       - run: engine/build_round.sh pack
       - uses: actions/upload-artifact@v4
-        with: { name: partial-3, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 5 }
+        with: { name: partial-3, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 30 }
       - if: steps.build.outputs.result == 'failed'
         run: echo "Build failed; see the log." && exit 1
   round4:
@@ -104,7 +104,7 @@ jobs:
         with: { name: log-4, path: "${{ runner.temp }}/engine/ninja.log" }
       - run: engine/build_round.sh pack
       - uses: actions/upload-artifact@v4
-        with: { name: partial-4, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 5 }
+        with: { name: partial-4, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 30 }
       - if: steps.build.outputs.result == 'failed'
         run: echo "Build failed; see the log." && exit 1
   round5:
@@ -127,7 +127,7 @@ jobs:
         with: { name: log-5, path: "${{ runner.temp }}/engine/ninja.log" }
       - run: engine/build_round.sh pack
       - uses: actions/upload-artifact@v4
-        with: { name: partial-5, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 5 }
+        with: { name: partial-5, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 30 }
       - if: steps.build.outputs.result == 'failed'
         run: echo "Build failed; see the log." && exit 1
   round6:
@@ -150,6 +150,6 @@ jobs:
         with: { name: log-6, path: "${{ runner.temp }}/engine/ninja.log" }
       - run: engine/build_round.sh pack
       - uses: actions/upload-artifact@v4
-        with: { name: partial-6, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 5 }
+        with: { name: partial-6, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 30 }
       - if: steps.build.outputs.result != 'done'
         run: echo "Not finished. See the log, or resume with this run ID and partial-6." && exit 1

@@ -35,6 +35,7 @@ sync() {
     tail -30 "$WORK/sync.log"; [ "$i" = 3 ] && exit 1; sleep 20
   done
   gclient runhooks > "$WORK/hooks.log" 2>&1 || { tail -60 "$WORK/hooks.log"; exit 1; }
+  python3 "$ROOT/engine/patches.py" apply "$SRC"
   # Sources are downloaded again every round; without fixed dates ninja would rebuild everything.
   find "$SRC" -print0 | xargs -0 touch -h -t 202601010000
   du -sh "$SRC"; df -h /
@@ -43,6 +44,7 @@ restore() {
   mkdir -p "$OUT"
   local f="$WORK/downloaded/ios.tar.zst"
   if [ -f "$f" ]; then zstd -dc "$f" | tar -xf - -C "$SRC/out"; rm -f "$f"; du -sh "$OUT"; fi
+  python3 "$ROOT/engine/patches.py" stamp "$SRC" "$OUT"
 }
 # The asset catalog step is the very last one in the plan. Try the same tool on a tiny catalog first, so a
 # missing Xcode component fails in minutes instead of after a day of compiling.

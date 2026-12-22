@@ -1,0 +1,52 @@
+diff --git a/include/v8-internal.h b/include/v8-internal.h
+index 67f5f230..ca5e68c1 100644
+--- a/include/v8-internal.h
++++ b/include/v8-internal.h
+@@ -350,8 +350,10 @@ constexpr uint32_t kExternalPointerIndexShift = 7;
+ // can configure. If we exceed this, SegmentedTable::Initialize will throw a V8
+ // out-of-memory error when running the JetStream benchmark
+ // (https://browserbench.org/JetStream/).
+-constexpr size_t kExternalPointerTableReservationSize = 128 * MB;
+-constexpr uint32_t kExternalPointerIndexShift = 8;
++// Solen: 32 MB, because an app without memory entitlements has about 2.6 GB of
++// address space left for these tables, one set per isolate, and all other uses.
++constexpr size_t kExternalPointerTableReservationSize = 32 * MB;
++constexpr uint32_t kExternalPointerIndexShift = 10;
+ #else
+ constexpr size_t kExternalPointerTableReservationSize = 512 * MB;
+ constexpr uint32_t kExternalPointerIndexShift = 6;
+@@ -926,7 +928,11 @@ static_assert((1 << (32 - kTrustedPointerHandleShift)) == kMaxTrustedPointers,
+ // The size of the virtual memory reservation for the Wasm code pointer table.
+ // As with the other tables, a maximum table size in combination with shifted
+ // indices allows omitting bounds checks.
++#ifdef V8_TARGET_OS_IOS
++constexpr size_t kWasmCodePointerTableReservationSize = 32 * MB;
++#else
+ constexpr size_t kWasmCodePointerTableReservationSize = 128 * MB;
++#endif  // V8_TARGET_OS_IOS
+ 
+ // Constants that can be used to mark places that should be modified once
+ // certain types of objects are moved out of the sandbox and into trusted space.
+diff --git a/src/common/globals.h b/src/common/globals.h
+index 6a7f3a64..9d855a85 100644
+--- a/src/common/globals.h
++++ b/src/common/globals.h
+@@ -685,7 +685,8 @@ constexpr int kJSDispatchTableEntrySizeLog2 = 4;
+ // isolates. However, the existing built-ins PGO profiles (generated on x64)
+ // assume the default constants, so we must use the default when built-ins PGO
+ // is enabled (crbug.com/545490388).
+-constexpr size_t kJSDispatchTableReservationSize = 128 * MB;
++// Solen: 32 MB, see kExternalPointerTableReservationSize.
++constexpr size_t kJSDispatchTableReservationSize = 32 * MB;
+ #else
+ constexpr size_t kJSDispatchTableReservationSize =
+     (V8_LOWER_LIMITS_MODE_BOOL ? 1 : 16) * kJSDispatchTableEntrySize * MB;
+@@ -698,7 +699,7 @@ constexpr size_t kMaxJSDispatchEntries =
+ #ifdef V8_TARGET_ARCH_64_BIT
+ 
+ #if defined(V8_TARGET_OS_IOS) && !defined(V8_ENABLE_BUILTINS_OPTIMIZATION)
+-constexpr uint32_t kJSDispatchHandleShift = 9;
++constexpr uint32_t kJSDispatchHandleShift = 11;
+ #else
+ constexpr uint32_t kJSDispatchHandleShift = V8_LOWER_LIMITS_MODE_BOOL ? 12 : 8;
+ #endif  // defined(V8_TARGET_OS_IOS) &&

@@ -1,0 +1,5 @@
+/chromium/
+/depot_tools/
+/probe/out/
+*.ipa
+__pycache__/

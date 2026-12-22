@@ -1,0 +1,17 @@
+target_os="ios"
+target_cpu="arm64"
+target_environment="device"
+use_blink=true
+is_debug=false
+symbol_level=0
+blink_symbol_level=0
+v8_symbol_level=0
+use_siso=false
+clang_use_chrome_plugins=false
+proprietary_codecs=true
+ffmpeg_branding="Chrome"
+ios_enable_code_signing=false
+v8_enable_sandbox=false
+cppgc_enable_caged_heap=false
+v8_enable_drumbrake=true
+v8_drumbrake_bounds_checks=true

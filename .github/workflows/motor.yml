@@ -1,0 +1,155 @@
+name: Motor
+# Chromium motorunu GitHub'ın Mac'lerinde derler. Bir iş 6 saatle sınırlı olduğundan derleme turlara bölünür;
+# her tur ara çıktıyı bir sonrakine devreder.
+on:
+  workflow_dispatch:
+    inputs:
+      hedef: { description: "ninja hedefi", default: content_shell, type: string }
+      dakika: { description: "Tur başına süre (dakika, işin başından)", default: "315", type: string }
+      onceki_is: { description: "Sürdürülecek eski işin numarası (boşsa sıfırdan)", default: "", type: string }
+      onceki_ad: { description: "Eski işteki ara çıktının adı", default: ara-1, type: string }
+permissions:
+  contents: read
+  actions: read
+concurrency: { group: motor, cancel-in-progress: false }
+env:
+  HEDEF: ${{ inputs.hedef }}
+  DAKIKA: ${{ inputs.dakika }}
+jobs:
+  tur1:
+    runs-on: macos-26
+    timeout-minutes: 360
+    outputs: { bitti: "${{ steps.derle.outputs.bitti }}" }
+    steps:
+      - uses: actions/checkout@v5
+      - run: motor/tur.sh hazirla
+      - run: motor/tur.sh kaynak
+      - if: inputs.onceki_is != ''
+        uses: actions/download-artifact@v5
+        with: { name: "${{ inputs.onceki_ad }}", run-id: "${{ inputs.onceki_is }}", github-token: "${{ github.token }}", path: "${{ runner.temp }}/motor/indirilen" }
+      - run: motor/tur.sh geri_yukle
+      - id: derle
+        run: motor/tur.sh derle
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.derle.outcome == 'success'
+        with: { name: gunluk-1, path: "${{ runner.temp }}/motor/ninja.log" }
+      - run: motor/tur.sh paketle
+      - uses: actions/upload-artifact@v4
+        with: { name: ara-1, path: "${{ runner.temp }}/motor/yukle/ios.tar.zst", compression-level: 0, retention-days: 5 }
+      - if: steps.derle.outputs.bitti == 'hata'
+        run: echo "Derleme hatası; ayrıntı günlükte." && exit 1
+  tur2:
+    runs-on: macos-26
+    timeout-minutes: 360
+    outputs: { bitti: "${{ steps.derle.outputs.bitti }}" }
+    needs: tur1
+    if: needs.tur1.outputs.bitti == 'hayir'
+    steps:
+      - uses: actions/checkout@v5
+      - run: motor/tur.sh hazirla
+      - run: motor/tur.sh kaynak
+      - uses: actions/download-artifact@v5
+        with: { name: ara-1, path: "${{ runner.temp }}/motor/indirilen" }
+      - run: motor/tur.sh geri_yukle
+      - id: derle
+        run: motor/tur.sh derle
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.derle.outcome == 'success'
+        with: { name: gunluk-2, path: "${{ runner.temp }}/motor/ninja.log" }
+      - run: motor/tur.sh paketle
+      - uses: actions/upload-artifact@v4
+        with: { name: ara-2, path: "${{ runner.temp }}/motor/yukle/ios.tar.zst", compression-level: 0, retention-days: 5 }
+      - if: steps.derle.outputs.bitti == 'hata'
+        run: echo "Derleme hatası; ayrıntı günlükte." && exit 1
+  tur3:
+    runs-on: macos-26
+    timeout-minutes: 360
+    outputs: { bitti: "${{ steps.derle.outputs.bitti }}" }
+    needs: tur2
+    if: needs.tur2.outputs.bitti == 'hayir'
+    steps:
+      - uses: actions/checkout@v5
+      - run: motor/tur.sh hazirla
+      - run: motor/tur.sh kaynak
+      - uses: actions/download-artifact@v5
+        with: { name: ara-2, path: "${{ runner.temp }}/motor/indirilen" }
+      - run: motor/tur.sh geri_yukle
+      - id: derle
+        run: motor/tur.sh derle
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.derle.outcome == 'success'
+        with: { name: gunluk-3, path: "${{ runner.temp }}/motor/ninja.log" }
+      - run: motor/tur.sh paketle
+      - uses: actions/upload-artifact@v4
+        with: { name: ara-3, path: "${{ runner.temp }}/motor/yukle/ios.tar.zst", compression-level: 0, retention-days: 5 }
+      - if: steps.derle.outputs.bitti == 'hata'
+        run: echo "Derleme hatası; ayrıntı günlükte." && exit 1
+  tur4:
+    runs-on: macos-26
+    timeout-minutes: 360
+    outputs: { bitti: "${{ steps.derle.outputs.bitti }}" }
+    needs: tur3
+    if: needs.tur3.outputs.bitti == 'hayir'
+    steps:
+      - uses: actions/checkout@v5
+      - run: motor/tur.sh hazirla
+      - run: motor/tur.sh kaynak
+      - uses: actions/download-artifact@v5
+        with: { name: ara-3, path: "${{ runner.temp }}/motor/indirilen" }
+      - run: motor/tur.sh geri_yukle
+      - id: derle
+        run: motor/tur.sh derle
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.derle.outcome == 'success'
+        with: { name: gunluk-4, path: "${{ runner.temp }}/motor/ninja.log" }
+      - run: motor/tur.sh paketle
+      - uses: actions/upload-artifact@v4
+        with: { name: ara-4, path: "${{ runner.temp }}/motor/yukle/ios.tar.zst", compression-level: 0, retention-days: 5 }
+      - if: steps.derle.outputs.bitti == 'hata'
+        run: echo "Derleme hatası; ayrıntı günlükte." && exit 1
+  tur5:
+    runs-on: macos-26
+    timeout-minutes: 360
+    outputs: { bitti: "${{ steps.derle.outputs.bitti }}" }
+    needs: tur4
+    if: needs.tur4.outputs.bitti == 'hayir'
+    steps:
+      - uses: actions/checkout@v5
+      - run: motor/tur.sh hazirla
+      - run: motor/tur.sh kaynak
+      - uses: actions/download-artifact@v5
+        with: { name: ara-4, path: "${{ runner.temp }}/motor/indirilen" }
+      - run: motor/tur.sh geri_yukle
+      - id: derle
+        run: motor/tur.sh derle
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.derle.outcome == 'success'
+        with: { name: gunluk-5, path: "${{ runner.temp }}/motor/ninja.log" }
+      - run: motor/tur.sh paketle
+      - uses: actions/upload-artifact@v4
+        with: { name: ara-5, path: "${{ runner.temp }}/motor/yukle/ios.tar.zst", compression-level: 0, retention-days: 5 }
+      - if: steps.derle.outputs.bitti == 'hata'
+        run: echo "Derleme hatası; ayrıntı günlükte." && exit 1
+  tur6:
+    runs-on: macos-26
+    timeout-minutes: 360
+    outputs: { bitti: "${{ steps.derle.outputs.bitti }}" }
+    needs: tur5
+    if: needs.tur5.outputs.bitti == 'hayir'
+    steps:
+      - uses: actions/checkout@v5
+      - run: motor/tur.sh hazirla
+      - run: motor/tur.sh kaynak
+      - uses: actions/download-artifact@v5
+        with: { name: ara-5, path: "${{ runner.temp }}/motor/indirilen" }
+      - run: motor/tur.sh geri_yukle
+      - id: derle
+        run: motor/tur.sh derle
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.derle.outcome == 'success'
+        with: { name: gunluk-6, path: "${{ runner.temp }}/motor/ninja.log" }
+      - run: motor/tur.sh paketle
+      - uses: actions/upload-artifact@v4
+        with: { name: ara-6, path: "${{ runner.temp }}/motor/yukle/ios.tar.zst", compression-level: 0, retention-days: 5 }
+      - if: steps.derle.outputs.bitti == 'hata'
+        run: echo "Derleme hatası; ayrıntı günlükte." && exit 1

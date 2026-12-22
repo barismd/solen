@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Builds the Solen probe app on Linux with Chromium's clang/lld and hand-written symbol lists."""
-import hashlib, pathlib, plistlib, shutil, struct, subprocess, zipfile
+import pathlib, plistlib, shutil, subprocess, sys, zipfile
 D = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(D.parent / "tools"))
+from macho import sign
 LLVM = D.parent / "chromium/src/third_party/llvm-build/Release+Asserts"
 OUT = D / "out"; ST = OUT / "stubs"
 MIN, SDK, BID = "15.0", "18.0", "com.solen.probe"
@@ -21,32 +23,6 @@ def link(objs, out, libs):
         "-o", out, *objs, *[ST / f"{l}.tbd" for l in [*libs, "Metal"]], *[a for l in ("IOSurface", "QuartzCore", "UIKit") for a in ("-needed_library", ST / f"{l}.tbd")], next(LLVM.glob("lib/clang/*/lib/darwin/libclang_rt.ios.a")))
 # Read by the sideloading tools, which decide what to ask Apple for. Nothing here is required: the engine must also run without it.
 ENTITLEMENTS = {"com.apple.developer.kernel.increased-memory-limit": True, "get-task-allow": True}
-def sign(path, ident, info):
-    """Ad-hoc signature with entitlements; replaces the plain one written by the linker. Installers sign again with a real certificate."""
-    b = bytearray(path.read_bytes()); at = 32; sig = link_ = text = 0
-    for _ in range(struct.unpack_from("<I", b, 16)[0]):
-        cmd, size = struct.unpack_from("<II", b, at)
-        if cmd == 0x1D: sig = at
-        if cmd == 0x19 and b[at + 8:at + 24].rstrip(b"\0") == b"__LINKEDIT": link_ = at
-        if cmd == 0x19 and b[at + 8:at + 24].rstrip(b"\0") == b"__TEXT": text = struct.unpack_from("<Q", b, at + 48)[0]
-        at += size
-    limit = struct.unpack_from("<I", b, sig + 8)[0]
-    blob = lambda magic, body: struct.pack(">II", magic, len(body) + 8) + body
-    ent = blob(0xFADE7171, plistlib.dumps(ENTITLEMENTS)); req = blob(0xFADE0C01, struct.pack(">I", 0))
-    name = ident.encode() + b"\0"; pages = (limit + 4095) // 4096; special = 5; h = lambda x: hashlib.sha256(x).digest()
-    slots = [h(ent), bytes(32), bytes(32), h(req), h(info.read_bytes())]  # Slots -5 to -1.
-    hashes = 88 + len(name) + special * 32; total = hashes + pages * 32
-    cms = blob(0xFADE0B01, b""); count = 4; head = 12 + 8 * count; sizes = [total, len(req), len(ent), len(cms)]
-    end = head + sum(sizes); room = (end + 15) // 16 * 16
-    # The load commands are covered by the hashes, so they are updated first.
-    struct.pack_into("<I", b, sig + 12, room)
-    fileoff = struct.unpack_from("<Q", b, link_ + 40)[0]; new = limit + room - fileoff
-    struct.pack_into("<Q", b, link_ + 48, new); struct.pack_into("<Q", b, link_ + 32, (new + 16383) // 16384 * 16384)
-    code = b"".join(h(bytes(b[i:min(i + 4096, limit)])) for i in range(0, limit, 4096))
-    cd = struct.pack(">IIIIIIIIIBBBBIIIIQQQQ", 0xFADE0C02, total, 0x20400, 2, hashes, 88, special, pages, limit, 32, 2, 0, 12, 0, 0, 0, 0, 0, 0, text, 1) + name + b"".join(slots) + code
-    out = index = b""; pos = head
-    for kind, x in ((0, cd), (2, req), (5, ent), (0x10000, cms)): index += struct.pack(">II", kind, pos); out += x; pos += len(x)
-    path.write_bytes(bytes(b[:limit]) + (struct.pack(">III", 0xFADE0CC0, end, count) + index + out).ljust(room, b"\0"))
 def main():
     [shutil.rmtree(OUT / d, ignore_errors=True) for d in ("Payload", "stubs")]; ST.mkdir(parents=True)  # leaves out/empty-xcode alone (used by the local gn check)
     for n, (inst, syms, cls) in LIBS.items():
@@ -64,7 +40,7 @@ def main():
     plistlib.dump(base | dict(CFBundleExecutable="SolenHelper", CFBundleIdentifier=BID + ".helper", CFBundleName="SolenHelper", CFBundleDisplayName="SolenHelper", CFBundlePackageType="XPC!",
         NSExtension=dict(NSExtensionAttributes=dict(NSExtensionActivationRule="FALSEPREDICATE"), NSExtensionPointIdentifier="com.apple.ar.viewer", NSExtensionPrincipalClass="SolenHelper", NSExtensionContextClass="NSExtensionContext", NSExtensionContextHostClass="NSExtensionContext"),
         XPCService=dict(ServiceType="Application", _MultipleInstances=True, _ProcessType="App")), (ex / "Info.plist").open("wb"))
-    sign(ex / "SolenHelper", BID + ".helper", ex / "Info.plist"); sign(app / "SolenProbe", BID, app / "Info.plist")
+    sign(ex / "SolenHelper", BID + ".helper", ex / "Info.plist", ENTITLEMENTS); sign(app / "SolenProbe", BID, app / "Info.plist", ENTITLEMENTS)
     ipa = D / "SolenProbe.ipa"
     with zipfile.ZipFile(ipa, "w", zipfile.ZIP_DEFLATED) as z:
         for p in sorted((OUT / "Payload").rglob("*")):
@@ -73,4 +49,4 @@ def main():
                 i.external_attr = (0o100755 if p.suffix == "" else 0o100644) << 16; i.compress_type = zipfile.ZIP_DEFLATED
                 z.writestr(i, p.read_bytes())
     print(ipa, ipa.stat().st_size, "bytes")
-main()
+if __name__ == "__main__": main()

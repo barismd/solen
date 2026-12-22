@@ -107,6 +107,8 @@ build() {
 pack() {
   mkdir -p "$WORK/upload"
   tar --format pax -cf - -C "$SRC/out" ios | zstd -3 -T0 -q -o "$WORK/upload/ios.tar.zst"
+  # The finished app alone, for app/package.py.
+  if [ "${1:-}" = done ]; then mkdir -p "$WORK/app"; tar --format pax -cf - -C "$OUT" content_shell.app | zstd -10 -T0 -q -o "$WORK/app/content_shell.tar.zst"; ls -lh "$WORK/app"; fi
   ls -lh "$WORK/upload"
 }
-"$1"
+"$@"

@@ -1,0 +1,86 @@
+// The program iOS starts. It prepares a log the user can reach in the Files app, chooses the engine's switches and enters the
+// engine. It is built separately from the engine, on any computer, so switches can change without a new engine build.
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+typedef struct FILE_ FILE_;
+typedef struct { uint32_t magic, cpu, sub, type, ncmds, size, flags, pad; } Header;
+typedef struct { uint32_t cmd, size; } Command;
+extern int ContentAppMain(int argc, const char **argv);
+char *getenv(const char *); int snprintf(char *, size_t, const char *, ...); int dprintf(int, const char *, ...);
+int rename(const char *, const char *); int open(const char *, int, ...); int dup2(int, int); int close(int); int usleep(unsigned); long read(int, void *, size_t);
+int sysctlbyname(const char *, void *, size_t *, void *, size_t); size_t os_proc_available_memory(void); uint64_t clock_gettime_nsec_np(int);
+int pthread_create(void **, const void *, void *(*)(void *), void *); size_t strlen(const char *); char *strstr(const char *, const char *);
+uint32_t _dyld_image_count(void); const Header *_dyld_get_image_header(uint32_t); const char *_dyld_get_image_name(uint32_t);
+void NSSetUncaughtExceptionHandler(void (*)(void *)); void *objc_msgSend(void *, void *, ...); void *sel_registerName(const char *);
+void *MTLCreateSystemDefaultDevice(void);
+#define LOG(...) dprintf(2, "[launcher] " __VA_ARGS__)
+
+static uint64_t now_ms(void) { return clock_gettime_nsec_np(8) / 1000000; }
+static const char *text(void *object) {
+  void *string = object ? objc_msgSend(object, sel_registerName("description")) : 0;
+  const char *c = string ? (const char *)objc_msgSend(string, sel_registerName("UTF8String")) : 0;
+  return c ? c : "(none)";
+}
+static void on_exception(void *e) {
+  LOG("EXCEPTION %s\n%s\n%s\n", text(objc_msgSend(e, sel_registerName("name"))), text(objc_msgSend(e, sel_registerName("reason"))),
+      text(objc_msgSend(e, sel_registerName("callStackReturnAddresses"))));
+}
+// iOS ends an app that uses too much memory without any message, so the log has to show how much was left.
+static void *watch(void *unused) {
+  const uint64_t start = now_ms();
+  long last = 0;
+  for (int i = 0;; i++) {
+    long mb = (long)(os_proc_available_memory() >> 20), change = mb > last ? mb - last : last - mb;
+    if (change >= 64 || i == 20 || i == 100) { LOG("%llu ms: memory left %ld MB\n", now_ms() - start, mb); last = mb; }
+    usleep(i < 100 ? 100000 : 1000000);
+  }
+  return unused;
+}
+static void describe(void) {
+  char model[64] = "?", os[64] = "?"; size_t n = sizeof model; uint64_t ram = 0;
+  sysctlbyname("hw.machine", model, &n, 0, 0); n = sizeof os; sysctlbyname("kern.osproductversion", os, &n, 0, 0);
+  n = sizeof ram; sysctlbyname("hw.memsize", &ram, &n, 0, 0);
+  LOG("Solen " VERSION " on %s, iOS %s, RAM %llu MB, memory left %zu MB, LiveContainer %s\n", model, os, ram >> 20, os_proc_available_memory() >> 20, getenv("LC_HOME_PATH") ? "yes" : "no");
+  for (uint32_t i = 0; i < _dyld_image_count(); i++) {  // Needed to turn crash addresses into function names.
+    if (!strstr(_dyld_get_image_name(i), "content_shell_framework")) continue;
+    const Header *h = _dyld_get_image_header(i); const Command *c = (const Command *)(h + 1); const uint8_t *u = 0;
+    for (uint32_t k = 0; k < h->ncmds; k++, c = (const Command *)((const char *)c + c->size)) if (c->cmd == 0x1b) u = (const uint8_t *)(c + 1);
+    LOG("engine at %p uuid ", (const void *)h);
+    for (int k = 0; u && k < 16; k++) dprintf(2, "%02x", u[k]);
+    dprintf(2, "\n");
+  }
+  LOG("Metal device: %s\n", MTLCreateSystemDefaultDevice() ? "yes" : "NO");
+}
+int main(int argc, char **argv) {
+  static const char *args[64] = {
+    "Solen", "--single-process", "--enable-logging=stderr", "--vmodule=gpu_init=1",
+    // One process holds everything and iOS allows it about 2 GB, so V8, the tiles and the page cache get less than on a computer.
+    "--js-flags=--max-old-space-size=384,--max-semi-space-size=16", "--force-gpu-mem-available-mb=384", "--disable-features=BackForwardCache",
+  };
+  static char home[1024], path[1100], old[1100], extra[4096];
+  int n = 0;
+  while (args[n]) n++;
+  snprintf(home, sizeof home, "%s/Documents", getenv("HOME") ? getenv("HOME") : "");
+  snprintf(path, sizeof path, "%s/solen-log.txt", home); snprintf(old, sizeof old, "%s/solen-log-previous.txt", home);
+  rename(path, old);
+  int fd = open(path, 0x601, 0644);  // O_WRONLY | O_CREAT | O_TRUNC
+  if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
+  describe();
+  NSSetUncaughtExceptionHandler(on_exception);
+  void *thread; pthread_create(&thread, 0, watch, 0);
+  // Documents/solen-flags.txt: one switch or address per line, added after ours. For trying things without a new build.
+  snprintf(path, sizeof path, "%s/solen-flags.txt", home);
+  bool address = false; long size = 0;
+  if ((fd = open(path, 0)) >= 0) { size = read(fd, extra, sizeof extra - 1); close(fd); }
+  for (long i = 0; i < size && n < 62; i++) {
+    long start = i;
+    while (i < size && extra[i] != '\n' && extra[i] != '\r') i++;
+    extra[i] = 0;
+    if (i > start && extra[start] != '#') { args[n++] = extra + start; address |= extra[start] != '-'; }
+  }
+  if (!address) args[n++] = START_PAGE;
+  for (int i = 1; i < n; i++) LOG("switch %s\n", args[i]);
+  return ContentAppMain(n, args);
+}

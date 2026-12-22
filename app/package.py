@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Turns the engine build into Solen.ipa, on Linux or a Mac.   usage: app/package.py path/to/content_shell.app Solen.ipa"""
+import pathlib, plistlib, shutil, subprocess, sys, tempfile, zipfile
+HERE = pathlib.Path(__file__).resolve().parent; ROOT = HERE.parent
+sys.path.insert(0, str(ROOT / "tools"))
+import macho
+LLVM = ROOT / "chromium/src/third_party/llvm-build/Release+Asserts/bin"
+VERSION = "0.1"; ENGINE = (ROOT / "engine/VERSION").read_text().strip(); BID = "com.solen.browser"; MIN = "26.0"
+FW = "content_shell_framework"; UNUSED = "TestTraceProcessor"
+KEEP = ("Info.plist", "PkgInfo", "Assets.car", "icudtl.dat", "content_shell.pak", "Frameworks")
+# The extensions need Apple's browser entitlement; the rest is test data.
+DROP = {"content_shell", "Extensions", "net", "Ahem.ttf", "ChromiumAATTest.ttf"}
+# A bonus where the installer can get it; the engine has to start without it.
+ENTITLEMENTS = {"com.apple.developer.kernel.increased-memory-limit": True, "get-task-allow": True}
+START_PAGE = "https://example.com/"
+SYSTEM = {
+    "/usr/lib/libSystem.B.dylib": "getenv snprintf dprintf rename open dup2 close usleep read sysctlbyname os_proc_available_memory clock_gettime_nsec_np pthread_create strstr memset bzero memcpy __stack_chk_fail __stack_chk_guard _dyld_image_count _dyld_get_image_header _dyld_get_image_name",
+    "/usr/lib/libobjc.A.dylib": "objc_msgSend sel_registerName",
+    "/System/Library/Frameworks/Foundation.framework/Foundation": "NSSetUncaughtExceptionHandler",
+    "/System/Library/Frameworks/Metal.framework/Metal": "MTLCreateSystemDefaultDevice",
+}
+def run(*a): return subprocess.run([str(x) for x in a], check=True, capture_output=True, text=True).stdout
+def launcher(tmp, engine, out, sdk):
+    run(LLVM / "clang", "-target", f"arm64-apple-ios{MIN}", "-ffreestanding", "-nostdlibinc", "-Wno-incompatible-sysroot", "-Os", "-Wall", "-Werror",
+        f'-DVERSION="{VERSION} engine {ENGINE}"', f'-DSTART_PAGE="{START_PAGE}"', "-c", HERE / "launcher.c", "-o", tmp / "launcher.o")
+    stubs = []
+    for i, (name, symbols) in enumerate(SYSTEM.items()):
+        stubs.append(tmp / f"{i}.tbd")
+        stubs[-1].write_text(f"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-ios ]\ninstall-name: '{name}'\nexports:\n  - targets: [ arm64-ios ]\n    symbols: [ {', '.join('_' + s for s in symbols.split())} ]\n...\n")
+    run(LLVM / "ld64.lld", "-arch", "arm64", "-platform_version", "ios", MIN, sdk, "-adhoc_codesign", "-fixup_chains", "-dead_strip", "-rpath", "@executable_path/Frameworks", "-o", out, tmp / "launcher.o", engine, *stubs)
+def main(source, ipa):
+    source = pathlib.Path(source); extra = {p.name for p in source.iterdir()} - set(KEEP) - DROP
+    assert not extra, f"new files in the engine build, decide what to do with them: {extra}"
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = pathlib.Path(tmp); app = tmp / "Payload/Solen.app"; app.mkdir(parents=True)
+        # Always copies: the build may hard-link these files to its own sources.
+        for n in KEEP: (shutil.copytree if (source / n).is_dir() else shutil.copyfile)(source / n, app / n)
+        folder = app / f"Frameworks/{FW}.framework"; engine = folder / FW
+        assert f"(from {UNUSED})" not in run(LLVM / "llvm-nm", "-m", "-u", engine), f"{UNUSED} is needed after all"
+        shutil.rmtree(app / f"Frameworks/{UNUSED}.framework"); macho.make_optional(engine, UNUSED)
+        run(LLVM / "llvm-strip", "-x", "-S", "-D", engine)
+        p = plistlib.loads((app / "Info.plist").read_bytes())
+        launcher(tmp, engine, app / "Solen", p["DTPlatformVersion"])
+        base = {k: p[k] for k in p if k.startswith("DT") or k in ("MinimumOSVersion", "UIDeviceFamily", "CFBundleSupportedPlatforms", "BuildMachineOSBuild", "CFBundleInfoDictionaryVersion", "CFBundleDevelopmentRegion")}
+        base |= dict(CFBundleShortVersionString=VERSION, CFBundleVersion=ENGINE.split(".", 2)[2])
+        usage = {k: v.replace("content_shell", "Solen") for k, v in p.items() if k.endswith("UsageDescription") and not k.startswith("NFC")}
+        orientations = {k: v for k, v in p.items() if k.startswith(("UISupportedInterfaceOrientations", "CADisable", "NSAppTransport"))}
+        info = base | usage | orientations | dict(CFBundleExecutable="Solen", CFBundleName="Solen", CFBundleDisplayName="Solen", CFBundleIdentifier=BID, CFBundlePackageType="APPL",
+            LSRequiresIPhoneOS=True, UILaunchScreen={}, UIBackgroundModes=["audio"], UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True, UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False),
+            CFBundleURLTypes=[dict(CFBundleURLName=BID, CFBundleTypeRole="Viewer", CFBundleURLSchemes=["solen"])])
+        assert not info["CFBundleExecutable"].endswith("Runner")  # PartitionAlloc treats that name as a test and takes V8's address range.
+        for path, x in ((app, info), (folder, base | dict(CFBundleExecutable=FW, CFBundleName=FW, CFBundleIdentifier=BID + ".engine", CFBundlePackageType="FMWK"))):
+            (path / "Info.plist").write_bytes(plistlib.dumps(x, fmt=plistlib.FMT_BINARY))
+        macho.sign(engine, BID + ".engine", folder / "Info.plist", executable=False)
+        macho.sign(app / "Solen", BID, app / "Info.plist", ENTITLEMENTS)
+        for f in (engine, app / "Solen"): macho.check(f)
+        with zipfile.ZipFile(ipa, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+            for f in sorted(app.rglob("*")):
+                if not f.is_file(): continue
+                i = zipfile.ZipInfo(str(f.relative_to(tmp)), (2026, 1, 1, 0, 0, 0)); i.create_system = 3; i.compress_type = zipfile.ZIP_DEFLATED
+                i.external_attr = (0o100755 if f in (engine, app / "Solen") else 0o100644) << 16
+                with f.open("rb") as r, z.open(i, "w") as w: shutil.copyfileobj(r, w, 1 << 20)
+                print(f"{f.stat().st_size:>12,}  {f.relative_to(app)}")
+    print(ipa, f"{pathlib.Path(ipa).stat().st_size:,} bytes")
+if __name__ == "__main__": main(*sys.argv[1:])

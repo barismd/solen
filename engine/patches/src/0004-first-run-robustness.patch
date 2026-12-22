@@ -1,0 +1,75 @@
+diff --git a/base/check.cc b/base/check.cc
+index f935dbad04..368ec84050 100644
+--- a/base/check.cc
++++ b/base/check.cc
+@@ -60,7 +60,8 @@ constexpr char kCheckFailureMessageSeparator[] =
+     ;
+ 
+ LogSeverity GetDumpSeverity() {
+-#if defined(OFFICIAL_BUILD)
++// Solen: users run our builds, so these checks report like in official builds.
++#if defined(OFFICIAL_BUILD) || BUILDFLAG(IS_IOS)
+   return DCHECK_IS_ON() ? LOGGING_DCHECK : LOGGING_ERROR;
+ #else
+   // Crash outside official builds (outside user-facing builds) to detect
+diff --git a/base/debug/stack_trace_posix.cc b/base/debug/stack_trace_posix.cc
+index d4b6111077..5d1ff8ee7a 100644
+--- a/base/debug/stack_trace_posix.cc
++++ b/base/debug/stack_trace_posix.cc
+@@ -1007,6 +1007,10 @@ bool EnableInProcessStackDumping() {
+   success &= (sigaction(SIGFPE, &action, nullptr) == 0);
+   success &= (sigaction(SIGBUS, &action, nullptr) == 0);
+   success &= (sigaction(SIGSEGV, &action, nullptr) == 0);
++#if BUILDFLAG(IS_IOS)
++  // PartitionAlloc and V8 stop with a trap instruction on arm64.
++  success &= (sigaction(SIGTRAP, &action, nullptr) == 0);
++#endif
+ // On Linux, SIGSYS is reserved by the kernel for seccomp-bpf sandboxing.
+ #if !BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CHROMEOS)
+   success &= (sigaction(SIGSYS, &action, nullptr) == 0);
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+index 563fda10f9..ed4246f304 100644
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -2094,6 +2094,10 @@ bool RenderProcessHostImpl::Init() {
+     // We can't have multiple UI loops on Linux and Android, so we don't support
+     // in-process plugins.
+     options.message_pump_type = base::MessagePumpType::DEFAULT;
++#endif
++#if BUILDFLAG(IS_IOS)
++    // Threads get 1 MB by default, but V8 alone uses up to 984 KB.
++    options.stack_size = 4 * 1024 * 1024;
+ #endif
+     // As for execution sequence, this callback should have no any dependency
+     // on starting in-process-render-thread.
+diff --git a/content/shell/app/ios/shell_application_ios.mm b/content/shell/app/ios/shell_application_ios.mm
+index c50b2de08e..3b3ecf75c0 100644
+--- a/content/shell/app/ios/shell_application_ios.mm
++++ b/content/shell/app/ios/shell_application_ios.mm
+@@ -9,6 +9,7 @@
+ #include "components/crash/core/app/crashpad.h"
+ #include "content/public/app/content_main.h"
+ #include "content/public/app/content_main_runner.h"
++#include "content/public/browser/web_contents.h"
+ #include "content/shell/app/shell_main_delegate.h"
+ #include "content/shell/browser/shell.h"
+ #include "content/shell/browser/shell_browser_context.h"
+@@ -42,7 +43,18 @@ static std::unique_ptr<content::ShellMainDelegate> g_main_delegate;
+   [window makeKeyAndVisible];
+ }
+ 
++// iOS rejects graphics work in the background, and the graphics context would be
++// lost for good. A hidden page draws nothing.
++- (void)sceneDidEnterBackground:(UIScene*)scene {
++  for (content::Shell* shell : content::Shell::windows()) {
++    shell->web_contents()->WasHidden();
++  }
++}
++
+ - (void)sceneWillEnterForeground:(UIScene*)scene {
++  for (content::Shell* shell : content::Shell::windows()) {
++    shell->web_contents()->WasShown();
++  }
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+           switches::kEnableCrashReporter)) {
+     ::crash_reporter::ProcessIntermediateDumps();

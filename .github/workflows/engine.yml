@@ -33,7 +33,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always() && steps.build.outcome == 'success'
         with: { name: log-1, path: "${{ runner.temp }}/engine/ninja.log" }
-      - run: engine/build_round.sh pack
+      - run: engine/build_round.sh pack "${{ steps.build.outputs.result }}"
+      - if: steps.build.outputs.result == 'done'
+        uses: actions/upload-artifact@v4
+        with: { name: app, path: "${{ runner.temp }}/engine/app/content_shell.tar.zst", compression-level: 0, retention-days: 30 }
       - uses: actions/upload-artifact@v4
         with: { name: partial-1, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 30 }
       - if: steps.build.outputs.result == 'failed'
@@ -56,7 +59,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always() && steps.build.outcome == 'success'
         with: { name: log-2, path: "${{ runner.temp }}/engine/ninja.log" }
-      - run: engine/build_round.sh pack
+      - run: engine/build_round.sh pack "${{ steps.build.outputs.result }}"
+      - if: steps.build.outputs.result == 'done'
+        uses: actions/upload-artifact@v4
+        with: { name: app, path: "${{ runner.temp }}/engine/app/content_shell.tar.zst", compression-level: 0, retention-days: 30 }
       - uses: actions/upload-artifact@v4
         with: { name: partial-2, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 30 }
       - if: steps.build.outputs.result == 'failed'
@@ -79,7 +85,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always() && steps.build.outcome == 'success'
         with: { name: log-3, path: "${{ runner.temp }}/engine/ninja.log" }
-      - run: engine/build_round.sh pack
+      - run: engine/build_round.sh pack "${{ steps.build.outputs.result }}"
+      - if: steps.build.outputs.result == 'done'
+        uses: actions/upload-artifact@v4
+        with: { name: app, path: "${{ runner.temp }}/engine/app/content_shell.tar.zst", compression-level: 0, retention-days: 30 }
       - uses: actions/upload-artifact@v4
         with: { name: partial-3, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 30 }
       - if: steps.build.outputs.result == 'failed'
@@ -102,7 +111,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always() && steps.build.outcome == 'success'
         with: { name: log-4, path: "${{ runner.temp }}/engine/ninja.log" }
-      - run: engine/build_round.sh pack
+      - run: engine/build_round.sh pack "${{ steps.build.outputs.result }}"
+      - if: steps.build.outputs.result == 'done'
+        uses: actions/upload-artifact@v4
+        with: { name: app, path: "${{ runner.temp }}/engine/app/content_shell.tar.zst", compression-level: 0, retention-days: 30 }
       - uses: actions/upload-artifact@v4
         with: { name: partial-4, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 30 }
       - if: steps.build.outputs.result == 'failed'
@@ -125,7 +137,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always() && steps.build.outcome == 'success'
         with: { name: log-5, path: "${{ runner.temp }}/engine/ninja.log" }
-      - run: engine/build_round.sh pack
+      - run: engine/build_round.sh pack "${{ steps.build.outputs.result }}"
+      - if: steps.build.outputs.result == 'done'
+        uses: actions/upload-artifact@v4
+        with: { name: app, path: "${{ runner.temp }}/engine/app/content_shell.tar.zst", compression-level: 0, retention-days: 30 }
       - uses: actions/upload-artifact@v4
         with: { name: partial-5, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 30 }
       - if: steps.build.outputs.result == 'failed'
@@ -148,7 +163,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always() && steps.build.outcome == 'success'
         with: { name: log-6, path: "${{ runner.temp }}/engine/ninja.log" }
-      - run: engine/build_round.sh pack
+      - run: engine/build_round.sh pack "${{ steps.build.outputs.result }}"
+      - if: steps.build.outputs.result == 'done'
+        uses: actions/upload-artifact@v4
+        with: { name: app, path: "${{ runner.temp }}/engine/app/content_shell.tar.zst", compression-level: 0, retention-days: 30 }
       - uses: actions/upload-artifact@v4
         with: { name: partial-6, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 30 }
       - if: steps.build.outputs.result != 'done'

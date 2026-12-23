@@ -104,19 +104,12 @@ int main(int argc, char **argv) {
     "Solen", "--single-process", "--enable-logging=stderr", "--vmodule=gpu_init=1",
     // One process holds everything and iOS allows it about 2 GB, so V8, the tiles and the page cache get less than on a computer.
     "--js-flags=--max-old-space-size=384,--max-semi-space-size=16", "--force-gpu-mem-available-mb=384", 
-    // Without the CoreAnimation features Skia draws video into the page. Drawn as a layer, no video frame was ever freed.
-    "--disable-features=BackForwardCache,CoreAnimationRenderer,CoreAnimationHDRUnderlays",
-    "--default-trace-buffer-size-limit-in-kb=32768",
+    "--disable-features=BackForwardCache",
   };
   static char home[1024], path[1100], old[1100], extra[4096];
-  char model[64] = ""; size_t length = sizeof model; int n = 0;
+  int n = 0;
   if (argc > 0) args[0] = argv[0];
   while (args[n]) n++;
-  // The engine's own name is Chrome 999 on iOS 14, for which sites send old pages. Phones get Chrome's mobile pages, tablets its desktop ones.
-  sysctlbyname("hw.machine", model, &length, 0, 0);
-  args[n++] = !strncmp(model, "iPad", 4)
-    ? "--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" MAJOR ".0.0.0 Safari/537.36"
-    : "--user-agent=Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" MAJOR ".0.0.0 Mobile Safari/537.36";
   snprintf(home, sizeof home, "%s/Documents", getenv("HOME") ? getenv("HOME") : "");
   snprintf(path, sizeof path, "%s/solen-log.txt", home); snprintf(old, sizeof old, "%s/solen-log-previous.txt", home);
   rename(path, old);

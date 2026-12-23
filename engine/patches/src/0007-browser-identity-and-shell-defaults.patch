@@ -1,0 +1,444 @@
+diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedder_support/user_agent_utils.cc
+index afd1e4c4d2..7ef0f372e8 100644
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -307,9 +307,9 @@ std::string GetUnifiedPlatform() {
+   return "X11; Linux x86_64";
+ #elif BUILDFLAG(IS_IOS)
+   if (ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_TABLET) {
+-    return "iPad; CPU iPad OS 14_0 like Mac OS X";
++    return "Macintosh; Intel Mac OS X 10_15_7";
+   }
+-  return "iPhone; CPU iPhone OS 14_0 like Mac OS X";
++  return "Linux; Android 10; K";
+ #else
+ #error Unsupported platform
+ #endif
+@@ -591,6 +591,12 @@ std::string GetPlatformVersion() {
+   }
+ #endif
+ 
++#if BUILDFLAG(IS_IOS)
++  if (ui::GetDeviceFormFactor() != ui::DEVICE_FORM_FACTOR_TABLET) {
++    return "16.0.0";
++  }
++#endif
++
+ #if BUILDFLAG(IS_WIN)
+   return GetWindowsPlatformVersion();
+ #elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_FUCHSIA)
+@@ -630,6 +636,10 @@ std::string GetPlatformForUAMetadata() {
+ #else
+   return "Chromium OS";
+ #endif
++#elif BUILDFLAG(IS_IOS)
++  // Solen: must agree with GetUnifiedPlatform().
++  return ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_TABLET ? "macOS"
++                                                                    : "Android";
+ #else
+   return std::string(version_info::GetOSType());
+ #endif
+@@ -725,7 +735,8 @@ std::string GetCpuArchitecture() {
+     return "arm";
+   }
+ #elif BUILDFLAG(IS_IOS)
+-  return "arm";
++  return ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_TABLET ? "arm"
++                                                                    : "";
+ #elif BUILDFLAG(IS_ANDROID)
+   if (base::android::device_info::is_desktop() ||
+       base::android::device_info::is_xr()) {
+@@ -756,6 +767,8 @@ std::string GetCpuBitness() {
+           base::win::OSInfo::X86_ARCHITECTURE)
+              ? "32"
+              : "64";
++#elif BUILDFLAG(IS_IOS)
++  return ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_TABLET ? "64" : "";
+ #elif BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_FUCHSIA)
+   return "64";
+ #elif BUILDFLAG(IS_ANDROID)
+diff --git a/content/app/content_main.cc b/content/app/content_main.cc
+index 53ad968895..df3a9bbc7a 100644
+--- a/content/app/content_main.cc
++++ b/content/app/content_main.cc
+@@ -45,6 +45,7 @@
+ #include "mojo/public/cpp/platform/platform_channel.h"
+ #include "partition_alloc/buildflags.h"
+ #include "sandbox/policy/sandbox_type.h"
++#include "ui/base/device_form_factor.h"
+ #include "ui/base/ui_base_paths.h"
+ #include "ui/base/ui_base_switches.h"
+ 
+@@ -279,7 +280,9 @@ NO_STACK_PROTECTOR int RunContentProcess(
+ #if BUILDFLAG(IS_IOS)
+     base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
+     command_line->AppendSwitch(switches::kEnableViewport);
+-    command_line->AppendSwitch(embedder_support::kUseMobileUserAgent);
++    if (ui::GetDeviceFormFactor() != ui::DEVICE_FORM_FACTOR_TABLET) {
++      command_line->AppendSwitch(embedder_support::kUseMobileUserAgent);
++    }
+ 
+ #if BUILDFLAG(IS_IOS_TVOS)
+     // Set tvOS to single-process mode by default.
+diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
+index 534a47c426..81c01e0bbb 100644
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -424,6 +424,7 @@ static_library("content_shell_lib") {
+   if (is_ios) {
+     deps += [
+       "//components/application_locale_storage",
++      "//components/client_hints/browser:in_memory",
+       "//components/permissions",
+       "//components/strings:components_strings",
+       "//services/tracing/public/cpp",
+diff --git a/content/shell/browser/DEPS b/content/shell/browser/DEPS
+index 4704dcc811..c99abc6ccf 100644
+--- a/content/shell/browser/DEPS
++++ b/content/shell/browser/DEPS
+@@ -1,6 +1,7 @@
+ include_rules = [
+   "+chromeos/ash/components/dbus",
+   "+components/application_locale_storage",
++  "+components/client_hints/browser",
+   "+components/keyed_service/content",
+   "+components/metrics",
+   "+components/network_hints/browser",
+diff --git a/content/shell/browser/shell.cc b/content/shell/browser/shell.cc
+index ba9160b330..f12339ccfc 100644
+--- a/content/shell/browser/shell.cc
++++ b/content/shell/browser/shell.cc
+@@ -101,6 +101,11 @@ Shell::Shell(std::unique_ptr<WebContents> web_contents,
+     UpdateFontRendererPreferencesFromSystemSettings(
+         web_contents_->GetMutableRendererPrefs());
+   }
++#if BUILDFLAG(IS_IOS)
++  // Solen: navigator.languages; the headers use the same list.
++  web_contents_->GetMutableRendererPrefs()->accept_languages =
++      GetShellLanguage();
++#endif
+ 
+   if (!g_windows) {
+     g_windows = new std::vector<raw_ptr<Shell>>();
+diff --git a/content/shell/browser/shell_browser_context.cc b/content/shell/browser/shell_browser_context.cc
+index 8c0aa76c76..81db4dddff 100644
+--- a/content/shell/browser/shell_browser_context.cc
++++ b/content/shell/browser/shell_browser_context.cc
+@@ -35,6 +35,12 @@
+ #include "content/test/mock_background_sync_controller.h"
+ #include "third_party/blink/public/common/origin_trials/trial_token_validator.h"
+ 
++#if BUILDFLAG(IS_IOS)
++#include "components/client_hints/browser/in_memory_client_hints_controller_delegate.h"  // nogncheck
++#include "components/embedder_support/user_agent_utils.h"
++#include "url/gurl.h"
++#endif
++
+ namespace content {
+ 
+ ShellBrowserContext::ShellBrowserContext(bool off_the_record,
+@@ -140,6 +146,17 @@ ShellBrowserContext::GetPermissionControllerDelegate() {
+ 
+ ClientHintsControllerDelegate*
+ ShellBrowserContext::GetClientHintsControllerDelegate() {
++#if BUILDFLAG(IS_IOS)
++  // Solen: without a delegate, navigations carry no Sec-CH-UA headers.
++  if (!client_hints_controller_delegate_) {
++    owned_client_hints_delegate_ =
++        std::make_unique<client_hints::InMemoryClientHintsControllerDelegate>(
++            /*network_quality_tracker=*/nullptr,
++            base::BindRepeating([](const GURL&) { return true; }),
++            embedder_support::GetUserAgentMetadata());
++    client_hints_controller_delegate_ = owned_client_hints_delegate_.get();
++  }
++#endif
+   return client_hints_controller_delegate_;
+ }
+ 
+diff --git a/content/shell/browser/shell_browser_context.h b/content/shell/browser/shell_browser_context.h
+index eaf6c51dd7..8c0100bbb5 100644
+--- a/content/shell/browser/shell_browser_context.h
++++ b/content/shell/browser/shell_browser_context.h
+@@ -9,6 +9,7 @@
+ 
+ #include "base/files/file_path.h"
+ #include "base/memory/raw_ptr.h"
++#include "build/build_config.h"
+ #include "content/public/browser/browser_context.h"
+ 
+ class SimpleFactoryKey;
+@@ -81,6 +82,9 @@ class ShellBrowserContext : public BrowserContext {
+   bool ignore_certificate_errors_ = false;
+   base::FilePath path_;
+   std::unique_ptr<SimpleFactoryKey> key_;
++#if BUILDFLAG(IS_IOS)
++  std::unique_ptr<ClientHintsControllerDelegate> owned_client_hints_delegate_;
++#endif
+   raw_ptr<ClientHintsControllerDelegate> client_hints_controller_delegate_ =
+       nullptr;
+ };
+diff --git a/content/shell/browser/shell_browser_main_parts.cc b/content/shell/browser/shell_browser_main_parts.cc
+index 7fb8e85b05..bbe8b9b1cd 100644
+--- a/content/shell/browser/shell_browser_main_parts.cc
++++ b/content/shell/browser/shell_browser_main_parts.cc
+@@ -188,7 +188,15 @@ int ShellBrowserMainParts::PreMainMessageLoopRun() {
+   InitializeBrowserContexts();
+   Shell::Initialize(CreateShellPlatformDelegate());
+   net::NetModule::SetResourceProvider(PlatformResourceProvider);
++#if BUILDFLAG(IS_IOS)
++  // Solen: no debugging server unless asked for.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kRemoteDebuggingPort)) {
++    ShellDevToolsManagerDelegate::StartHttpHandler(browser_context_.get());
++  }
++#else
+   ShellDevToolsManagerDelegate::StartHttpHandler(browser_context_.get());
++#endif
+   InitializeMessageLoopContext();
+   return 0;
+ }
+diff --git a/content/shell/browser/shell_content_browser_client.cc b/content/shell/browser/shell_content_browser_client.cc
+index 09a91be032..364058c7f6 100644
+--- a/content/shell/browser/shell_content_browser_client.cc
++++ b/content/shell/browser/shell_content_browser_client.cc
+@@ -132,11 +132,17 @@
+ #endif
+ 
+ #if BUILDFLAG(IS_IOS)
++#include <CoreFoundation/CoreFoundation.h>
++
++#include "base/apple/scoped_cftyperef.h"
+ #include "base/i18n/language_tag.h"
+ #include "base/i18n/tag_converters.h"
++#include "base/strings/string_util.h"
++#include "base/strings/sys_string_conversions.h"
+ #include "components/application_locale_storage/application_locale_storage.h"  // nogncheck
+ #include "components/permissions/bluetooth_delegate_impl.h"
+ #include "content/shell/browser/bluetooth/shell_bluetooth_delegate_impl_client.h"
++#include "net/http/http_util.h"
+ #include "ui/base/l10n/l10n_util_mac.h"
+ #endif
+ 
+@@ -340,10 +346,27 @@ class ShellDigitalIdentityProvider : public content::DigitalIdentityProvider {
+ }  // namespace
+ 
+ std::string GetShellLanguage() {
++#if BUILDFLAG(IS_IOS)
++  // Solen: the languages chosen in the phone's settings, best first.
++  std::vector<std::string> languages;
++  base::apple::ScopedCFTypeRef<CFArrayRef> preferred(
++      CFLocaleCopyPreferredLanguages());
++  const CFIndex count = preferred ? CFArrayGetCount(preferred.get()) : 0;
++  for (CFIndex i = 0; i < count && i < 5; ++i) {
++    languages.push_back(base::SysCFStringRefToUTF8(static_cast<CFStringRef>(
++        CFArrayGetValueAtIndex(preferred.get(), i))));
++  }
++  if (!languages.empty()) {
++    return net::HttpUtil::ExpandLanguageList(base::JoinString(languages, ","));
++  }
++#endif
+   return "en-us,en";
+ }
+ 
+ blink::UserAgentMetadata GetShellUserAgentMetadata() {
++#if BUILDFLAG(IS_IOS)
++  return embedder_support::GetUserAgentMetadata();
++#else
+   blink::UserAgentMetadata metadata;
+ 
+   metadata.brand_version_list.emplace_back("content_shell",
+@@ -360,6 +383,7 @@ blink::UserAgentMetadata GetShellUserAgentMetadata() {
+   metadata.form_factors = {"Desktop"};
+ 
+   return metadata;
++#endif
+ }
+ 
+ ShellContentBrowserClient* ShellContentBrowserClient::Get() {
+@@ -578,6 +602,12 @@ void ShellContentBrowserClient::OverrideWebPreferences(
+     WebContents* web_contents,
+     SiteInstance& main_frame_site,
+     blink::web_pref::WebPreferences* prefs) {
++#if BUILDFLAG(IS_IOS)
++  // Solen: there are no tabs yet, and a second window would be invisible. Links
++  // for a new window open in the same page.
++  prefs->supports_multiple_windows = false;
++#endif
++
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+           switches::kForceDarkMode)) {
+     prefs->preferred_color_scheme = blink::mojom::PreferredColorScheme::kDark;
+@@ -736,6 +766,9 @@ ShellContentBrowserClient::GetLocalTracesDirectory() {
+ }
+ 
+ std::string ShellContentBrowserClient::GetUserAgent() {
++#if BUILDFLAG(IS_IOS)
++  return embedder_support::GetUserAgent();
++#else
+   const auto custom_ua = embedder_support::GetUserAgentFromCommandLine();
+   if (custom_ua.has_value()) {
+     return custom_ua.value();
+@@ -743,7 +776,7 @@ std::string ShellContentBrowserClient::GetUserAgent() {
+ 
+   std::string product =
+       base::StringPrintf("Chrome/%s.0.0.0", CONTENT_SHELL_MAJOR_VERSION);
+-#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
++#if BUILDFLAG(IS_ANDROID)
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+           embedder_support::kUseMobileUserAgent)) {
+     product += " Mobile";
+@@ -751,6 +784,7 @@ std::string ShellContentBrowserClient::GetUserAgent() {
+ #endif
+ 
+   return embedder_support::BuildUnifiedPlatformUserAgentFromProduct(product);
++#endif
+ }
+ 
+ blink::UserAgentMetadata ShellContentBrowserClient::GetUserAgentMetadata() {
+@@ -817,6 +851,23 @@ void ShellContentBrowserClient::ConfigureNetworkContextParams(
+         cert_verifier_creation_params) {
+   ConfigureNetworkContextParamsForShell(context, network_context_params,
+                                         cert_verifier_creation_params);
++#if BUILDFLAG(IS_IOS)
++  // Solen: without file paths, cookies and the cache are lost at every restart.
++  if (!in_memory && !context->IsOffTheRecord()) {
++    const base::FilePath path =
++        context->GetPath().Append(relative_partition_path);
++    network_context_params->file_paths =
++        network::mojom::NetworkContextFilePaths::New();
++    auto& paths = *network_context_params->file_paths;
++    paths.data_directory = path.AppendASCII("Network");
++    paths.cookie_database_name = base::FilePath("Cookies");
++    paths.http_cache_directory =
++        path.AppendASCII("Cache").AppendASCII("Cache_Data");
++    network_context_params->http_cache_max_size = 128 * 1024 * 1024;
++    network_context_params->restore_old_session_cookies = true;
++    network_context_params->persist_session_cookies = true;
++  }
++#endif
+ }
+ 
+ std::vector<base::FilePath>
+@@ -882,7 +933,12 @@ void ShellContentBrowserClient::ConfigureNetworkContextParamsForShell(
+     cert_verifier::mojom::CertVerifierCreationParams*
+         cert_verifier_creation_params) {
+   context_params->user_agent = GetUserAgent();
++#if BUILDFLAG(IS_IOS)
++  context_params->accept_language =
++      net::HttpUtil::GenerateAcceptLanguageHeader(GetAcceptLangs(context));
++#else
+   context_params->accept_language = GetAcceptLangs(context);
++#endif
+   context_params->enable_zstd = true;
+   auto exempt_header =
+       base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
+diff --git a/content/shell/browser/shell_permission_manager.cc b/content/shell/browser/shell_permission_manager.cc
+index d11ec878e0..2d1aeb646a 100644
+--- a/content/shell/browser/shell_permission_manager.cc
++++ b/content/shell/browser/shell_permission_manager.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "base/command_line.h"
+ #include "base/functional/callback.h"
++#include "build/build_config.h"
+ #include "components/content_settings/core/common/features.h"
+ #include "components/permissions/permission_util.h"
+ #include "content/public/browser/permission_controller.h"
+@@ -25,6 +26,19 @@ namespace content {
+ namespace {
+ 
+ bool IsAllowlistedPermissionType(PermissionType permission) {
++#if BUILDFLAG(IS_IOS)
++  // Solen: there is no prompt yet, so nothing private is granted silently. Copy
++  // buttons work.
++  if (permission == PermissionType::GEOLOCATION ||
++      permission == PermissionType::GEOLOCATION_APPROXIMATE ||
++      permission == PermissionType::IDLE_DETECTION ||
++      permission == PermissionType::NFC) {
++    return false;
++  }
++  if (permission == PermissionType::CLIPBOARD_SANITIZED_WRITE) {
++    return true;
++  }
++#endif
+   switch (permission) {
+     case PermissionType::GEOLOCATION:
+     case PermissionType::GEOLOCATION_APPROXIMATE:
+diff --git a/content/shell/browser/shell_platform_delegate_ios.mm b/content/shell/browser/shell_platform_delegate_ios.mm
+index 6ad1261df8..037eee6f81 100644
+--- a/content/shell/browser/shell_platform_delegate_ios.mm
++++ b/content/shell/browser/shell_platform_delegate_ios.mm
+@@ -7,6 +7,7 @@
+ #import <UIKit/UIKit.h>
+ 
+ #include "base/files/file.h"
++#include "base/strings/escape.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/trace_event/trace_config.h"
+ #include "content/public/browser/browser_accessibility_state.h"
+@@ -393,17 +394,6 @@ constexpr ui::AXMode kVoiceOverEnabledAXMode =
+ 
+   __weak ContentShellWindowDelegate* weakSelf = self;
+ 
+-  bool jitEnabled = content::ShellContentBrowserClient::Get()->IsJITEnabled();
+-  NSString* jit_label = jitEnabled ? @"Disable JIT" : @"Enable JIT";
+-  [alertController
+-      addAction:[UIAlertAction
+-                    actionWithTitle:jit_label
+-                              style:UIAlertActionStyleDefault
+-                            handler:^(UIAlertAction* action) {
+-                              content::ShellContentBrowserClient::Get()
+-                                  ->SetJITEnabled(!jitEnabled);
+-                            }]];
+-
+   if ([_tracingHandler isTracing]) {
+     [alertController
+         addAction:[UIAlertAction actionWithTitle:@"End Tracing"
+@@ -480,9 +470,14 @@ constexpr ui::AXMode kVoiceOverEnabledAXMode =
+   std::string fieldValue = base::SysNSStringToUTF8(field.text);
+   GURL url(fieldValue);
+   if (!url.has_scheme()) {
+-    // TODOD(dtapuska): Fix this to URL encode the query.
+-    std::string searchUrl = "https://www.google.com/search?q=" + fieldValue;
+-    url = GURL(searchUrl);
++    if (fieldValue.find('.') != std::string::npos &&
++        fieldValue.find(' ') == std::string::npos) {
++      url = GURL("https://" + fieldValue);
++    }
++    if (!url.is_valid() || !url.has_scheme()) {
++      url = GURL("https://www.google.com/search?q=" +
++                 base::EscapeQueryParamValue(fieldValue, /*use_plus=*/true));
++    }
+   }
+   [_urlField resignFirstResponder];
+   _shell->LoadURL(url);
+@@ -554,6 +549,8 @@ constexpr ui::AXMode kVoiceOverEnabledAXMode =
+       /*convert_to_legacy_json=*/true);
+ 
+   perfettoConfig.set_write_into_file(true);
++  // Solen: 200 MiB by default, too much of the address space an app gets here.
++  perfettoConfig.mutable_buffers()->front().set_size_kb(32 * 1024);
+   _tracingSession =
+       perfetto::Tracing::NewTrace(perfetto::BackendType::kCustomBackend);
+ 
+diff --git a/third_party/blink/renderer/core/execution_context/navigator_base.cc b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+index 83f427c5ec..5816d5469b 100644
+--- a/third_party/blink/renderer/core/execution_context/navigator_base.cc
++++ b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+@@ -73,6 +73,16 @@ String NavigatorBase::platform() const {
+   if (!RuntimeEnabledFeatures::ReduceUserAgentMinorVersionEnabled()) {
+     return NavigatorID::platform();
+   }
++#endif
++#if BUILDFLAG(IS_IOS)
++  // Solen: follow the User-Agent, so that the two always agree.
++  const String agent = userAgent();
++  if (agent.contains("Android")) {
++    return "Linux armv81";
++  }
++  if (agent.contains("Macintosh")) {
++    return "MacIntel";
++  }
+ #endif
+   return GetReducedNavigatorPlatform();
+ }

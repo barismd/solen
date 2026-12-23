@@ -5,7 +5,7 @@ HERE = pathlib.Path(__file__).resolve().parent; ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import macho
 LLVM = ROOT / "chromium/src/third_party/llvm-build/Release+Asserts/bin"
-VERSION = "0.1"; ENGINE = (ROOT / "engine/VERSION").read_text().strip(); BID = "com.solen.browser"; MIN = "26.0"
+VERSION = "0.2"; ENGINE = (ROOT / "engine/VERSION").read_text().strip(); BID = "com.solen.browser"; MIN = "26.0"
 FW = "content_shell_framework"; UNUSED = "TestTraceProcessor"
 KEEP = ("Info.plist", "PkgInfo", "Assets.car", "icudtl.dat", "content_shell.pak", "Frameworks")
 # The extensions need Apple's browser entitlement; the rest is test data.
@@ -14,7 +14,7 @@ DROP = {"content_shell", "Extensions", "net", "Ahem.ttf", "ChromiumAATTest.ttf"}
 ENTITLEMENTS = {"com.apple.developer.kernel.increased-memory-limit": True, "get-task-allow": True}
 START_PAGE = "https://example.com/"
 SYSTEM = {
-    "/usr/lib/libSystem.B.dylib": "getenv snprintf dprintf rename open dup2 close usleep read sysctlbyname os_proc_available_memory clock_gettime_nsec_np pthread_create strstr strlen strncmp memset bzero memcpy __stack_chk_fail __stack_chk_guard _dyld_image_count _dyld_get_image_header _dyld_get_image_name",
+    "/usr/lib/libSystem.B.dylib": "getenv snprintf dprintf rename open dup2 close usleep read sysctlbyname os_proc_available_memory clock_gettime_nsec_np pthread_create strstr strlen strncmp dlsym mach_task_self_ mach_vm_region memset bzero memcpy __stack_chk_fail __stack_chk_guard _dyld_image_count _dyld_get_image_header _dyld_get_image_name",
     "/usr/lib/libobjc.A.dylib": "objc_msgSend sel_registerName",
     "/System/Library/Frameworks/Foundation.framework/Foundation": "NSSetUncaughtExceptionHandler",
     "/System/Library/Frameworks/Metal.framework/Metal": "MTLCreateSystemDefaultDevice",
@@ -22,7 +22,7 @@ SYSTEM = {
 def run(*a): return subprocess.run([str(x) for x in a], check=True, capture_output=True, text=True).stdout
 def launcher(tmp, engine, out, sdk):
     run(LLVM / "clang", "-target", f"arm64-apple-ios{MIN}", "-ffreestanding", "-nostdlibinc", "-Wno-incompatible-sysroot", "-Os", "-Wall", "-Werror",
-        f'-DVERSION="{VERSION} engine {ENGINE}"', f'-DSTART_PAGE="{START_PAGE}"', "-c", HERE / "launcher.c", "-o", tmp / "launcher.o")
+        f'-DVERSION="{VERSION} engine {ENGINE}"', f'-DMAJOR="{ENGINE.split(".")[0]}"', f'-DSTART_PAGE="{START_PAGE}"', "-c", HERE / "launcher.c", "-o", tmp / "launcher.o")
     stubs = []
     for i, (name, symbols) in enumerate(SYSTEM.items()):
         stubs.append(tmp / f"{i}.tbd")

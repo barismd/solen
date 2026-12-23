@@ -1,0 +1,83 @@
+diff --git a/media/audio/ios/audio_session_manager_ios.mm b/media/audio/ios/audio_session_manager_ios.mm
+index 4d41716a6e..5e64e74cc2 100644
+--- a/media/audio/ios/audio_session_manager_ios.mm
++++ b/media/audio/ios/audio_session_manager_ios.mm
+@@ -29,20 +29,15 @@ AudioSessionManagerIOS::AudioSessionManagerIOS() {
+   NSError* error = nil;
+   AVAudioSessionCategoryOptions options;
+ #if !BUILDFLAG(IS_IOS_TVOS)
+-  options = AVAudioSessionCategoryOptionAllowBluetooth |
+-            AVAudioSessionCategoryOptionAllowBluetoothA2DP |
+-            AVAudioSessionCategoryOptionDefaultToSpeaker |
+-            AVAudioSessionCategoryOptionMixWithOthers;
++  // Solen: playback only, because pages cannot use the microphone yet. With
++  // recording, Bluetooth headphones can drop to call quality.
++  options = AVAudioSessionCategoryOptionMixWithOthers;
+ #else
+   options = 0;
+ #endif
+ 
+   AVAudioSessionCategory category;
+-#if !BUILDFLAG(IS_IOS_TVOS)
+-  category = AVAudioSessionCategoryPlayAndRecord;
+-#else
+   category = AVAudioSessionCategoryPlayback;
+-#endif
+ 
+   [audio_session setCategory:category
+                         mode:AVAudioSessionModeDefault
+@@ -87,7 +82,9 @@ AudioSessionManagerIOS::AudioSessionManagerIOS() {
+ 
+   // Find the desired audio output device
+   AVAudioSessionRouteDescription* currentRoute = [audio_session currentRoute];
+-  if ([currentRoute.outputs count] > 0) {
++  // The port can only be overridden while recording is allowed.
++  if ([category isEqualToString:AVAudioSessionCategoryPlayAndRecord] &&
++      [currentRoute.outputs count] > 0) {
+ #if !BUILDFLAG(IS_IOS_TVOS)
+     AVAudioSessionPortDescription* output = currentRoute.outputs.firstObject;
+     if ([output.portType isEqualToString:AVAudioSessionPortBuiltInReceiver] ||
+diff --git a/media/gpu/mac/video_toolbox_decompression_session_manager.mm b/media/gpu/mac/video_toolbox_decompression_session_manager.mm
+index 3791b7678d..41fa1780f1 100644
+--- a/media/gpu/mac/video_toolbox_decompression_session_manager.mm
++++ b/media/gpu/mac/video_toolbox_decompression_session_manager.mm
+@@ -307,8 +307,16 @@ bool VideoToolboxDecompressionSessionManager::CreateSession(
+     }
+   }
+ 
++#if BUILDFLAG(IS_IOS)
++  // Solen: VideoToolboxFrameConverter requires frames backed by an IOSurface.
++  NSDictionary* image_config = @{
++    CFToNSPtrCast(kCVPixelBufferPixelFormatTypeKey) : @(pixel_format),
++    CFToNSPtrCast(kCVPixelBufferIOSurfacePropertiesKey) : @{}
++  };
++#else
+   NSDictionary* image_config =
+       @{CFToNSPtrCast(kCVPixelBufferPixelFormatTypeKey) : @(pixel_format)};
++#endif
+ 
+   // Create the session.
+   if (!decompression_session_->Create(format, NSToCFPtrCast(decoder_config),
+diff --git a/media/gpu/mac/video_toolbox_video_decoder.cc b/media/gpu/mac/video_toolbox_video_decoder.cc
+index e09a968faa..871eb901e7 100644
+--- a/media/gpu/mac/video_toolbox_video_decoder.cc
++++ b/media/gpu/mac/video_toolbox_video_decoder.cc
+@@ -48,11 +48,15 @@ bool SupportsH264() {
+ bool InitializeVP9() {
+ #if BUILDFLAG(IS_MAC)
+   VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9);
+-  return VTIsHardwareDecodeSupported(kCMVideoCodecType_VP9);
+ #else
+-  // TODO(crbug.com/40269929): Enable VP9 on iOS.
+-  return false;
++  // Solen: public on iOS since 26.2. Without it, VP9 stays in software.
++  if (__builtin_available(iOS 26.2, tvOS 26.2, *)) {
++    VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9);
++  }
+ #endif
++  const bool supported = VTIsHardwareDecodeSupported(kCMVideoCodecType_VP9);
++  LOG(ERROR) << "Hardware VP9: " << supported;
++  return supported;
+ }
+ 
+ bool SupportsVP9() {

@@ -1,0 +1,104 @@
+diff --git a/media/gfx/mappable_shared_image_video_frame_pool.cc b/media/gfx/mappable_shared_image_video_frame_pool.cc
+index 4596199da1..5c026b6c93 100644
+--- a/media/gfx/mappable_shared_image_video_frame_pool.cc
++++ b/media/gfx/mappable_shared_image_video_frame_pool.cc
+@@ -133,8 +133,16 @@ class MappableSharedImageVideoFramePool::PoolImpl
+   // and prone to leakage. Switch this to pass around std::unique_ptr
+   // such that callers own resource explicitly.
+   struct FrameResource {
+-    explicit FrameResource(scoped_refptr<gpu::ClientSharedImage> shared_image)
+-        : shared_image(std::move(shared_image)) {}
++    // Solen: bytes held by all pools of the process, see kMaxPoolBytes.
++    static inline std::atomic<size_t> total_bytes{0};
++
++    explicit FrameResource(scoped_refptr<gpu::ClientSharedImage> image)
++        : shared_image(std::move(image)),
++          bytes(shared_image->format().EstimatedSizeInBytes(
++              shared_image->size())) {
++      total_bytes += bytes;
++    }
++    ~FrameResource() { total_bytes -= bytes; }
+ 
+     void MarkUsed() {
+       is_used_ = true;
+@@ -160,6 +168,8 @@ class MappableSharedImageVideoFramePool::PoolImpl
+ 
+     int32_t buffer_id = -1;
+     scoped_refptr<gpu::ClientSharedImage> shared_image;
++    // Declared after `shared_image`, which its initializer reads.
++    const size_t bytes;
+ 
+     // Currently when MappableSI is used to represent the resource,
+     // Map() and UnMap() happens in different methods and are not scoped in the
+@@ -1242,6 +1252,21 @@ MappableSharedImageVideoFramePool::PoolImpl::GetOrCreateFrameResource(
+   }
+ #endif
+ 
++#if BUILDFLAG(IS_IOS)
++  // Solen: a hard limit, so that frames which are not returned can never use up
++  // the memory of the app. Without a resource the software frame is passed on
++  // and VideoResourceUpdater uploads it.
++  constexpr size_t kMaxPoolBytes = 192 * 1024 * 1024;
++  if (FrameResource::total_bytes + si_format.EstimatedSizeInBytes(size) >
++      kMaxPoolBytes) {
++    static std::atomic<bool> logged{false};
++    if (!logged.exchange(true)) {
++      LOG(ERROR) << "Video frame pool limit reached at " << size.ToString();
++    }
++    return nullptr;
++  }
++#endif
++
+   // Create a Mappable shared image.
+   auto shared_image =
+       sii->CreateSharedImage({si_format, size, color_space, si_usage,
+diff --git a/ui/gfx/gpu_memory_buffer_handle.cc b/ui/gfx/gpu_memory_buffer_handle.cc
+index 42aac69fdc..85cf80db11 100644
+--- a/ui/gfx/gpu_memory_buffer_handle.cc
++++ b/ui/gfx/gpu_memory_buffer_handle.cc
+@@ -121,7 +121,9 @@ GpuMemoryBufferHandle::GpuMemoryBufferHandle(ScopedIOSurface io_surface)
+       io_surface_(std::move(io_surface)) {
+   CHECK(io_surface_);
+ #if BUILDFLAG(IS_IOS)
+-  io_surface_mach_port_.reset(IOSurfaceCreateMachPort(io_surface_.get()));
++  // Solen: no mach port here. A live port counts as a use of the IOSurface, so
++  // IOSurfaceIsInUse() would stay true and overlays would never be released.
++  // The port is created when the handle is sent.
+   ExportIOSurfaceSharedMemoryRegion(
+       io_surface_.get(), io_surface_shared_memory_region_,
+       io_surface_plane_strides_, io_surface_plane_offsets_);
+diff --git a/ui/gfx/mojom/native_handle_types_mojom_traits.cc b/ui/gfx/mojom/native_handle_types_mojom_traits.cc
+index 22313e64a5..e533b77848 100644
+--- a/ui/gfx/mojom/native_handle_types_mojom_traits.cc
++++ b/ui/gfx/mojom/native_handle_types_mojom_traits.cc
+@@ -246,8 +246,13 @@ IOSurfaceHandle UnionTraits<gfx::mojom::GpuMemoryBufferPlatformHandleDataView,
+   IOSurfaceHandle io_surface_handle;
+   gfx::ScopedRefCountedIOSurfaceMachPort io_surface_mach_port;
+ #if BUILDFLAG(IS_IOS)
+-  io_surface_handle.mach_send_right.reset(
+-      gmb_handle.io_surface_mach_port_.release());
++  if (gmb_handle.io_surface_) {
++    io_surface_handle.mach_send_right.reset(
++        IOSurfaceCreateMachPort(gmb_handle.io_surface_.get()));
++  } else {
++    io_surface_handle.mach_send_right.reset(
++        gmb_handle.io_surface_mach_port_.release());
++  }
+   io_surface_handle.shared_memory_region =
+       std::move(gmb_handle.io_surface_shared_memory_region_);
+   io_surface_handle.plane_strides = gmb_handle.io_surface_plane_strides_;
+@@ -283,8 +288,12 @@ bool UnionTraits<gfx::mojom::GpuMemoryBufferPlatformHandleDataView,
+         gmb_handle->io_surface_.reset();
+       }
+ #if BUILDFLAG(IS_IOS)
+-      gmb_handle->io_surface_mach_port_.reset(
+-          io_surface_handle.mach_send_right.release());
++      // Solen: keep the port only if the IOSurface could not be opened here (a
++      // sandboxed renderer). Otherwise it closes with `io_surface_handle`.
++      if (!gmb_handle->io_surface_) {
++        gmb_handle->io_surface_mach_port_.reset(
++            io_surface_handle.mach_send_right.release());
++      }
+       gmb_handle->io_surface_shared_memory_region_ =
+           std::move(io_surface_handle.shared_memory_region);
+       gmb_handle->io_surface_plane_strides_ = io_surface_handle.plane_strides;

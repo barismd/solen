@@ -14,7 +14,8 @@ int sysctlbyname(const char *, void *, size_t *, void *, size_t); size_t os_proc
 int pthread_create(void **, const void *, void *(*)(void *), void *); size_t strlen(const char *); char *strstr(const char *, const char *); int strncmp(const char *, const char *, size_t);
 uint32_t _dyld_image_count(void); const Header *_dyld_get_image_header(uint32_t); const char *_dyld_get_image_name(uint32_t);
 void NSSetUncaughtExceptionHandler(void (*)(void *)); void *objc_msgSend(void *, void *, ...); void *sel_registerName(const char *);
-void *MTLCreateSystemDefaultDevice(void);
+void *MTLCreateSystemDefaultDevice(void); void *dlsym(void *, const char *);
+extern unsigned mach_task_self_; int mach_vm_region(unsigned, uint64_t *, uint64_t *, int, void *, unsigned *, unsigned *);
 #define LOG(...) dprintf(2, "[launcher] " __VA_ARGS__)
 
 static uint64_t now_ms(void) { return clock_gettime_nsec_np(8) / 1000000; }
@@ -27,13 +28,40 @@ static void on_exception(void *e) {
   LOG("EXCEPTION %s\n%s\n%s\n", text(objc_msgSend(e, sel_registerName("name"))), text(objc_msgSend(e, sel_registerName("reason"))),
       text(objc_msgSend(e, sel_registerName("callStackReturnAddresses"))));
 }
+// Which kind of memory fills the app: size and resident part per kernel tag, and the largest free address range.
+// Tags: 1-11 system malloc, 30 stacks, 51 layers, 88 IOSurface, 100 GPU, 253 PartitionAlloc, 255 V8; others are in vm_statistics.h.
+static void map(void) {
+  static struct { uint64_t size, resident; } tag[256];
+  for (int i = 0; i < 256; i++) tag[i].size = tag[i].resident = 0;
+  uint64_t at = 0, size = 0, end = 0, gap = 0; unsigned count = 9, port = 0, regions = 0;
+  uint32_t info[9];  // vm_region_extended_info: protection, user_tag, pages_resident, ...
+  while (!mach_vm_region(mach_task_self_, &at, &size, 13, info, &count, &port) && size) {
+    if (end && at - end > gap) gap = at - end;
+    if (info[1] < 256) { tag[info[1]].size += size; tag[info[1]].resident += (uint64_t)info[2] << 14; }
+    end = at += size; count = 9; regions++;
+  }
+  LOG("%u regions, largest inner gap %llu MB, tag:mapped/resident MB", regions, gap >> 20);
+  for (int i = 0; i < 256; i++) if (tag[i].size >> 23) dprintf(2, " %d:%llu/%llu", i, tag[i].size >> 20, tag[i].resident >> 20);
+  dprintf(2, "\n");
+}
+static void codecs(void) {
+  uint8_t (*supported)(uint32_t) = (uint8_t (*)(uint32_t))dlsym((void *)-2, "VTIsHardwareDecodeSupported");
+  void (*add)(uint32_t) = (void (*)(uint32_t))dlsym((void *)-2, "VTRegisterSupplementalVideoDecoderIfAvailable");
+  if (!supported) { LOG("no VideoToolbox\n"); return; }
+  int before = supported('vp09');
+  if (add) add('vp09');
+  LOG("hardware video: H.264 %d, HEVC %d, AV1 %d, VP9 %d, after registering (%s) %d\n", supported('avc1'), supported('hvc1'), supported('av01'), before, add ? "available" : "missing", supported('vp09'));
+}
 // iOS ends an app that uses too much memory without any message, so the log has to show how much was left.
 static void *watch(void *unused) {
   const uint64_t start = now_ms();
-  long last = 0;
+  long last = 0, mapped = 0;
   for (int i = 0;; i++) {
     long mb = (long)(os_proc_available_memory() >> 20), change = mb > last ? mb - last : last - mb;
     if (change >= 64 || i == 20 || i == 100) { LOG("%llu ms: memory left %ld MB\n", now_ms() - start, mb); last = mb; }
+    if (i == 100) codecs();
+    if (i == 100 || mapped - mb >= 256) { map(); mapped = mb; }
+    if (mb > mapped) mapped = mb;
     usleep(i < 100 ? 100000 : 1000000);
   }
   return unused;
@@ -75,12 +103,20 @@ int main(int argc, char **argv) {
   static const char *args[64] = {
     "Solen", "--single-process", "--enable-logging=stderr", "--vmodule=gpu_init=1",
     // One process holds everything and iOS allows it about 2 GB, so V8, the tiles and the page cache get less than on a computer.
-    "--js-flags=--max-old-space-size=384,--max-semi-space-size=16", "--force-gpu-mem-available-mb=384", "--disable-features=BackForwardCache",
+    "--js-flags=--max-old-space-size=384,--max-semi-space-size=16", "--force-gpu-mem-available-mb=384", 
+    // Without the CoreAnimation features Skia draws video into the page. Drawn as a layer, no video frame was ever freed.
+    "--disable-features=BackForwardCache,CoreAnimationRenderer,CoreAnimationHDRUnderlays",
+    "--default-trace-buffer-size-limit-in-kb=32768",
   };
   static char home[1024], path[1100], old[1100], extra[4096];
-  int n = 0;
+  char model[64] = ""; size_t length = sizeof model; int n = 0;
   if (argc > 0) args[0] = argv[0];
   while (args[n]) n++;
+  // The engine's own name is Chrome 999 on iOS 14, for which sites send old pages. Phones get Chrome's mobile pages, tablets its desktop ones.
+  sysctlbyname("hw.machine", model, &length, 0, 0);
+  args[n++] = !strncmp(model, "iPad", 4)
+    ? "--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" MAJOR ".0.0.0 Safari/537.36"
+    : "--user-agent=Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" MAJOR ".0.0.0 Mobile Safari/537.36";
   snprintf(home, sizeof home, "%s/Documents", getenv("HOME") ? getenv("HOME") : "");
   snprintf(path, sizeof path, "%s/solen-log.txt", home); snprintf(old, sizeof old, "%s/solen-log-previous.txt", home);
   rename(path, old);

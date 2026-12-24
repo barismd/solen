@@ -39,8 +39,7 @@ struct StartPage: View {
     }
 
     private var recent: [Page] {
-        var hosts = Set<String>()
-        return Array(model.history.lazy.filter { hosts.insert(URL(string: $0.address)?.host() ?? $0.address).inserted }.prefix(8))
+        model.history.distinct(12) { URL(string: $0.address)?.host() ?? $0.address }
     }
 
     @ViewBuilder private func section(_ title: String, _ pages: [Page]) -> some View {
@@ -51,7 +50,7 @@ struct StartPage: View {
                     ForEach(pages) { page in
                         Button { open(page.address) } label: {
                             VStack(spacing: 7) {
-                                Icon(image: nil, name: page.title, size: 56)
+                                Icon(image: Icons.image(for: page.address), name: page.title, size: 56)
                                 Text(page.title).font(.caption).lineLimit(2).multilineTextAlignment(.center).foregroundStyle(.primary)
                             }
                             .frame(maxWidth: .infinity)
@@ -82,10 +81,10 @@ struct PageRow: View {
     let page: Page
     var body: some View {
         HStack(spacing: 12) {
-            Icon(image: nil, name: page.title, size: 30)
+            Icon(image: Icons.image(for: page.address), name: page.title, size: 30)
             VStack(alignment: .leading, spacing: 2) {
-                Text(page.title).lineLimit(1).foregroundStyle(.primary)
-                Text(page.address).font(.caption).lineLimit(1).foregroundStyle(.secondary)
+                Text(page.title).lineLimit(1).foregroundStyle(Color.primary)
+                Text(page.address).font(.caption).lineLimit(1).foregroundStyle(Color.secondary)
             }
         }
     }
@@ -107,7 +106,7 @@ struct TabStrip: View {
                 .onChange(of: model.current?.id) { _, id in withAnimation { reader.scrollTo(id) } }
             }
             Button(L("New Tab"), systemImage: "plus") { model.open("") }
-                .labelStyle(.iconOnly).frame(width: 44, height: 40)
+                .labelStyle(.iconOnly).foregroundStyle(Color.primary).frame(width: 44, height: 40)
         }
     }
 }
@@ -118,14 +117,15 @@ private struct StripItem: View {
     var body: some View {
         let selected = model.current === tab
         HStack(spacing: 8) {
-            Icon(image: tab.icon, name: tab.name, size: 18)
-            Text(tab.name).font(.footnote).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+            if tab.isPrivate { Image(systemName: "hand.raised.fill").font(.caption2) } else { Icon(image: tab.icon, name: tab.name, size: 18) }
+            Text(tab.name).font(.footnote.weight(selected ? .medium : .regular)).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
             if tab.playing { Image(systemName: "speaker.wave.2.fill").font(.caption2) }
-            Button(L("Close Tab"), systemImage: "xmark") { model.close(tab) }.labelStyle(.iconOnly).font(.caption2)
+            Button(L("Close Tab"), systemImage: "xmark") { model.close(tab) }.labelStyle(.iconOnly).font(.caption2).foregroundStyle(.secondary)
         }
+        .foregroundStyle(selected ? Color.primary : Color.secondary)
         .padding(.horizontal, 10)
         .frame(width: 190, height: 34)
-        .background(selected ? AnyShapeStyle(.tint.opacity(0.18)) : AnyShapeStyle(.quaternary.opacity(0.5)), in: .capsule)
+        .background(selected ? Color(.secondarySystemFill) : .clear, in: .capsule)
         .contentShape(.capsule)
         .onTapGesture { model.select(tab) }
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)

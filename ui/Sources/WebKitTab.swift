@@ -2,7 +2,8 @@ import UIKit
 import WebKit
 
 /// A tab drawn by Apple's engine instead of Chromium. It runs in Apple's own process with JIT and can play protected
-/// video, so it helps with the few pages that are too heavy for an engine without JIT. Extensions do not reach it.
+/// video, so it helps with the few pages that are too heavy for an engine without JIT, and it keeps private tabs
+/// apart from the others. Extensions do not reach it.
 final class WebKitTab: NSObject, SolenTab, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     private let web: WKWebView
     private weak var ui: (any SolenUI)?
@@ -12,7 +13,8 @@ final class WebKitTab: NSObject, SolenTab, WKNavigationDelegate, WKUIDelegate, W
     let isPrivate: Bool
     private(set) var crashed = false
 
-    private static let privateStore = WKWebsiteDataStore.nonPersistent()
+    private static var privateStore = WKWebsiteDataStore.nonPersistent()
+    static func forgetPrivatePages() { privateStore = .nonPersistent() }
 
     init(address: String, isPrivate: Bool, ui: any SolenUI, configuration: WKWebViewConfiguration? = nil) {
         let setup = configuration ?? WKWebViewConfiguration()
@@ -52,7 +54,7 @@ final class WebKitTab: NSObject, SolenTab, WKNavigationDelegate, WKUIDelegate, W
     var canGoForward: Bool { web.canGoForward }
     var secure: Bool { web.url?.scheme == "https" && web.hasOnlySecureContent }
     private(set) var playing = false
-    var icon: UIImage? { nil }
+    private(set) var icon: UIImage?
     var desktopSite: Bool {
         get { web.configuration.defaultWebpagePreferences.preferredContentMode == .desktop }
         set { web.configuration.defaultWebpagePreferences.preferredContentMode = newValue ? .desktop : .mobile; web.reload() }
@@ -116,6 +118,18 @@ final class WebKitTab: NSObject, SolenTab, WKNavigationDelegate, WKUIDelegate, W
 
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { download.delegate = self }
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { download.delegate = self }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        web.evaluateJavaScript("[...document.querySelectorAll('link[rel~=icon], link[rel=apple-touch-icon]')].pop()?.href ?? location.origin + '/favicon.ico'") { [weak self] found, _ in
+            guard let url = (found as? String).flatMap(URL.init(string:)), url.scheme == "https" else { return }
+            let session = URLSession(configuration: .ephemeral)
+            defer { session.finishTasksAndInvalidate() }
+            session.dataTask(with: url) { data, _, _ in
+                guard let data, let image = UIImage(data: data) else { return }
+                DispatchQueue.main.async { self?.icon = image; self?.changed() }
+            }.resume()
+        }
+    }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { crashed = true; changed() }
 

@@ -103,7 +103,7 @@ final class BrowserController: UIViewController {
         } else if isWide {
             strip.view.frame = CGRect(x: safe.minX, y: safe.minY, width: safe.width, height: 40)
             bar.frame = CGRect(x: safe.minX, y: safe.minY + 40, width: safe.width, height: 60)
-            pageArea.frame = CGRect(x: safe.minX, y: bar.frame.maxY, width: safe.width, height: safe.maxY - bar.frame.maxY)
+            pageArea.frame = CGRect(x: safe.minX, y: bar.frame.maxY, width: safe.width, height: view.bounds.maxY - bar.frame.maxY)
         } else {
             let bottom = editing && keyboard > 0 ? view.bounds.maxY - keyboard : max(safe.maxY, view.bounds.maxY - 20)
             bar.frame = CGRect(x: safe.minX, y: bottom - 60, width: safe.width, height: 60)
@@ -208,8 +208,8 @@ final class BrowserController: UIViewController {
                 item(marked ? "Remove Bookmark" : "Add Bookmark", marked ? "bookmark.slash" : "bookmark") { [model] in model.toggleBookmark(tab) },
                 item("Find on Page", "magnifyingglass") { [weak self] in self?.beginFind() },
                 item("Desktop Site", "desktopcomputer", on: tab.page?.desktopSite == true) { tab.page?.desktopSite.toggle() },
-                item("Open with WebKit", "safari", on: tab.webKit) { [model] in model.switchEngine(tab) },
             ]
+            if !tab.isPrivate { page.append(item("Open with WebKit", "safari", on: tab.webKit) { [model] in model.switchEngine(tab) }) }
             if tab.playing { page.insert(item("Picture in Picture", "pip.enter") { tab.page?.enterPictureInPicture() }, at: 0) }
         }
         return [

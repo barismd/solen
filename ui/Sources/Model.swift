@@ -23,6 +23,44 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     }
 }
 
+extension Sequence<Page> {
+    /// The first pages with different keys.
+    func distinct(_ count: Int, by key: (Page) -> String) -> [Page] {
+        var seen = Set<String>(), result: [Page] = []
+        for page in self where result.count < count && seen.insert(key(page)).inserted { result.append(page) }
+        return result
+    }
+}
+
+/// Icons of visited sites, kept for the start page, bookmarks and history.
+enum Icons {
+    private static let folder = URL.cachesDirectory.appending(path: "SolenIcons")
+    private static let memory = NSCache<NSString, UIImage>()
+    private static func key(_ address: String) -> String? { URL(string: address)?.host() }
+
+    static func image(for address: String) -> UIImage? {
+        guard let key = key(address) else { return nil }
+        if let known = memory.object(forKey: key as NSString) { return known.size == .zero ? nil : known }
+        let image = UIImage(contentsOfFile: folder.appending(path: key + ".png").path)
+        memory.setObject(image ?? UIImage(), forKey: key as NSString)
+        return image
+    }
+
+    static func keep(_ image: UIImage, for address: String) {
+        guard let key = key(address), memory.object(forKey: key as NSString) !== image else { return }
+        memory.setObject(image, forKey: key as NSString)
+        DispatchQueue.global(qos: .utility).async {
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try? image.pngData()?.write(to: folder.appending(path: key + ".png"), options: .atomic)
+        }
+    }
+
+    static func clear() {
+        memory.removeAllObjects()
+        try? FileManager.default.removeItem(at: folder)
+    }
+}
+
 /// One tab of the interface. A restored tab gets its engine page only when it is first shown.
 final class Tab: ObservableObject, Identifiable {
     let id = UUID()
@@ -39,7 +77,8 @@ final class Tab: ObservableObject, Identifiable {
     @Published fileprivate(set) var playing = false
     @Published fileprivate(set) var crashed = false
     @Published var picture: UIImage?
-    /// Drawn by Apple's engine, see WebKitTab.
+    /// Drawn by Apple's engine, see WebKitTab. Private tabs always are: Chromium runs in one process here, where
+    /// private and other pages would share their storage.
     fileprivate(set) var webKit = false
     fileprivate var lastShown = Date.distantPast
 
@@ -47,7 +86,7 @@ final class Tab: ObservableObject, Identifiable {
         self.title = title
         self.address = address
         self.isPrivate = isPrivate
-        self.webKit = webKit
+        self.webKit = webKit || isPrivate
         self.page = page
     }
 
@@ -154,7 +193,7 @@ final class Model: ObservableObject {
     }
 
     func select(_ tab: Tab) {
-        if tab !== current { current?.page?.setShown(false) }
+        if tab !== current { leave() }
         if tab.page == nil { tab.page = makePage(tab) }
         current = tab
         tab.lastShown = .now
@@ -162,6 +201,15 @@ final class Model: ObservableObject {
         unload(keeping: 6)
         onChange()
         save()
+    }
+
+    /// The page stays shown until its picture for the overview is taken.
+    private func leave() {
+        guard let tab = current, let page = tab.page, !tab.address.isEmpty else { current?.page?.setShown(false); return }
+        page.snapshot(withWidth: 260) { [weak self] image in
+            if let image { tab.picture = image }
+            if self?.current !== tab { page.setShown(false) }
+        }
     }
 
     func show(_ page: any SolenTab) {
@@ -203,6 +251,7 @@ final class Model: ObservableObject {
         let page = tab.page
         tab.page = nil
         page?.close()
+        if tab.isPrivate, !tabs.contains(where: \.isPrivate) { WebKitTab.forgetPrivatePages() }
         save()
     }
 
@@ -217,6 +266,7 @@ final class Model: ObservableObject {
             tab.page = nil
             page?.close()
         }
+        WebKitTab.forgetPrivatePages()
         save()
     }
 
@@ -234,6 +284,7 @@ final class Model: ObservableObject {
         let wasLoading = tab.loading
         tab.update()
         if !tab.isPrivate, !tab.address.isEmpty, tab.address != before || (wasLoading && !tab.loading) { record(tab) }
+        if !tab.isPrivate, let icon = tab.icon, !tab.loading { Icons.keep(icon, for: tab.address) }
         if tab === current { onChange() }
         if tab.address != before { save() }
     }
@@ -266,11 +317,9 @@ final class Model: ObservableObject {
 
     func suggestions(for text: String) -> [Page] {
         guard !text.isEmpty else { return [] }
-        var seen = Set<String>()
         return (bookmarks + history).lazy
             .filter { $0.title.localizedCaseInsensitiveContains(text) || $0.address.localizedCaseInsensitiveContains(text) }
-            .filter { seen.insert($0.address).inserted }
-            .prefix(6).map { $0 }
+            .distinct(6) { $0.address }
     }
 
     // MARK: Permissions
@@ -319,6 +368,7 @@ final class Model: ObservableObject {
     func clearEverything(_ done: @escaping () -> Void) {
         history = []
         permissions = [:]
+        Icons.clear()
         save()
         engine.clearBrowsingData(done)
     }

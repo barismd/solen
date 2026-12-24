@@ -5,9 +5,10 @@ HERE = pathlib.Path(__file__).resolve().parent; ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import macho
 LLVM = ROOT / "chromium/src/third_party/llvm-build/Release+Asserts/bin"
-VERSION = "0.5"; ENGINE = (ROOT / "engine/VERSION").read_text().strip(); BID = "com.solen.browser"; MIN = "26.0"
+VERSION = "0.6"; ENGINE = (ROOT / "engine/VERSION").read_text().strip(); BID = "com.solen.browser"; MIN = "26.0"
 FW = "content_shell_framework"; UNUSED = "TestTraceProcessor"
 KEEP = ("Info.plist", "PkgInfo", "Assets.car", "icudtl.dat", "content_shell.pak", "Frameworks")
+OPTIONAL = ("locales",)
 # The extensions need Apple's browser entitlement; the rest is test data.
 DROP = {"content_shell", "Extensions", "net", "Ahem.ttf", "ChromiumAATTest.ttf"}
 # A bonus where the installer can get it; the engine has to start without it.
@@ -30,12 +31,12 @@ def launcher(tmp, engine, out, sdk):
         stubs[-1].write_text(f"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-ios ]\ninstall-name: '{name}'\nexports:\n  - targets: [ arm64-ios ]\n    symbols: [ {', '.join('_' + s for s in symbols.split())} ]\n...\n")
     run(LLVM / "ld64.lld", "-arch", "arm64", "-platform_version", "ios", MIN, sdk, "-adhoc_codesign", "-fixup_chains", "-dead_strip", "-rpath", "@executable_path/Frameworks", "-o", out, tmp / "launcher.o", engine, *stubs)
 def main(source, ipa, ui=None):
-    source = pathlib.Path(source); extra = {p.name for p in source.iterdir()} - set(KEEP) - DROP
+    source = pathlib.Path(source); extra = {p.name for p in source.iterdir()} - set(KEEP + OPTIONAL) - DROP
     assert not extra, f"new files in the engine build, decide what to do with them: {extra}"
     with tempfile.TemporaryDirectory() as tmp:
         tmp = pathlib.Path(tmp); app = tmp / "Payload/Solen.app"; app.mkdir(parents=True)
         # Always copies: the build may hard-link these files to its own sources.
-        for n in KEEP: (shutil.copytree if (source / n).is_dir() else shutil.copyfile)(source / n, app / n)
+        for n in KEEP + tuple(n for n in OPTIONAL if (source / n).exists()): (shutil.copytree if (source / n).is_dir() else shutil.copyfile)(source / n, app / n)
         folder = app / f"Frameworks/{FW}.framework"; engine = folder / FW
         # An unpatched engine stops before main(), without a log. This text comes from engine/patches/src/0002.
         assert b"--wasm-max-mem-pages=8192" in engine.read_bytes(), "this engine was built without our patches"

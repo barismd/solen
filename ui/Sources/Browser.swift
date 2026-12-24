@@ -36,6 +36,29 @@ final class SolenBrowser: NSObject, SolenUI {
         controller.setFullscreen(fullscreen, for: tab)
     }
 
+    func permission(_ name: String, origin: String, private isPrivate: Bool) -> SolenPermission {
+        model.permission(name, origin, isPrivate)
+    }
+
+    func tab(_ tab: any SolenTab, askPermission name: String, origin: String, completion: @escaping (Bool) -> Void) {
+        let host = URL(string: origin)?.host() ?? origin
+        let question = name == "geolocation" ? L("wants to use your location") : L("wants to read the clipboard")
+        controller.ask(host, question, accept: L("Allow")) { [model] allowed, _ in
+            model.setPermission(name, origin, tab.isPrivate, allowed ? .allowed : .denied)
+            completion(allowed)
+        }
+    }
+
+    func tab(_ tab: any SolenTab, askPasswordFor host: String, completion: @escaping (String?, String?) -> Void) {
+        controller.ask(host, L("This website needs a user name and password."), accept: L("Sign In"), fields: true) { accepted, texts in
+            completion(accepted ? texts[0] : nil, accepted ? texts[1] : nil)
+        }
+    }
+
+    func tab(_ tab: any SolenTab, menuForLink link: String?, image: String?) -> [UIMenuElement] {
+        controller.menu(link: link, image: image, isPrivate: tab.isPrivate)
+    }
+
     func downloadDidFinish(_ path: String) {
         controller.showNote(L("Downloaded") + ": " + (path as NSString).lastPathComponent)
     }

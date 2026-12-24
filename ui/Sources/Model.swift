@@ -122,9 +122,16 @@ final class Model: ObservableObject {
         if !tabs.isEmpty { select(tabs[min(max(index, 0), tabs.count - 1)]) }
     }
 
-    func open(_ address: String, isPrivate: Bool = false) {
+    /// A link opened behind the current page. It loads when it is shown.
+    func openInBackground(_ address: String, isPrivate: Bool) {
+        let index = tabs.firstIndex { $0 === current }.map { $0 + 1 } ?? tabs.count
+        tabs.insert(Tab(address: address, isPrivate: isPrivate), at: index)
+        save()
+    }
+
+    func open(_ address: String, isPrivate: Bool = false, always: Bool = false) {
         // An unused tab is taken before a new one is made.
-        if let current, current.address.isEmpty, current.isPrivate == isPrivate, !address.isEmpty {
+        if !always, let current, current.address.isEmpty, current.isPrivate == isPrivate, !address.isEmpty {
             load(address, in: current)
             return
         }
@@ -242,6 +249,22 @@ final class Model: ObservableObject {
             .prefix(6).map { $0 }
     }
 
+    // MARK: Permissions
+
+    private var privatePermissions: [String: Int] = [:]
+    var permissions: [String: Int] {
+        get { UserDefaults.standard.dictionary(forKey: "permissions") as? [String: Int] ?? [:] }
+        set { UserDefaults.standard.set(newValue, forKey: "permissions"); objectWillChange.send() }
+    }
+
+    func permission(_ name: String, _ origin: String, _ isPrivate: Bool) -> SolenPermission {
+        SolenPermission(rawValue: (isPrivate ? privatePermissions : permissions)[name + " " + origin] ?? 0) ?? .ask
+    }
+
+    func setPermission(_ name: String, _ origin: String, _ isPrivate: Bool, _ value: SolenPermission) {
+        if isPrivate { privatePermissions[name + " " + origin] = value.rawValue } else { permissions[name + " " + origin] = value.rawValue }
+    }
+
     // MARK: Bookmarks and history
 
     func isBookmarked(_ address: String) -> Bool { bookmarks.contains { $0.address == address } }
@@ -271,6 +294,7 @@ final class Model: ObservableObject {
 
     func clearEverything(_ done: @escaping () -> Void) {
         history = []
+        permissions = [:]
         save()
         engine.clearBrowsingData(done)
     }

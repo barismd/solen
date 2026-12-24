@@ -226,8 +226,8 @@ final class BrowserController: UIViewController {
         ]
     }
 
-    private func share() {
-        guard let url = URL(string: model.current?.address ?? "") else { return }
+    private func share(_ address: String? = nil) {
+        guard let url = URL(string: address ?? model.current?.address ?? "") else { return }
         let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
         sheet.popoverPresentationController?.sourceView = menuButton
         present(sheet, animated: true)
@@ -248,6 +248,50 @@ final class BrowserController: UIViewController {
         view.addSubview(glass)
         UIAccessibility.post(notification: .announcement, argument: text)
         UIView.animate(withDuration: 0.4, delay: 3, options: .allowUserInteraction) { glass.alpha = 0 } completion: { _ in glass.removeFromSuperview() }
+    }
+
+    /// Alerts wait for each other instead of getting lost.
+    private var questions: [() -> Void] = []
+
+    func ask(_ title: String, _ message: String, accept: String, fields: Bool = false, done: @escaping (Bool, [String]) -> Void) {
+        questions.append { [self] in
+            let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+            if fields {
+                alert.addTextField { $0.placeholder = L("User Name"); $0.textContentType = .username; $0.autocapitalizationType = .none }
+                alert.addTextField { $0.placeholder = L("Password"); $0.textContentType = .password; $0.isSecureTextEntry = true }
+            }
+            let finish = { [self] (accepted: Bool) in
+                done(accepted, alert.textFields?.map { $0.text ?? "" } ?? [])
+                questions.removeFirst()
+                questions.first?()
+            }
+            alert.addAction(UIAlertAction(title: fields ? L("Cancel") : L("Don't Allow"), style: .cancel) { _ in finish(false) })
+            alert.addAction(UIAlertAction(title: accept, style: .default) { _ in finish(true) })
+            var top: UIViewController = self
+            while let next = top.presentedViewController, !next.isBeingDismissed { top = next }
+            top.present(alert, animated: true)
+        }
+        if questions.count == 1 { questions[0]() }
+    }
+
+    func menu(link: String?, image: String?, isPrivate: Bool) -> [UIMenuElement] {
+        func item(_ name: String, _ symbol: String, _ action: @escaping () -> Void) -> UIAction {
+            UIAction(title: L(name), image: UIImage(systemName: symbol)) { _ in action() }
+        }
+        var items: [UIMenuElement] = []
+        if let link {
+            items += [
+                item("Open in New Tab", "plus.square.on.square") { [model] in model.open(link, isPrivate: isPrivate, always: true) },
+                item("Open in Background", "square.stack") { [model] in model.openInBackground(link, isPrivate: isPrivate) },
+                item("Open in Private Tab", "hand.raised") { [model] in model.open(link, isPrivate: true, always: true) },
+                item("Copy Link", "link") { UIPasteboard.general.url = URL(string: link) },
+                item("Share Link", "square.and.arrow.up") { [weak self] in self?.share(link) },
+            ]
+        }
+        if let image {
+            items.append(item("Open Image in New Tab", "photo") { [model] in model.open(image, isPrivate: isPrivate, always: true) })
+        }
+        return items
     }
 
     // MARK: Find on page

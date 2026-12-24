@@ -103,8 +103,22 @@ index 1347e63816..ca819df48a 100644
    if (base::CommandLine::ForCurrentProcess()->HasSwitch(
            switches::kEnableCrashReporter)) {
      ::crash_reporter::ProcessIntermediateDumps();
+diff --git a/content/shell/browser/shell_browser_context.cc b/content/shell/browser/shell_browser_context.cc
+index 81db4dddff..f298225b37 100644
+--- a/content/shell/browser/shell_browser_context.cc
++++ b/content/shell/browser/shell_browser_context.cc
+@@ -140,7 +140,8 @@ SSLHostStateDelegate* ShellBrowserContext::GetSSLHostStateDelegate() {
+ PermissionControllerDelegate*
+ ShellBrowserContext::GetPermissionControllerDelegate() {
+   if (!permission_manager_.get())
+-    permission_manager_ = std::make_unique<ShellPermissionManager>();
++    permission_manager_ = std::make_unique<ShellPermissionManager>(
++        IsOffTheRecord());
+   return permission_manager_.get();
+ }
+ 
 diff --git a/content/shell/browser/shell_content_browser_client.cc b/content/shell/browser/shell_content_browser_client.cc
-index 5edb249802..60461bb9c0 100644
+index 5edb249802..f24c794112 100644
 --- a/content/shell/browser/shell_content_browser_client.cc
 +++ b/content/shell/browser/shell_content_browser_client.cc
 @@ -9,6 +9,7 @@
@@ -124,6 +138,19 @@ index 5edb249802..60461bb9c0 100644
  #endif
  
    if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+@@ -768,6 +769,12 @@ std::unique_ptr<LoginDelegate> ShellContentBrowserClient::CreateLoginDelegate(
+   if (do_not_prompt_for_login) {
+     return nullptr;
+   }
++#if BUILDFLAG(IS_IOS)
++  if (HasSolenUI()) {
++    return CreateSolenLogin(web_contents, auth_info,
++                            std::move(auth_required_callback));
++  }
++#endif
+   if (!login_request_callback_.is_null()) {
+     std::move(login_request_callback_)
+         .Run(is_request_for_primary_main_frame_navigation,
 diff --git a/content/shell/browser/shell_download_manager_delegate.cc b/content/shell/browser/shell_download_manager_delegate.cc
 index b5069bac74..b3de157675 100644
 --- a/content/shell/browser/shell_download_manager_delegate.cc
@@ -214,6 +241,163 @@ index b5069bac74..b3de157675 100644
    GetUIThreadTaskRunner({})->PostTask(
        FROM_HERE, base::BindOnce(std::move(callback), suggested_path));
  }
+diff --git a/content/shell/browser/shell_permission_manager.cc b/content/shell/browser/shell_permission_manager.cc
+index 2d1aeb646a..9b3dfb8919 100644
+--- a/content/shell/browser/shell_permission_manager.cc
++++ b/content/shell/browser/shell_permission_manager.cc
+@@ -12,8 +12,12 @@
+ #include "content/public/browser/permission_controller.h"
+ #include "content/public/browser/permission_result.h"
+ #include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
+ #include "content/public/common/content_switches.h"
+ #include "content/shell/common/shell_switches.h"
++#if BUILDFLAG(IS_IOS)
++#include "content/shell/browser/solen_tabs_ios.h"
++#endif
+ #include "media/base/media_switches.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/common/permissions/permission_utils.h"
+@@ -101,7 +105,8 @@ bool IsAllowlistedPermissionType(PermissionType permission) {
+ 
+ }  // namespace
+ 
+-ShellPermissionManager::ShellPermissionManager() = default;
++ShellPermissionManager::ShellPermissionManager(bool is_private)
++    : is_private_(is_private) {}
+ 
+ ShellPermissionManager::~ShellPermissionManager() = default;
+ 
+@@ -122,6 +127,40 @@ void ShellPermissionManager::RequestPermissionsFromCurrentDocument(
+         PermissionResult(blink::mojom::PermissionStatus::DENIED)));
+     return;
+   }
++#if BUILDFLAG(IS_IOS)
++  // Solen: ask for the first undecided permission, then look again.
++  const GURL origin = permissions::PermissionUtil::GetLastCommittedOriginAsURL(
++      render_frame_host->GetMainFrame());
++  for (const auto& permission : request_description.permissions) {
++    const PermissionType type =
++        blink::PermissionDescriptorToPermissionType(permission);
++    if (SolenPermissionStatus(type, origin, is_private_) ==
++        blink::mojom::PermissionStatus::ASK) {
++      auto ask_rest = base::BindOnce(
++          [](base::WeakPtr<ShellPermissionManager> manager,
++             GlobalRenderFrameHostId frame_id,
++             PermissionRequestDescription description,
++             base::OnceCallback<void(const std::vector<PermissionResult>&)>
++                 callback,
++             bool allowed) {
++            RenderFrameHost* frame = RenderFrameHost::FromID(frame_id);
++            if (manager && frame && allowed) {
++              manager->RequestPermissionsFromCurrentDocument(
++                  frame, description, std::move(callback));
++              return;
++            }
++            std::move(callback).Run(std::vector<PermissionResult>(
++                description.permissions.size(),
++                PermissionResult(blink::mojom::PermissionStatus::DENIED)));
++          },
++          weak_factory_.GetWeakPtr(), render_frame_host->GetGlobalId(),
++          request_description, std::move(callback));
++      AskSolenPermission(WebContents::FromRenderFrameHost(render_frame_host),
++                         type, origin, std::move(ask_rest));
++      return;
++    }
++  }
++#endif
+   std::vector<PermissionResult> result;
+   blink::PermissionType permission_type;
+   for (const auto& permission : request_description.permissions) {
+@@ -131,13 +170,13 @@ void ShellPermissionManager::RequestPermissionsFromCurrentDocument(
+     if (base::FeatureList::IsEnabled(
+             content_settings::features::kApproximateGeolocationPermission) &&
+         permission_type == blink::PermissionType::GEOLOCATION &&
+-        IsAllowlistedPermissionType(permission_type)) {
++        IsGranted(permission_type, render_frame_host)) {
+       GeolocationSetting setting = {PermissionOption::kAllowed,
+                                     PermissionOption::kAllowed};
+       result.emplace_back(blink::mojom::PermissionStatus::GRANTED,
+                           PermissionStatusSource::UNSPECIFIED, setting);
+     } else {
+-      result.emplace_back(IsAllowlistedPermissionType(permission_type)
++      result.emplace_back(IsGranted(permission_type, render_frame_host)
+                               ? blink::mojom::PermissionStatus::GRANTED
+                               : blink::mojom::PermissionStatus::DENIED);
+     }
+@@ -145,6 +184,21 @@ void ShellPermissionManager::RequestPermissionsFromCurrentDocument(
+   std::move(callback).Run(result);
+ }
+ 
++bool ShellPermissionManager::IsGranted(PermissionType type,
++                                       RenderFrameHost* frame) const {
++#if BUILDFLAG(IS_IOS)
++  if (std::optional<blink::mojom::PermissionStatus> status =
++          SolenPermissionStatus(
++              type,
++              permissions::PermissionUtil::GetLastCommittedOriginAsURL(
++                  frame->GetMainFrame()),
++              is_private_)) {
++    return *status == blink::mojom::PermissionStatus::GRANTED;
++  }
++#endif
++  return IsAllowlistedPermissionType(type);
++}
++
+ blink::mojom::PermissionStatus ShellPermissionManager::GetPermissionStatus(
+     const blink::mojom::PermissionDescriptorPtr& permission_descriptor,
+     const GURL& requesting_origin,
+@@ -162,6 +216,16 @@ blink::mojom::PermissionStatus ShellPermissionManager::GetPermissionStatus(
+     return blink::mojom::PermissionStatus::GRANTED;
+   }
+ 
++#if BUILDFLAG(IS_IOS)
++  if (std::optional<blink::mojom::PermissionStatus> status =
++          SolenPermissionStatus(permission_type,
++                                embedding_origin.is_valid() ? embedding_origin
++                                                            : requesting_origin,
++                                is_private_)) {
++    return *status;
++  }
++#endif
++
+   return IsAllowlistedPermissionType(permission_type)
+              ? blink::mojom::PermissionStatus::GRANTED
+              : blink::mojom::PermissionStatus::DENIED;
+diff --git a/content/shell/browser/shell_permission_manager.h b/content/shell/browser/shell_permission_manager.h
+index 948b640225..76ef64216d 100644
+--- a/content/shell/browser/shell_permission_manager.h
++++ b/content/shell/browser/shell_permission_manager.h
+@@ -6,6 +6,7 @@
+ #define CONTENT_SHELL_BROWSER_SHELL_PERMISSION_MANAGER_H_
+ 
+ #include "base/functional/callback_forward.h"
++#include "base/memory/weak_ptr.h"
+ #include "content/public/browser/permission_controller_delegate.h"
+ #include "content/public/browser/permission_result.h"
+ 
+@@ -17,7 +18,7 @@ namespace content {
+ 
+ class ShellPermissionManager : public PermissionControllerDelegate {
+  public:
+-  ShellPermissionManager();
++  explicit ShellPermissionManager(bool is_private = false);
+ 
+   ShellPermissionManager(const ShellPermissionManager&) = delete;
+   ShellPermissionManager& operator=(const ShellPermissionManager&) = delete;
+@@ -49,6 +50,12 @@ class ShellPermissionManager : public PermissionControllerDelegate {
+       const blink::mojom::PermissionDescriptorPtr& permission_descriptor,
+       content::RenderProcessHost* render_process_host,
+       const GURL& worker_origin) override;
++
++ private:
++  bool IsGranted(blink::PermissionType type, RenderFrameHost* frame) const;
++
++  const bool is_private_;
++  base::WeakPtrFactory<ShellPermissionManager> weak_factory_{this};
+ };
+ 
+ }  // namespace content
 diff --git a/content/shell/browser/shell_platform_delegate_ios.mm b/content/shell/browser/shell_platform_delegate_ios.mm
 index 62bf634beb..7f0375eeb2 100644
 --- a/content/shell/browser/shell_platform_delegate_ios.mm
@@ -291,12 +475,87 @@ index 62bf634beb..7f0375eeb2 100644
    [((ContentShellWindowDelegate*)shell_data.window.rootViewController)
        setPageFullscreen:enter_fullscreen];
  }
+diff --git a/content/shell/browser/shell_web_contents_view_delegate_ios.mm b/content/shell/browser/shell_web_contents_view_delegate_ios.mm
+index 65490b2532..82c058fa65 100644
+--- a/content/shell/browser/shell_web_contents_view_delegate_ios.mm
++++ b/content/shell/browser/shell_web_contents_view_delegate_ios.mm
+@@ -18,6 +18,7 @@
+ #include "content/public/browser/render_widget_host_view.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/shell/browser/shell_web_contents_view_delegate_creator.h"
++#include "content/shell/browser/solen_tabs_ios.h"
+ #include "content/shell/common/shell_switches.h"
+ #include "third_party/blink/public/common/context_menu_data/edit_flags.h"
+ 
+@@ -30,6 +31,18 @@ enum {
+   ShellContextMenuItemOpenLinkTag
+ };
+ 
++namespace {
++
++// iOS has these words in every language.
++NSString* SystemText(NSString* english) {
++  return [[NSBundle bundleForClass:UIApplication.class]
++      localizedStringForKey:english
++                      value:nil
++                      table:nil];
++}
++
++}  // namespace
++
+ // A hidden button used only for creating context menus. The only way to
+ // programmatically trigger a context menu on iOS is to trigger the primary
+ // action of a button that shows a context menu as its primary action.
+@@ -135,7 +148,10 @@ enum {
+   bool isEditable = _params.is_editable;
+ 
+   NSMutableArray* menuItems = [[NSMutableArray alloc] init];
+-  if (hasLink) {
++  if (_webContents && content::HasSolenUI()) {
++    [menuItems
++        addObjectsFromArray:content::SolenMenu(_webContents.get(), _params)];
++  } else if (hasLink) {
+     [menuItems addObject:[self makeMenuItem:@"Go to the Link"
+                                     menuTag:ShellContextMenuItemOpenLinkTag]];
+ #if BUILDFLAG(IS_IOS_TVOS)
+@@ -148,26 +164,26 @@ enum {
+ 
+   if (isEditable) {
+     if (_params.edit_flags & blink::ContextMenuDataEditFlags::kCanCut) {
+-      [menuItems addObject:[self makeMenuItem:@"Cut"
++      [menuItems addObject:[self makeMenuItem:SystemText(@"Cut")
+                                       menuTag:ShellContextMenuItemCutTag]];
+     }
+ 
+     if (_params.edit_flags & blink::ContextMenuDataEditFlags::kCanCopy) {
+-      [menuItems addObject:[self makeMenuItem:@"Copy"
++      [menuItems addObject:[self makeMenuItem:SystemText(@"Copy")
+                                       menuTag:ShellContextMenuItemCopyTag]];
+     }
+ 
+     if (_params.edit_flags & blink::ContextMenuDataEditFlags::kCanPaste) {
+-      [menuItems addObject:[self makeMenuItem:@"Paste"
++      [menuItems addObject:[self makeMenuItem:SystemText(@"Paste")
+                                       menuTag:ShellContextMenuItemPasteTag]];
+     }
+ 
+     if (_params.edit_flags & blink::ContextMenuDataEditFlags::kCanDelete) {
+-      [menuItems addObject:[self makeMenuItem:@"Delete"
++      [menuItems addObject:[self makeMenuItem:SystemText(@"Delete")
+                                       menuTag:ShellContextMenuItemDeleteTag]];
+     }
+   } else if (hasSelection) {
+-    [menuItems addObject:[self makeMenuItem:@"Copy"
++    [menuItems addObject:[self makeMenuItem:SystemText(@"Copy")
+                                     menuTag:ShellContextMenuItemCopyTag]];
+   }
+ 
 diff --git a/content/shell/browser/solen_tabs_ios.h b/content/shell/browser/solen_tabs_ios.h
 new file mode 100644
-index 0000000000..3b9fef9517
+index 0000000000..1d4b2bbf39
 --- /dev/null
 +++ b/content/shell/browser/solen_tabs_ios.h
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,75 @@
 +// Copyright 2026 The Solen Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -308,13 +567,29 @@ index 0000000000..3b9fef9517
 +#import <UIKit/UIKit.h>
 +#endif
 +
++#include <memory>
++#include <optional>
 +#include <string>
 +
++#include "base/functional/callback.h"
++#include "content/public/browser/login_delegate.h"
++#include "third_party/blink/public/mojom/permissions/permission_status.mojom-shared.h"
++
 +class GURL;
++
++namespace blink {
++enum class PermissionType;
++}
++
++namespace net {
++class AuthChallengeInfo;
++}
 +
 +namespace content {
 +
 +class Shell;
++class WebContents;
++struct ContextMenuParams;
 +
 +// Connects content::Shell, one per tab, to the user interface. Without
 +// SolenUI.framework every function but HasSolenUI() does nothing.
@@ -333,15 +608,35 @@ index 0000000000..3b9fef9517
 +void OpenInSolenUI(const GURL& url);
 +void SolenDownloadFinished(const std::string& path);
 +
++// Nothing if the interface does not decide about this kind of permission.
++std::optional<blink::mojom::PermissionStatus> SolenPermissionStatus(
++    blink::PermissionType type,
++    const GURL& origin,
++    bool is_private);
++void AskSolenPermission(WebContents* contents,
++                        blink::PermissionType type,
++                        const GURL& origin,
++                        base::OnceCallback<void(bool allowed)> callback);
++
++std::unique_ptr<LoginDelegate> CreateSolenLogin(
++    WebContents* contents,
++    const net::AuthChallengeInfo& info,
++    LoginDelegate::LoginAuthRequiredCallback callback);
++
++#ifdef __OBJC__
++NSArray<UIMenuElement*>* SolenMenu(WebContents* contents,
++                                   const ContextMenuParams& params);
++#endif
++
 +}  // namespace content
 +
 +#endif  // CONTENT_SHELL_BROWSER_SOLEN_TABS_IOS_H_
 diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
 new file mode 100644
-index 0000000000..8682f04068
+index 0000000000..0a4d378ed7
 --- /dev/null
 +++ b/content/shell/browser/solen_tabs_ios.mm
-@@ -0,0 +1,537 @@
+@@ -0,0 +1,666 @@
 +// Copyright 2026 The Solen Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -357,10 +652,12 @@ index 0000000000..8682f04068
 +#include "base/memory/raw_ptr.h"
 +#include "base/no_destructor.h"
 +#include "base/scoped_observation.h"
++#include "base/memory/weak_ptr.h"
 +#include "base/strings/sys_string_conversions.h"
 +#include "base/version_info/version_info.h"
 +#include "components/embedder_support/user_agent_utils.h"
 +#include "content/public/browser/browsing_data_remover.h"
++#include "content/public/browser/context_menu_params.h"
 +#include "content/public/browser/media_session.h"
 +#include "content/public/browser/navigation_controller.h"
 +#include "content/public/browser/navigation_entry.h"
@@ -376,7 +673,10 @@ index 0000000000..8682f04068
 +#include "content/shell/browser/shell_browser_context.h"
 +#include "content/shell/browser/shell_content_browser_client.h"
 +#import "content/shell/browser/solen_ui_api.h"
++#include "net/base/auth.h"
 +#include "net/cert/cert_status_flags.h"
++#include "services/device/public/cpp/geolocation/geolocation_system_permission_manager.h"
++#include "third_party/blink/public/common/permissions/permission_utils.h"
 +#include "skia/ext/skia_utils_ios.h"
 +#include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
 +#include "third_party/blink/public/mojom/favicon/favicon_url.mojom.h"
@@ -604,6 +904,130 @@ index 0000000000..8682f04068
 +  [GetUi().ui downloadDidFinish:base::SysUTF8ToNSString(path)];
 +}
 +
++namespace {
++
++NSString* PermissionName(blink::PermissionType type) {
++  switch (type) {
++    case blink::PermissionType::GEOLOCATION:
++    case blink::PermissionType::GEOLOCATION_APPROXIMATE:
++      return @"geolocation";
++    case blink::PermissionType::CLIPBOARD_READ_WRITE:
++      return @"clipboard";
++    default:
++      return nil;
++  }
++}
++
++SolenTabImpl* TabFor(WebContents* contents) {
++  Shell* shell = contents ? Shell::FromWebContents(contents) : nullptr;
++  return shell ? TabFor(shell) : nil;
++}
++
++class SolenLogin : public LoginDelegate {
++ public:
++  explicit SolenLogin(LoginAuthRequiredCallback callback)
++      : callback_(std::move(callback)) {}
++
++  void Ask(SolenTabImpl* tab, const net::AuthChallengeInfo& info) {
++    base::WeakPtr<SolenLogin> weak = weak_factory_.GetWeakPtr();
++    [GetUi().ui tab:tab
++        askPasswordFor:base::SysUTF8ToNSString(info.challenger.host())
++            completion:^(NSString* user, NSString* password) {
++              if (!weak || !weak->callback_) {
++                return;
++              }
++              std::optional<net::AuthCredentials> credentials;
++              if (user) {
++                credentials.emplace(base::SysNSStringToUTF16(user),
++                                    base::SysNSStringToUTF16(password));
++              }
++              std::move(weak->callback_).Run(credentials);
++            }];
++  }
++
++ private:
++  LoginAuthRequiredCallback callback_;
++  base::WeakPtrFactory<SolenLogin> weak_factory_{this};
++};
++
++}  // namespace
++
++std::optional<blink::mojom::PermissionStatus> SolenPermissionStatus(
++    blink::PermissionType type,
++    const GURL& origin,
++    bool is_private) {
++  NSString* name = PermissionName(type);
++  if (!name || !HasSolenUI()) {
++    return std::nullopt;
++  }
++  switch ([GetUi().ui permission:name
++                          origin:base::SysUTF8ToNSString(origin.spec())
++                         private:is_private]) {
++    case SolenPermissionAllowed:
++      return blink::mojom::PermissionStatus::GRANTED;
++    case SolenPermissionDenied:
++      return blink::mojom::PermissionStatus::DENIED;
++    default:
++      return blink::mojom::PermissionStatus::ASK;
++  }
++}
++
++void AskSolenPermission(WebContents* contents,
++                        blink::PermissionType type,
++                        const GURL& origin,
++                        base::OnceCallback<void(bool allowed)> callback) {
++  SolenTabImpl* tab = TabFor(contents);
++  if (!tab) {
++    std::move(callback).Run(false);
++    return;
++  }
++  const bool location = type != blink::PermissionType::CLIPBOARD_READ_WRITE;
++  __block base::OnceCallback<void(bool)> done = std::move(callback);
++  [GetUi().ui tab:tab
++      askPermission:PermissionName(type)
++             origin:base::SysUTF8ToNSString(origin.spec())
++         completion:^(BOOL allowed) {
++           if (allowed && location) {
++             ShellContentBrowserClient::Get()
++                 ->GetGeolocationSystemPermissionManager()
++                 ->RequestSystemPermission();
++           }
++           if (done) {
++             std::move(done).Run(allowed);
++           }
++         }];
++}
++
++std::unique_ptr<LoginDelegate> CreateSolenLogin(
++    WebContents* contents,
++    const net::AuthChallengeInfo& info,
++    LoginDelegate::LoginAuthRequiredCallback callback) {
++  SolenTabImpl* tab = TabFor(contents);
++  if (!tab) {
++    return nullptr;
++  }
++  auto login = std::make_unique<SolenLogin>(std::move(callback));
++  login->Ask(tab, info);
++  return login;
++}
++
++NSArray<UIMenuElement*>* SolenMenu(WebContents* contents,
++                                   const ContextMenuParams& params) {
++  SolenTabImpl* tab = TabFor(contents);
++  if (!tab) {
++    return @[];
++  }
++  NSString* link = params.link_url.SchemeIsHTTPOrHTTPS()
++                       ? base::SysUTF8ToNSString(params.link_url.spec())
++                       : nil;
++  NSString* image =
++      params.media_type == blink::mojom::ContextMenuDataMediaType::kImage &&
++              params.src_url.SchemeIsHTTPOrHTTPS()
++          ? base::SysUTF8ToNSString(params.src_url.spec())
++          : nil;
++  return [GetUi().ui tab:tab menuForLink:link image:image];
++}
++
 +}  // namespace content
 +
 +@implementation SolenTabImpl {
@@ -713,7 +1137,7 @@ index 0000000000..8682f04068
 +  content::NavigationController& controller = [self contents]->GetController();
 +  if (content::NavigationEntry* entry = controller.GetLastCommittedEntry()) {
 +    entry->SetIsOverridingUserAgent(desktopSite);
-+    controller.Reload(content::ReloadType::ORIGINAL_REQUEST_URL, true);
++    controller.LoadOriginalRequestURL();
 +  }
 +}
 +
@@ -881,10 +1305,10 @@ index 0000000000..8682f04068
 +@end
 diff --git a/content/shell/browser/solen_ui_api.h b/content/shell/browser/solen_ui_api.h
 new file mode 100644
-index 0000000000..92de04b1b7
+index 0000000000..78251e1032
 --- /dev/null
 +++ b/content/shell/browser/solen_ui_api.h
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,108 @@
 +// Copyright 2026 The Solen Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -902,6 +1326,12 @@ index 0000000000..92de04b1b7
 +NS_ASSUME_NONNULL_BEGIN
 +
 +static const NSInteger kSolenUIVersion = 1;
++
++typedef NS_ENUM(NSInteger, SolenPermission) {
++  SolenPermissionAsk = 0,
++  SolenPermissionAllowed = 1,
++  SolenPermissionDenied = 2,
++};
 +
 +@protocol SolenTab <NSObject>
 +@property(nonatomic, readonly) UIView* view;
@@ -964,6 +1394,24 @@ index 0000000000..92de04b1b7
 +- (void)tabDidClose:(id<SolenTab>)tab;
 +- (void)tab:(id<SolenTab>)tab setFullscreen:(BOOL)fullscreen;
 +- (void)downloadDidFinish:(NSString*)path;
++
++// The interface keeps the decisions. `name`: "geolocation" or "clipboard".
++- (SolenPermission)permission:(NSString*)name
++                       origin:(NSString*)origin
++                      private:(BOOL)isPrivate;
++- (void)tab:(id<SolenTab>)tab
++    askPermission:(NSString*)name
++           origin:(NSString*)origin
++       completion:(void (^)(BOOL allowed))completion;
++// A server asks for a user name and password; nil cancels.
++- (void)tab:(id<SolenTab>)tab
++    askPasswordFor:(NSString*)host
++        completion:(void (^)(NSString* _Nullable user,
++                             NSString* _Nullable password))completion;
++// More entries for the menu of a link or image.
++- (NSArray<UIMenuElement*>*)tab:(id<SolenTab>)tab
++                       menuForLink:(nullable NSString*)link
++                             image:(nullable NSString*)image;
 +@end
 +
 +NS_ASSUME_NONNULL_END

@@ -5,7 +5,7 @@ HERE = pathlib.Path(__file__).resolve().parent; ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import macho
 LLVM = ROOT / "chromium/src/third_party/llvm-build/Release+Asserts/bin"
-VERSION = "0.4"; ENGINE = (ROOT / "engine/VERSION").read_text().strip(); BID = "com.solen.browser"; MIN = "26.0"
+VERSION = "0.5"; ENGINE = (ROOT / "engine/VERSION").read_text().strip(); BID = "com.solen.browser"; MIN = "26.0"
 FW = "content_shell_framework"; UNUSED = "TestTraceProcessor"
 KEEP = ("Info.plist", "PkgInfo", "Assets.car", "icudtl.dat", "content_shell.pak", "Frameworks")
 # The extensions need Apple's browser entitlement; the rest is test data.
@@ -13,7 +13,7 @@ DROP = {"content_shell", "Extensions", "net", "Ahem.ttf", "ChromiumAATTest.ttf"}
 # A bonus where the installer can get it; the engine has to start without it.
 ENTITLEMENTS = {"com.apple.developer.kernel.increased-memory-limit": True, "get-task-allow": True}
 LANGUAGES = ["en", "tr"]
-START_PAGE = "https://example.com/"
+START_PAGE = "about:blank"  # The interface shows its own start page.
 SYSTEM = {
     "/usr/lib/libSystem.B.dylib": "getenv snprintf dprintf rename open dup2 close usleep read sysctlbyname os_proc_available_memory clock_gettime_nsec_np pthread_create strstr strlen strncmp dlsym mach_task_self_ mach_vm_region memset bzero memcpy __stack_chk_fail __stack_chk_guard _dyld_image_count _dyld_get_image_header _dyld_get_image_name",
     "/usr/lib/libobjc.A.dylib": "objc_msgSend sel_registerName",

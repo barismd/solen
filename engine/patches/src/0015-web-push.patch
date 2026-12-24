@@ -1,0 +1,670 @@
+diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
+index 36cf8aa004..95e727168e 100644
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -287,6 +287,8 @@ static_library("content_shell_lib") {
+       "browser/solen_links_ios.mm",
+       "browser/solen_overlay_window_ios.h",
+       "browser/solen_overlay_window_ios.mm",
++      "browser/solen_push_ios.h",
++      "browser/solen_push_ios.mm",
+       "browser/solen_services_ios.h",
+       "browser/solen_services_ios.mm",
+       "browser/solen_tabs_ios.h",
+@@ -443,6 +445,9 @@ static_library("content_shell_lib") {
+     deps += [
+       "//components/application_locale_storage",
+       "//components/client_hints/browser:in_memory",
++      "//components/fcm/crypto",
++      "//components/gcm_driver/common",
++      "//components/gcm_driver/crypto",
+       "//components/permissions",
+       "//components/strings:components_strings",
+       "//services/tracing/public/cpp",
+diff --git a/content/shell/DEPS b/content/shell/DEPS
+index 306acb692e..331f5b6e2d 100644
+--- a/content/shell/DEPS
++++ b/content/shell/DEPS
+@@ -35,6 +35,8 @@ include_rules = [
+   "+components/crash",
+   "+components/download",
+   "+components/embedder_support",
++  "+components/fcm/crypto",
++  "+components/gcm_driver",
+   "+components/keyed_service/core",
+   "+components/network_session_configurator/browser",
+   "+components/performance_manager",
+diff --git a/content/shell/browser/shell_browser_context.cc b/content/shell/browser/shell_browser_context.cc
+index 23a26020b7..eea37ca797 100644
+--- a/content/shell/browser/shell_browser_context.cc
++++ b/content/shell/browser/shell_browser_context.cc
+@@ -37,6 +37,8 @@
+ 
+ #if BUILDFLAG(IS_IOS)
+ #include "content/public/browser/platform_notification_service.h"
++#include "content/public/browser/push_messaging_service.h"
++#include "content/shell/browser/solen_push_ios.h"
+ #include "content/shell/browser/solen_services_ios.h"
+ #include "components/client_hints/browser/in_memory_client_hints_controller_delegate.h"  // nogncheck
+ #include "components/embedder_support/user_agent_utils.h"
+@@ -135,6 +137,14 @@ ShellBrowserContext::GetPlatformNotificationService() {
+ }
+ 
+ PushMessagingService* ShellBrowserContext::GetPushMessagingService() {
++#if BUILDFLAG(IS_IOS)
++  if (!off_the_record_) {
++    if (!push_) {
++      push_ = CreateSolenPush(this);
++    }
++    return push_.get();
++  }
++#endif
+   return nullptr;
+ }
+ 
+diff --git a/content/shell/browser/shell_browser_context.h b/content/shell/browser/shell_browser_context.h
+index 431a5701a1..46b3a5fcce 100644
+--- a/content/shell/browser/shell_browser_context.h
++++ b/content/shell/browser/shell_browser_context.h
+@@ -85,6 +85,7 @@ class ShellBrowserContext : public BrowserContext {
+ #if BUILDFLAG(IS_IOS)
+   std::unique_ptr<ClientHintsControllerDelegate> owned_client_hints_delegate_;
+   std::unique_ptr<PlatformNotificationService> notifications_;
++  std::unique_ptr<PushMessagingService> push_;
+ #endif
+   raw_ptr<ClientHintsControllerDelegate> client_hints_controller_delegate_ =
+       nullptr;
+diff --git a/content/shell/browser/solen_push_ios.h b/content/shell/browser/solen_push_ios.h
+new file mode 100644
+index 0000000000..8eb6de892b
+--- /dev/null
++++ b/content/shell/browser/solen_push_ios.h
+@@ -0,0 +1,22 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CONTENT_SHELL_BROWSER_SOLEN_PUSH_IOS_H_
++#define CONTENT_SHELL_BROWSER_SOLEN_PUSH_IOS_H_
++
++#include <memory>
++
++namespace content {
++
++class BrowserContext;
++class PushMessagingService;
++
++// Web Push without Apple's push service, which free accounts may not use: a
++// connection to Mozilla's public push server while the app runs. Messages sent
++// in the meantime wait on the server and arrive when the app runs again.
++std::unique_ptr<PushMessagingService> CreateSolenPush(BrowserContext* context);
++
++}  // namespace content
++
++#endif  // CONTENT_SHELL_BROWSER_SOLEN_PUSH_IOS_H_
+diff --git a/content/shell/browser/solen_push_ios.mm b/content/shell/browser/solen_push_ios.mm
+new file mode 100644
+index 0000000000..6857695a54
+--- /dev/null
++++ b/content/shell/browser/solen_push_ios.mm
+@@ -0,0 +1,560 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "content/shell/browser/solen_push_ios.h"
++
++#import <UIKit/UIKit.h>
++
++#include <algorithm>
++#include <map>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/base64url.h"
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/logging.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/task/thread_pool.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "components/fcm/crypto/fcm_decryption_result.h"
++#include "components/gcm_driver/common/gcm_message.h"
++#include "components/gcm_driver/crypto/gcm_encryption_provider.h"
++#include "content/public/browser/browser_context.h"
++#include "content/public/browser/push_messaging_service.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "content/shell/browser/solen_tabs_ios.h"
++#include "third_party/blink/public/common/permissions/permission_utils.h"
++#include "third_party/blink/public/mojom/push_messaging/push_messaging.mojom.h"
++#include "third_party/blink/public/mojom/push_messaging/push_messaging_status.mojom.h"
++#include "url/gurl.h"
++
++namespace content {
++
++namespace {
++
++// Saved as {id, subscriptions: {key: {channel, endpoint, origin, worker}}}.
++NSString* const kStore = @"webPush";
++NSString* const kId = @"id";
++NSString* const kSubscriptions = @"subscriptions";
++NSString* const kChannel = @"channel";
++NSString* const kEndpoint = @"endpoint";
++NSString* const kOrigin = @"origin";
++NSString* const kWorker = @"worker";
++NSString* const kSender = @"sender";
++
++constexpr base::TimeDelta kFirstRetry = base::Seconds(5);
++constexpr base::TimeDelta kLongestRetry = base::Minutes(15);
++// Routers forget silent connections after about five minutes.
++constexpr base::TimeDelta kPing = base::Minutes(4);
++
++NSString* Key(const GURL& origin, int64_t worker) {
++  return base::SysUTF8ToNSString(origin.spec() + " " +
++                                 base::NumberToString(worker));
++}
++
++std::string Text(id value) {
++  return [value isKindOfClass:NSString.class] ? base::SysNSStringToUTF8(value)
++                                              : std::string();
++}
++
++std::vector<uint8_t> Bytes(const std::string& text) {
++  auto bytes = base::as_byte_span(text);
++  return std::vector<uint8_t>(bytes.begin(), bytes.end());
++}
++
++class Push : public PushMessagingService {
++ public:
++  explicit Push(BrowserContext* context) : context_(context) {
++    crypto_.Init(context->GetPath().AppendASCII("Push"),
++                 base::ThreadPool::CreateSequencedTaskRunner(
++                     {base::MayBlock(), base::TaskPriority::USER_VISIBLE}));
++    NSDictionary* saved =
++        [NSUserDefaults.standardUserDefaults dictionaryForKey:kStore];
++    id_ = saved[kId];
++    subscriptions_ = [saved[kSubscriptions] mutableCopy]
++                         ?: [NSMutableDictionary dictionary];
++    base::WeakPtr<Push> weak = weak_factory_.GetWeakPtr();
++    observer_ = [NSNotificationCenter.defaultCenter
++        addObserverForName:UIApplicationDidBecomeActiveNotification
++                    object:nil
++                     queue:NSOperationQueue.mainQueue
++                usingBlock:^(NSNotification*) {
++                  if (weak && weak->subscriptions_.count) {
++                    // A connection from before the app was frozen is dead, but
++                    // iOS may need minutes to notice.
++                    weak->retry_ = kFirstRetry;
++                    weak->Connect();
++                  }
++                }];
++    if (subscriptions_.count) {
++      Connect();
++    }
++  }
++
++  ~Push() override {
++    [NSNotificationCenter.defaultCenter removeObserver:observer_];
++    [socket_ cancel];
++  }
++
++  void SubscribeFromDocument(const GURL& origin,
++                             int64_t worker,
++                             int render_process_id,
++                             int render_frame_id,
++                             blink::mojom::PushSubscriptionOptionsPtr options,
++                             bool user_gesture,
++                             RegisterCallback callback) override {
++    RenderFrameHost* frame =
++        RenderFrameHost::FromID(render_process_id, render_frame_id);
++    if (Status(origin) == blink::mojom::PermissionStatus::ASK && frame) {
++      AskSolenPermission(
++          WebContents::FromRenderFrameHost(frame),
++          blink::PermissionType::NOTIFICATIONS, origin,
++          base::BindOnce(
++              [](base::WeakPtr<Push> self, GURL from, int64_t worker_id,
++                 std::vector<uint8_t> key, RegisterCallback done, bool) {
++                if (self) {
++                  self->Subscribe(from, worker_id, key, std::move(done));
++                }
++              },
++              weak_factory_.GetWeakPtr(), origin, worker,
++              options->application_server_key, std::move(callback)));
++      return;
++    }
++    Subscribe(origin, worker, options->application_server_key,
++              std::move(callback));
++  }
++
++  void SubscribeFromWorker(const GURL& origin,
++                           int64_t worker,
++                           int render_process_id,
++                           blink::mojom::PushSubscriptionOptionsPtr options,
++                           RegisterCallback callback) override {
++    Subscribe(origin, worker, options->application_server_key,
++              std::move(callback));
++  }
++
++  void GetSubscriptionInfo(const GURL& origin,
++                           int64_t worker,
++                           const std::string& sender_id,
++                           const std::string& subscription_id,
++                           SubscriptionInfoCallback callback) override {
++    NSDictionary* found = subscriptions_[Key(origin, worker)];
++    if (!found || Text(found[kChannel]) != subscription_id) {
++      std::move(callback).Run(false, false, GURL(), std::nullopt, {}, {});
++      return;
++    }
++    crypto_.GetEncryptionInfo(
++        subscription_id, std::string(),
++        base::BindOnce(
++            [](GURL endpoint, SubscriptionInfoCallback done, std::string p256dh,
++               std::string auth) {
++              std::move(done).Run(!p256dh.empty(), true, endpoint, std::nullopt,
++                                  Bytes(p256dh), Bytes(auth));
++            },
++            GURL(Text(found[kEndpoint])), std::move(callback)));
++  }
++
++  void Unsubscribe(blink::mojom::PushUnregistrationReason reason,
++                   const GURL& origin,
++                   int64_t worker,
++                   UnregisterCallback callback) override {
++    const bool existed = Remove(Key(origin, worker));
++    std::move(callback).Run(
++        existed
++            ? blink::mojom::PushUnregistrationStatus::SUCCESS_UNREGISTERED
++            : blink::mojom::PushUnregistrationStatus::
++                  SUCCESS_WAS_NOT_REGISTERED);
++  }
++
++  bool SupportNonVisibleMessages() override { return false; }
++
++  void DidDeleteServiceWorkerRegistration(const GURL& origin,
++                                          int64_t worker) override {
++    Remove(Key(origin, worker));
++  }
++
++  void DidDeleteServiceWorkerDatabase() override {
++    for (NSString* key in subscriptions_.allKeys) {
++      Remove(key);
++    }
++  }
++
++ private:
++  struct Waiting {
++    GURL origin;
++    int64_t worker;
++    std::string sender;
++    RegisterCallback callback;
++  };
++
++  blink::mojom::PermissionStatus Status(const GURL& origin) {
++    return SolenPermissionStatus(blink::PermissionType::NOTIFICATIONS, origin,
++                                 /*is_private=*/false)
++        .value_or(blink::mojom::PermissionStatus::DENIED);
++  }
++
++  static void Fail(RegisterCallback callback,
++                   blink::mojom::PushRegistrationStatus status) {
++    std::move(callback).Run(std::string(), GURL(), std::nullopt, {}, {},
++                            status);
++  }
++
++  void Subscribe(const GURL& origin,
++                 int64_t worker,
++                 const std::vector<uint8_t>& server_key,
++                 RegisterCallback callback) {
++    if (Status(origin) != blink::mojom::PermissionStatus::GRANTED) {
++      Fail(std::move(callback),
++           blink::mojom::PushRegistrationStatus::PERMISSION_DENIED);
++      return;
++    }
++    // An uncompressed P-256 point. Anything else is an old Google sender ID.
++    if (server_key.size() != 65) {
++      Fail(std::move(callback), blink::mojom::PushRegistrationStatus::
++                                    UNSUPPORTED_GCM_SENDER_ID);
++      return;
++    }
++    const std::string sender = base::Base64UrlEncode(
++        server_key, base::Base64UrlEncodePolicy::OMIT_PADDING);
++    NSString* key = Key(origin, worker);
++    if (NSDictionary* found = subscriptions_[key]) {
++      if (Text(found[kSender]) == sender) {
++        Finish(found, std::move(callback),
++               blink::mojom::PushRegistrationStatus::SUCCESS_FROM_CACHE);
++        return;
++      }
++      Remove(key);
++    }
++    const std::string channel =
++        base::SysNSStringToUTF8(NSUUID.UUID.UUIDString.lowercaseString);
++    waiting_[channel] =
++        Waiting(origin, worker, sender, std::move(callback));
++    if (ready_) {
++      Register(channel, sender);
++    } else {
++      Connect();
++    }
++  }
++
++  void Finish(NSDictionary* subscription,
++              RegisterCallback callback,
++              blink::mojom::PushRegistrationStatus status) {
++    const std::string channel = Text(subscription[kChannel]);
++    crypto_.GetEncryptionInfo(
++        channel, std::string(),
++        base::BindOnce(
++            [](std::string id, GURL endpoint, RegisterCallback done,
++               blink::mojom::PushRegistrationStatus result, std::string p256dh,
++               std::string auth) {
++              if (p256dh.empty()) {
++                Fail(std::move(done), blink::mojom::PushRegistrationStatus::
++                                          PUBLIC_KEY_UNAVAILABLE);
++                return;
++              }
++              std::move(done).Run(id, endpoint, std::nullopt, Bytes(p256dh),
++                                  Bytes(auth), result);
++            },
++            channel, GURL(Text(subscription[kEndpoint])), std::move(callback),
++            status));
++  }
++
++  bool Remove(NSString* key) {
++    NSDictionary* found = subscriptions_[key];
++    if (!found) {
++      return false;
++    }
++    [subscriptions_ removeObjectForKey:key];
++    Save();
++    if (ready_) {
++      Send(@{
++        @"messageType" : @"unregister",
++        @"channelID" : found[kChannel],
++      });
++    }
++    crypto_.RemoveEncryptionInfo(Text(found[kChannel]), std::string(),
++                                 base::DoNothing());
++    return true;
++  }
++
++  void Save() {
++    NSMutableDictionary* saved =
++        [NSMutableDictionary dictionaryWithObject:subscriptions_
++                                           forKey:kSubscriptions];
++    saved[kId] = id_;
++    [NSUserDefaults.standardUserDefaults setObject:saved forKey:kStore];
++  }
++
++  // The connection. `socket_` changes with every attempt, so late answers of an
++  // old one are recognized and dropped.
++  void Connect() {
++    ready_ = false;
++    ping_.Stop();
++    retry_timer_.Stop();
++    [socket_ cancel];
++    socket_ = [NSURLSession.sharedSession
++        webSocketTaskWithURL:
++            [NSURL URLWithString:@"wss://push.services.mozilla.com/"]
++                   protocols:@[ @"push-notification" ]];
++    [socket_ resume];
++    NSMutableDictionary* hello = [@{
++      @"messageType" : @"hello",
++      @"broadcasts" : @{},
++      @"use_webpush" : @YES,
++    } mutableCopy];
++    hello[@"uaid"] = id_;
++    Send(hello);
++    Receive();
++  }
++
++  void Lost(NSURLSessionWebSocketTask* socket) {
++    if (socket != socket_) {
++      return;
++    }
++    socket_ = nil;
++    ready_ = false;
++    ping_.Stop();
++    // The page can try again; it does not wait for the network to return.
++    std::map<std::string, Waiting> waiting;
++    waiting.swap(waiting_);
++    for (auto& [channel, item] : waiting) {
++      Fail(std::move(item.callback),
++           blink::mojom::PushRegistrationStatus::NETWORK_ERROR);
++    }
++    if (subscriptions_.count) {
++      retry_timer_.Start(FROM_HERE, retry_, this, &Push::Connect);
++      retry_ = std::min(retry_ * 2, kLongestRetry);
++    }
++  }
++
++  void Send(NSDictionary* message) {
++    NSData* data = [NSJSONSerialization dataWithJSONObject:message
++                                                   options:0
++                                                     error:nil];
++    NSString* text = [[NSString alloc] initWithData:data
++                                           encoding:NSUTF8StringEncoding];
++    // Errors also reach the pending receive.
++    [socket_ sendMessage:[[NSURLSessionWebSocketMessage alloc]
++                             initWithString:text]
++        completionHandler:^(NSError*){
++        }];
++  }
++
++  void Receive() {
++    base::WeakPtr<Push> weak = weak_factory_.GetWeakPtr();
++    NSURLSessionWebSocketTask* socket = socket_;
++    [socket receiveMessageWithCompletionHandler:^(
++                NSURLSessionWebSocketMessage* message, NSError* error) {
++      NSData* data = message.data
++                         ?: [message.string
++                                dataUsingEncoding:NSUTF8StringEncoding];
++      NSDictionary* parsed =
++          data ? [NSJSONSerialization JSONObjectWithData:data
++                                                 options:0
++                                                   error:nil]
++               : nil;
++      dispatch_async(dispatch_get_main_queue(), ^{
++        if (!weak) {
++          return;
++        }
++        if (error) {
++          weak->Lost(socket);
++          return;
++        }
++        if (socket != weak->socket_) {
++          return;
++        }
++        if ([parsed isKindOfClass:NSDictionary.class]) {
++          weak->Handle(parsed);
++        }
++        if (weak && socket == weak->socket_) {
++          weak->Receive();
++        }
++      });
++    }];
++  }
++
++  void Handle(NSDictionary* message) {
++    const std::string type = Text(message[@"messageType"]);
++    if (type == "hello") {
++      NSString* assigned = message[@"uaid"];
++      if (![assigned isKindOfClass:NSString.class]) {
++        return;
++      }
++      if (id_ && ![id_ isEqualToString:assigned]) {
++        // The server forgot this device and with it all subscriptions. Pages
++        // see that theirs are gone and subscribe again.
++        [subscriptions_ removeAllObjects];
++      }
++      id_ = [assigned copy];
++      Save();
++      ready_ = true;
++      retry_ = kFirstRetry;
++      ping_.Start(FROM_HERE, kPing, this, &Push::Ping);
++      for (const auto& [channel, item] : waiting_) {
++        Register(channel, item.sender);
++      }
++    } else if (type == "register") {
++      Registered(message);
++    } else if (type == "notification") {
++      Arrived(message);
++    }
++  }
++
++  void Ping() {
++    base::WeakPtr<Push> weak = weak_factory_.GetWeakPtr();
++    NSURLSessionWebSocketTask* socket = socket_;
++    [socket sendPingWithPongReceiveHandler:^(NSError* error) {
++      dispatch_async(dispatch_get_main_queue(), ^{
++        if (error && weak) {
++          weak->Lost(socket);
++        }
++      });
++    }];
++  }
++
++  void Register(const std::string& channel, const std::string& sender) {
++    Send(@{
++      @"messageType" : @"register",
++      @"channelID" : base::SysUTF8ToNSString(channel),
++      @"key" : base::SysUTF8ToNSString(sender),
++    });
++  }
++
++  void Registered(NSDictionary* message) {
++    auto it = waiting_.find(Text(message[@"channelID"]));
++    if (it == waiting_.end()) {
++      return;
++    }
++    Waiting item = std::move(it->second);
++    const std::string channel = it->first;
++    waiting_.erase(it);
++    const GURL endpoint(Text(message[@"pushEndpoint"]));
++    if (!endpoint.is_valid() || !endpoint.SchemeIs("https")) {
++      Fail(std::move(item.callback),
++           blink::mojom::PushRegistrationStatus::SERVICE_ERROR);
++      return;
++    }
++    NSDictionary* subscription = @{
++      kChannel : base::SysUTF8ToNSString(channel),
++      kEndpoint : base::SysUTF8ToNSString(endpoint.spec()),
++      kOrigin : base::SysUTF8ToNSString(item.origin.spec()),
++      kWorker : @(item.worker),
++      kSender : base::SysUTF8ToNSString(item.sender),
++    };
++    subscriptions_[Key(item.origin, item.worker)] = subscription;
++    Save();
++    Finish(subscription, std::move(item.callback),
++           blink::mojom::PushRegistrationStatus::
++               SUCCESS_NEW_SUBSCRIPTION_FROM_PUSH_SERVICE);
++  }
++
++  void Arrived(NSDictionary* message) {
++    NSString* channel = message[@"channelID"];
++    NSDictionary* found = nil;
++    for (NSDictionary* item in subscriptions_.allValues) {
++      if ([item[kChannel] isEqual:channel]) {
++        found = item;
++      }
++    }
++    // Answered at once: what cannot be shown now cannot be shown later either.
++    if (message[@"version"] && channel) {
++      Send(@{
++        @"messageType" : @"ack",
++        @"updates" : @[ @{
++          @"channelID" : channel,
++          @"version" : message[@"version"],
++          @"code" : @100,
++        } ],
++      });
++    }
++    if (!found) {
++      return;
++    }
++    const std::string encoded = Text(message[@"data"]);
++    if (encoded.empty()) {
++      Deliver(found, std::nullopt);
++      return;
++    }
++    gcm::IncomingMessage incoming;
++    if (!base::Base64UrlDecode(encoded,
++                               base::Base64UrlDecodePolicy::IGNORE_PADDING,
++                               &incoming.raw_data)) {
++      return;
++    }
++    NSDictionary* headers = message[@"headers"];
++    if ([headers isKindOfClass:NSDictionary.class]) {
++      incoming.data["content-encoding"] = Text(headers[@"encoding"]);
++      if (headers[@"encryption"]) {
++        incoming.data["encryption"] = Text(headers[@"encryption"]);
++      }
++      if (headers[@"crypto_key"]) {
++        incoming.data["crypto-key"] = Text(headers[@"crypto_key"]);
++      }
++    }
++    crypto_.DecryptMessage(
++        Text(channel), incoming,
++        base::BindOnce(
++            [](base::WeakPtr<Push> self, NSDictionary* subscription,
++               fcm::FcmDecryptionResult result, gcm::IncomingMessage plain) {
++              if (!self) {
++                return;
++              }
++              if (!plain.decrypted) {
++                LOG(ERROR) << "Push message not readable: "
++                           << static_cast<int>(result);
++                return;
++              }
++              self->Deliver(subscription, std::move(plain.raw_data));
++            },
++            weak_factory_.GetWeakPtr(), found));
++  }
++
++  void Deliver(NSDictionary* subscription, std::optional<std::string> payload) {
++    const GURL origin(Text(subscription[kOrigin]));
++    if (Status(origin) != blink::mojom::PermissionStatus::GRANTED) {
++      Remove(Key(origin, [subscription[kWorker] longLongValue]));
++      return;
++    }
++    context_->DeliverPushMessage(
++        origin, [subscription[kWorker] longLongValue],
++        base::SysNSStringToUTF8(NSUUID.UUID.UUIDString), std::move(payload),
++        /*record_network_requests=*/false,
++        base::BindOnce([](blink::mojom::PushEventStatus status) {
++          if (status != blink::mojom::PushEventStatus::SUCCESS) {
++            LOG(ERROR) << "Push message not delivered: "
++                       << static_cast<int>(status);
++          }
++        }));
++  }
++
++  const raw_ptr<BrowserContext> context_;
++  gcm::GCMEncryptionProvider crypto_;
++  NSString* __strong id_ = nil;
++  NSMutableDictionary<NSString*, NSDictionary*>* __strong subscriptions_;
++  id __strong observer_;
++  NSURLSessionWebSocketTask* __strong socket_ = nil;
++  bool ready_ = false;
++  std::map<std::string, Waiting> waiting_;
++  base::TimeDelta retry_ = kFirstRetry;
++  base::OneShotTimer retry_timer_;
++  base::RepeatingTimer ping_;
++  base::WeakPtrFactory<Push> weak_factory_{this};
++};
++
++}  // namespace
++
++std::unique_ptr<PushMessagingService> CreateSolenPush(BrowserContext* context) {
++  return std::make_unique<Push>(context);
++}
++
++}  // namespace content

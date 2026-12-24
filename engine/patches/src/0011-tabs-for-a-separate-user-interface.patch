@@ -638,10 +638,10 @@ index 0000000000..6f162c767c
 +#endif  // CONTENT_SHELL_BROWSER_SOLEN_TABS_IOS_H_
 diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
 new file mode 100644
-index 0000000000..f2617b64a8
+index 0000000000..5bf610b373
 --- /dev/null
 +++ b/content/shell/browser/solen_tabs_ios.mm
-@@ -0,0 +1,711 @@
+@@ -0,0 +1,715 @@
 +// Copyright 2026 The Solen Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -899,6 +899,10 @@ index 0000000000..f2617b64a8
 +  [ui.ui startWithAddress:address.SchemeIsHTTPOrHTTPS()
 +                              ? base::SysUTF8ToNSString(address.spec())
 +                              : nil];
++  if (first) {
++    // Connects if pages subscribed to push messages in an earlier run.
++    first->web_contents()->GetBrowserContext()->GetPushMessagingService();
++  }
 +  if (first && Shell::windows().size() > 1) {
 +    first->Close();
 +  }

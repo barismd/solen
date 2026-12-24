@@ -100,14 +100,17 @@ static bool join(const char **args, const char *line) {
   return false;
 }
 int main(int argc, char **argv) {
+  static char script[80], tiles[48];
   static const char *args[64] = {
     "Solen", "--single-process", "--enable-logging=stderr", "--vmodule=gpu_init=1",
-    // One process holds everything and iOS allows it about 2 GB, so V8, the tiles and the page cache get less than on a computer.
-    "--js-flags=--max-old-space-size=384,--max-semi-space-size=16", "--force-gpu-mem-available-mb=384", 
-    "--disable-features=BackForwardCache",
+    script, tiles, "--disable-features=BackForwardCache", "--enable-blink-features=WebShare",
   };
   static char home[1024], path[1100], old[1100], extra[4096];
   int n = 0;
+  // One process holds everything: V8 and the tiles each get a fifth of what iOS allows it (2 GB on an iPhone 13, 4 GB on an iPad A16).
+  long fifth = (long)(os_proc_available_memory() >> 20) / 5, share = fifth < 256 ? 256 : fifth > 768 ? 768 : fifth;
+  snprintf(script, sizeof script, "--js-flags=--max-old-space-size=%ld,--max-semi-space-size=16", share);
+  snprintf(tiles, sizeof tiles, "--force-gpu-mem-available-mb=%ld", share);
   if (argc > 0) args[0] = argv[0];
   while (args[n]) n++;
   snprintf(home, sizeof home, "%s/Documents", getenv("HOME") ? getenv("HOME") : "");

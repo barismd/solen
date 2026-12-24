@@ -134,11 +134,12 @@ private struct StripItem: View {
 
 struct TabGrid: View {
     @ObservedObject var model: Model
+    @Environment(\.horizontalSizeClass) private var width
     let close: () -> Void
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 158, maximum: 260), spacing: 16)], spacing: 16) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: width == .regular ? 230 : 158, maximum: 320), spacing: 16)], spacing: 16) {
                     ForEach(model.tabs) { tab in
                         TabCard(model: model, tab: tab) { model.select(tab); close() }
                     }

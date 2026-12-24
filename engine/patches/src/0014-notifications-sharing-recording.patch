@@ -20,7 +20,7 @@ index 162e0eaf8d..36cf8aa004 100644
    }
  
 diff --git a/content/shell/browser/shell.cc b/content/shell/browser/shell.cc
-index f3bc5db8f2..8cde5824f6 100644
+index f3bc5db8f2..9bd249b8bd 100644
 --- a/content/shell/browser/shell.cc
 +++ b/content/shell/browser/shell.cc
 @@ -24,6 +24,11 @@
@@ -67,8 +67,23 @@ index f3bc5db8f2..8cde5824f6 100644
    // TODO(danakj): Move this to ShellPlatformDelegate.
    contents->Focus();
  #else
+@@ -807,6 +835,14 @@ PictureInPictureResult Shell::EnterPictureInPicture(WebContents* web_contents) {
+   return PictureInPictureResult::kSuccess;
+ }
+ 
++#if BUILDFLAG(IS_IOS)
++void Shell::ExitPictureInPicture() {
++  PictureInPictureWindowController::GetOrCreateVideoPictureInPictureController(
++      web_contents_.get())
++      ->Close(/*should_pause_video=*/false);
++}
++#endif
++
+ bool Shell::ShouldResumeRequestsForCreatedWindow() {
+   return !delay_popup_contents_delegate_for_testing_;
+ }
 diff --git a/content/shell/browser/shell.h b/content/shell/browser/shell.h
-index 212eb0a0b4..5f03f30e03 100644
+index 212eb0a0b4..70413c638d 100644
 --- a/content/shell/browser/shell.h
 +++ b/content/shell/browser/shell.h
 @@ -171,6 +171,14 @@ class Shell : public WebContentsDelegate, public WebContentsObserver {
@@ -86,6 +101,16 @@ index 212eb0a0b4..5f03f30e03 100644
  #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
    std::unique_ptr<ColorChooser> OpenColorChooser(
        WebContents* web_contents,
+@@ -194,6 +202,9 @@ class Shell : public WebContentsDelegate, public WebContentsObserver {
+                                          const GURL& resource_url) override;
+   PictureInPictureResult EnterPictureInPicture(
+       WebContents* web_contents) override;
++#if BUILDFLAG(IS_IOS)
++  void ExitPictureInPicture() override;
++#endif
+   bool ShouldResumeRequestsForCreatedWindow() override;
+   void SetContentsBounds(WebContents* source, const gfx::Rect& bounds) override;
+ 
 diff --git a/content/shell/browser/shell_browser_context.cc b/content/shell/browser/shell_browser_context.cc
 index f298225b37..23a26020b7 100644
 --- a/content/shell/browser/shell_browser_context.cc

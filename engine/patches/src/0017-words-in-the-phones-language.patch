@@ -1,5 +1,5 @@
 diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
-index a249579414..28e7eae9f0 100644
+index a249579414..b165354245 100644
 --- a/content/shell/BUILD.gn
 +++ b/content/shell/BUILD.gn
 @@ -637,6 +637,54 @@ repack("pak") {
@@ -21,7 +21,7 @@ index a249579414..28e7eae9f0 100644
 +    "ko",
 +    "nl",
 +    "pl",
-+    "pt-BR",
++    "pt",
 +    "ru",
 +    "tr",
 +    "uk",

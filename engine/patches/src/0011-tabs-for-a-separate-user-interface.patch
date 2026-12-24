@@ -552,10 +552,10 @@ index 65490b2532..82c058fa65 100644
  
 diff --git a/content/shell/browser/solen_tabs_ios.h b/content/shell/browser/solen_tabs_ios.h
 new file mode 100644
-index 0000000000..1d4b2bbf39
+index 0000000000..6f162c767c
 --- /dev/null
 +++ b/content/shell/browser/solen_tabs_ios.h
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,80 @@
 +// Copyright 2026 The Solen Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -623,7 +623,12 @@ index 0000000000..1d4b2bbf39
 +    const net::AuthChallengeInfo& info,
 +    LoginDelegate::LoginAuthRequiredCallback callback);
 +
++void SolenTabWantsFocus(WebContents* contents);
++
 +#ifdef __OBJC__
++void SolenShare(WebContents* contents,
++                NSArray* items,
++                void (^completion)(BOOL shared));
 +NSArray<UIMenuElement*>* SolenMenu(WebContents* contents,
 +                                   const ContextMenuParams& params);
 +#endif
@@ -633,15 +638,17 @@ index 0000000000..1d4b2bbf39
 +#endif  // CONTENT_SHELL_BROWSER_SOLEN_TABS_IOS_H_
 diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
 new file mode 100644
-index 0000000000..a37d343bf1
+index 0000000000..f2617b64a8
 --- /dev/null
 +++ b/content/shell/browser/solen_tabs_ios.mm
-@@ -0,0 +1,667 @@
+@@ -0,0 +1,711 @@
 +// Copyright 2026 The Solen Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
 +
 +#include "content/shell/browser/solen_tabs_ios.h"
++
++#import <UserNotifications/UserNotifications.h>
 +
 +#include <map>
 +#include <memory>
@@ -914,6 +921,12 @@ index 0000000000..a37d343bf1
 +      return @"geolocation";
 +    case blink::PermissionType::CLIPBOARD_READ_WRITE:
 +      return @"clipboard";
++    case blink::PermissionType::NOTIFICATIONS:
++      return @"notifications";
++    case blink::PermissionType::AUDIO_CAPTURE:
++      return @"microphone";
++    case blink::PermissionType::VIDEO_CAPTURE:
++      return @"camera";
 +    default:
 +      return nil;
 +  }
@@ -922,6 +935,19 @@ index 0000000000..a37d343bf1
 +SolenTabImpl* TabFor(WebContents* contents) {
 +  Shell* shell = contents ? Shell::FromWebContents(contents) : nullptr;
 +  return shell ? TabFor(shell) : nil;
++}
++
++// iOS asks once for the whole app.
++void AskForNotifications(base::OnceCallback<void(bool)> callback) {
++  __block base::OnceCallback<void(bool)> done = std::move(callback);
++  [UNUserNotificationCenter.currentNotificationCenter
++      requestAuthorizationWithOptions:UNAuthorizationOptionAlert |
++                                      UNAuthorizationOptionSound
++                    completionHandler:^(BOOL granted, NSError* error) {
++                      dispatch_async(dispatch_get_main_queue(), ^{
++                        std::move(done).Run(granted);
++                      });
++                    }];
 +}
 +
 +class SolenLogin : public LoginDelegate {
@@ -982,20 +1008,26 @@ index 0000000000..a37d343bf1
 +    std::move(callback).Run(false);
 +    return;
 +  }
-+  const bool location = type != blink::PermissionType::CLIPBOARD_READ_WRITE;
 +  __block base::OnceCallback<void(bool)> done = std::move(callback);
 +  [GetUi().ui tab:tab
 +      askPermission:PermissionName(type)
 +             origin:base::SysUTF8ToNSString(origin.spec())
 +         completion:^(BOOL allowed) {
-+           if (allowed && location) {
++           if (!done) {
++             return;
++           }
++           if (allowed && type == blink::PermissionType::NOTIFICATIONS) {
++             AskForNotifications(std::move(done));
++             return;
++           }
++           if (allowed &&
++               (type == blink::PermissionType::GEOLOCATION ||
++                type == blink::PermissionType::GEOLOCATION_APPROXIMATE)) {
 +             ShellContentBrowserClient::Get()
 +                 ->GetGeolocationSystemPermissionManager()
 +                 ->RequestSystemPermission();
 +           }
-+           if (done) {
-+             std::move(done).Run(allowed);
-+           }
++           std::move(done).Run(allowed);
 +         }];
 +}
 +
@@ -1010,6 +1042,23 @@ index 0000000000..a37d343bf1
 +  auto login = std::make_unique<SolenLogin>(std::move(callback));
 +  login->Ask(tab, info);
 +  return login;
++}
++
++void SolenTabWantsFocus(WebContents* contents) {
++  if (SolenTabImpl* tab = TabFor(contents)) {
++    [GetUi().ui tabWantsFocus:tab];
++  }
++}
++
++void SolenShare(WebContents* contents,
++                NSArray* items,
++                void (^completion)(BOOL shared)) {
++  SolenTabImpl* tab = TabFor(contents);
++  if (!tab) {
++    completion(NO);
++    return;
++  }
++  [GetUi().ui tab:tab share:items completion:completion];
 +}
 +
 +NSArray<UIMenuElement*>* SolenMenu(WebContents* contents,
@@ -1306,10 +1355,10 @@ index 0000000000..a37d343bf1
 +@end
 diff --git a/content/shell/browser/solen_ui_api.h b/content/shell/browser/solen_ui_api.h
 new file mode 100644
-index 0000000000..78251e1032
+index 0000000000..23967c7c94
 --- /dev/null
 +++ b/content/shell/browser/solen_ui_api.h
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,116 @@
 +// Copyright 2026 The Solen Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1326,7 +1375,7 @@ index 0000000000..78251e1032
 +
 +NS_ASSUME_NONNULL_BEGIN
 +
-+static const NSInteger kSolenUIVersion = 1;
++static const NSInteger kSolenUIVersion = 2;
 +
 +typedef NS_ENUM(NSInteger, SolenPermission) {
 +  SolenPermissionAsk = 0,
@@ -1396,7 +1445,15 @@ index 0000000000..78251e1032
 +- (void)tab:(id<SolenTab>)tab setFullscreen:(BOOL)fullscreen;
 +- (void)downloadDidFinish:(NSString*)path;
 +
-+// The interface keeps the decisions. `name`: "geolocation" or "clipboard".
++// A page wants to be in front, for example after a tap on its notification.
++- (void)tabWantsFocus:(id<SolenTab>)tab;
++// Texts and addresses for the system's share sheet.
++- (void)tab:(id<SolenTab>)tab
++         share:(NSArray*)items
++    completion:(void (^)(BOOL shared))completion;
++
++// The interface keeps the decisions. `name`: "geolocation", "clipboard",
++// "notifications", "microphone" or "camera".
 +- (SolenPermission)permission:(NSString*)name
 +                       origin:(NSString*)origin
 +                      private:(BOOL)isPrivate;

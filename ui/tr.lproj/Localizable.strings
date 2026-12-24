@@ -53,3 +53,6 @@
 "Open Image in New Tab" = "Görseli Yeni Sekmede Aç";
 "Open with WebKit" = "WebKit ile Aç";
 "OK" = "Tamam";
+"wants to send you notifications" = "sana bildirim göndermek istiyor";
+"wants to use the microphone" = "mikrofonu kullanmak istiyor";
+"wants to use the camera" = "kamerayı kullanmak istiyor";

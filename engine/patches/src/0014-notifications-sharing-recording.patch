@@ -1,0 +1,754 @@
+diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
+index 162e0eaf8d..36cf8aa004 100644
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -287,6 +287,8 @@ static_library("content_shell_lib") {
+       "browser/solen_links_ios.mm",
+       "browser/solen_overlay_window_ios.h",
+       "browser/solen_overlay_window_ios.mm",
++      "browser/solen_services_ios.h",
++      "browser/solen_services_ios.mm",
+       "browser/solen_tabs_ios.h",
+       "browser/solen_tabs_ios.mm",
+       "browser/solen_ui_api.h",
+@@ -297,6 +299,7 @@ static_library("content_shell_lib") {
+       "CoreMedia.framework",
+       "CoreVideo.framework",
+       "UIKit.framework",
++      "UserNotifications.framework",
+     ]
+   }
+ 
+diff --git a/content/shell/browser/shell.cc b/content/shell/browser/shell.cc
+index f3bc5db8f2..8cde5824f6 100644
+--- a/content/shell/browser/shell.cc
++++ b/content/shell/browser/shell.cc
+@@ -24,6 +24,11 @@
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "build/build_config.h"
++#if BUILDFLAG(IS_IOS)
++#include "content/shell/browser/solen_services_ios.h"
++#include "content/shell/browser/solen_tabs_ios.h"
++#include "third_party/blink/public/common/permissions/permission_utils.h"
++#endif
+ #include "components/custom_handlers/protocol_handler.h"
+ #include "components/custom_handlers/protocol_handler_registry.h"
+ #include "components/custom_handlers/simple_protocol_handler_registry_factory.h"
+@@ -720,8 +725,31 @@ void Shell::RendererUnresponsive(
+   LOG(WARNING) << "renderer unresponsive";
+ }
+ 
++#if BUILDFLAG(IS_IOS)
++void Shell::RequestMediaAccessPermission(WebContents* web_contents,
++                                         const MediaStreamRequest& request,
++                                         MediaResponseCallback callback) {
++  RequestSolenMediaAccess(web_contents, request, std::move(callback));
++}
++
++bool Shell::CheckMediaAccessPermission(RenderFrameHost* render_frame_host,
++                                       const url::Origin& security_origin,
++                                       blink::mojom::MediaStreamType type) {
++  return SolenPermissionStatus(
++             type == blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE
++                 ? blink::PermissionType::AUDIO_CAPTURE
++                 : blink::PermissionType::VIDEO_CAPTURE,
++             security_origin.GetURL(),
++             render_frame_host->GetBrowserContext()->IsOffTheRecord()) ==
++         blink::mojom::PermissionStatus::GRANTED;
++}
++#endif
++
+ void Shell::ActivateContents(WebContents* contents) {
+ #if !BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_IOS)
++  SolenTabWantsFocus(contents);
++#endif
+   // TODO(danakj): Move this to ShellPlatformDelegate.
+   contents->Focus();
+ #else
+diff --git a/content/shell/browser/shell.h b/content/shell/browser/shell.h
+index 212eb0a0b4..5f03f30e03 100644
+--- a/content/shell/browser/shell.h
++++ b/content/shell/browser/shell.h
+@@ -171,6 +171,14 @@ class Shell : public WebContentsDelegate, public WebContentsObserver {
+       RenderWidgetHost* render_widget_host,
+       base::RepeatingClosure hang_monitor_restarter) override;
+   void ActivateContents(WebContents* contents) override;
++#if BUILDFLAG(IS_IOS)
++  void RequestMediaAccessPermission(WebContents* web_contents,
++                                    const MediaStreamRequest& request,
++                                    MediaResponseCallback callback) override;
++  bool CheckMediaAccessPermission(RenderFrameHost* render_frame_host,
++                                  const url::Origin& security_origin,
++                                  blink::mojom::MediaStreamType type) override;
++#endif
+ #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
+   std::unique_ptr<ColorChooser> OpenColorChooser(
+       WebContents* web_contents,
+diff --git a/content/shell/browser/shell_browser_context.cc b/content/shell/browser/shell_browser_context.cc
+index f298225b37..23a26020b7 100644
+--- a/content/shell/browser/shell_browser_context.cc
++++ b/content/shell/browser/shell_browser_context.cc
+@@ -36,6 +36,8 @@
+ #include "third_party/blink/public/common/origin_trials/trial_token_validator.h"
+ 
+ #if BUILDFLAG(IS_IOS)
++#include "content/public/browser/platform_notification_service.h"
++#include "content/shell/browser/solen_services_ios.h"
+ #include "components/client_hints/browser/in_memory_client_hints_controller_delegate.h"  // nogncheck
+ #include "components/embedder_support/user_agent_utils.h"
+ #include "url/gurl.h"
+@@ -121,6 +123,14 @@ storage::SpecialStoragePolicy* ShellBrowserContext::GetSpecialStoragePolicy() {
+ 
+ PlatformNotificationService*
+ ShellBrowserContext::GetPlatformNotificationService() {
++#if BUILDFLAG(IS_IOS)
++  if (!off_the_record_) {
++    if (!notifications_) {
++      notifications_ = CreateSolenNotifications(this);
++    }
++    return notifications_.get();
++  }
++#endif
+   return nullptr;
+ }
+ 
+diff --git a/content/shell/browser/shell_browser_context.h b/content/shell/browser/shell_browser_context.h
+index 8c0100bbb5..431a5701a1 100644
+--- a/content/shell/browser/shell_browser_context.h
++++ b/content/shell/browser/shell_browser_context.h
+@@ -84,6 +84,7 @@ class ShellBrowserContext : public BrowserContext {
+   std::unique_ptr<SimpleFactoryKey> key_;
+ #if BUILDFLAG(IS_IOS)
+   std::unique_ptr<ClientHintsControllerDelegate> owned_client_hints_delegate_;
++  std::unique_ptr<PlatformNotificationService> notifications_;
+ #endif
+   raw_ptr<ClientHintsControllerDelegate> client_hints_controller_delegate_ =
+       nullptr;
+diff --git a/content/shell/browser/shell_content_browser_client.cc b/content/shell/browser/shell_content_browser_client.cc
+index f24c794112..dcdfbcd38f 100644
+--- a/content/shell/browser/shell_content_browser_client.cc
++++ b/content/shell/browser/shell_content_browser_client.cc
+@@ -9,6 +9,7 @@
+ #include "content/public/browser/overlay_window.h"
+ #include "content/shell/browser/solen_links_ios.h"
+ #include "content/shell/browser/solen_overlay_window_ios.h"
++#include "content/shell/browser/solen_services_ios.h"
+ #include "content/shell/browser/solen_tabs_ios.h"
+ #endif
+ 
+@@ -677,6 +678,9 @@ void ShellContentBrowserClient::RegisterBrowserInterfaceBindersForFrame(
+   map->Add<network_hints::mojom::NetworkHintsHandler>(&BindNetworkHintsHandler);
+   map->Add<content::rust_test::mojom::RustTestService>(
+       base::BindRepeating(&BindRustTestServiceReceiver));
++#if BUILDFLAG(IS_IOS)
++  map->Add<blink::mojom::ShareService>(&BindSolenShare);
++#endif
+ #if BUILDFLAG(IS_WIN)
+   map->Add<media::mojom::MediaFoundationPreferences>(
+       &BindMediaFoundationPreferences);
+diff --git a/content/shell/browser/solen_services_ios.h b/content/shell/browser/solen_services_ios.h
+new file mode 100644
+index 0000000000..94a7c98866
+--- /dev/null
++++ b/content/shell/browser/solen_services_ios.h
+@@ -0,0 +1,37 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CONTENT_SHELL_BROWSER_SOLEN_SERVICES_IOS_H_
++#define CONTENT_SHELL_BROWSER_SOLEN_SERVICES_IOS_H_
++
++#include <memory>
++
++#include "content/public/browser/media_stream_request.h"
++#include "mojo/public/cpp/bindings/pending_receiver.h"
++#include "third_party/blink/public/mojom/webshare/webshare.mojom.h"
++
++namespace content {
++
++class BrowserContext;
++class PlatformNotificationService;
++class RenderFrameHost;
++class WebContents;
++
++// Notifications of web pages, shown by iOS as local notifications. That needs
++// no entitlement, so it works with a free account.
++std::unique_ptr<PlatformNotificationService> CreateSolenNotifications(
++    BrowserContext* context);
++
++// navigator.share(): the system's share sheet.
++void BindSolenShare(RenderFrameHost* frame,
++                    mojo::PendingReceiver<blink::mojom::ShareService> receiver);
++
++// getUserMedia(): the interface decides per website, iOS once for the app.
++void RequestSolenMediaAccess(WebContents* contents,
++                             const MediaStreamRequest& request,
++                             MediaResponseCallback callback);
++
++}  // namespace content
++
++#endif  // CONTENT_SHELL_BROWSER_SOLEN_SERVICES_IOS_H_
+diff --git a/content/shell/browser/solen_services_ios.mm b/content/shell/browser/solen_services_ios.mm
+new file mode 100644
+index 0000000000..b11150989b
+--- /dev/null
++++ b/content/shell/browser/solen_services_ios.mm
+@@ -0,0 +1,512 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "content/shell/browser/solen_services_ios.h"
++
++#import <AVFoundation/AVFoundation.h>
++#import <UIKit/UIKit.h>
++#import <UserNotifications/UserNotifications.h>
++
++#include <optional>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/logging.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/strings/sys_string_conversions.h"
++#include "content/public/browser/browser_context.h"
++#include "content/public/browser/document_service.h"
++#include "content/public/browser/media_capture_devices.h"
++#include "content/public/browser/notification_event_dispatcher.h"
++#include "content/public/browser/platform_notification_service.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "content/shell/browser/solen_tabs_ios.h"
++#include "skia/ext/skia_utils_ios.h"
++#include "third_party/blink/public/common/mediastream/media_stream_request.h"
++#include "third_party/blink/public/common/notifications/notification_resources.h"
++#include "third_party/blink/public/common/notifications/platform_notification_data.h"
++#include "third_party/blink/public/common/permissions/permission_utils.h"
++#include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "url/gurl.h"
++
++namespace {
++
++NSString* const kOrigin = @"origin";
++NSString* const kPersistent = @"persistent";
++
++}  // namespace
++
++// Receives taps on notifications, also those that start the app.
++@interface SolenNotificationDelegate
++    : NSObject <UNUserNotificationCenterDelegate>
++@property(nonatomic) content::BrowserContext* context;
++@end
++
++@implementation SolenNotificationDelegate
++
++- (void)userNotificationCenter:(UNUserNotificationCenter*)center
++       willPresentNotification:(UNNotification*)notification
++         withCompletionHandler:
++             (void (^)(UNNotificationPresentationOptions))done {
++  done(UNNotificationPresentationOptionBanner |
++       UNNotificationPresentationOptionList |
++       UNNotificationPresentationOptionSound);
++}
++
++- (void)userNotificationCenter:(UNUserNotificationCenter*)center
++    didReceiveNotificationResponse:(UNNotificationResponse*)response
++             withCompletionHandler:(void (^)(void))done {
++  UNNotificationRequest* request = response.notification.request;
++  NSString* action = response.actionIdentifier;
++  NSDictionary* info = request.content.userInfo;
++  // iOS may call from any thread.
++  dispatch_async(dispatch_get_main_queue(), ^{
++    [self respond:request.identifier action:action info:info];
++    done();
++  });
++}
++
++- (void)respond:(NSString*)identifier
++         action:(NSString*)action
++           info:(NSDictionary*)info {
++  const std::string id = base::SysNSStringToUTF8(identifier);
++  const bool closed =
++      [action isEqualToString:UNNotificationDismissActionIdentifier];
++  auto* dispatcher = content::NotificationEventDispatcher::GetInstance();
++  if (![info[kPersistent] boolValue]) {
++    if (closed) {
++      dispatcher->DispatchNonPersistentCloseEvent(id, base::DoNothing());
++    } else {
++      dispatcher->DispatchNonPersistentClickEvent(id, base::DoNothing());
++    }
++    return;
++  }
++  NSString* origin = info[kOrigin];
++  if (!origin || !self.context) {
++    return;
++  }
++  const GURL url(base::SysNSStringToUTF8(origin));
++  if (closed) {
++    dispatcher->DispatchNotificationCloseEvent(
++        self.context, id, url, /*by_user=*/true, base::DoNothing());
++    return;
++  }
++  std::optional<int> index;
++  if (![action isEqualToString:UNNotificationDefaultActionIdentifier]) {
++    index = action.intValue;
++  }
++  dispatcher->DispatchNotificationClickEvent(self.context, id, url, index,
++                                             std::nullopt, base::DoNothing());
++}
++
++@end
++
++namespace content {
++
++namespace {
++
++UIImage* ToImage(const SkBitmap& bitmap) {
++  CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++  UIImage* image = skia::SkBitmapToUIImageWithColorSpace(bitmap, 1, space);
++  CGColorSpaceRelease(space);
++  return image;
++}
++
++// iOS shows pictures only from files, and takes the file away afterwards.
++UNNotificationAttachment* Attachment(const SkBitmap& bitmap) {
++  if (bitmap.drawsNothing()) {
++    return nil;
++  }
++  NSString* path = [NSTemporaryDirectory()
++      stringByAppendingPathComponent:[NSUUID.UUID.UUIDString
++                                         stringByAppendingString:@".png"]];
++  if (![UIImagePNGRepresentation(ToImage(bitmap)) writeToFile:path
++                                                   atomically:YES]) {
++    return nil;
++  }
++  return [UNNotificationAttachment
++      attachmentWithIdentifier:@"image"
++                           URL:[NSURL fileURLWithPath:path]
++                       options:nil
++                         error:nil];
++}
++
++class Notifications : public PlatformNotificationService {
++ public:
++  explicit Notifications(BrowserContext* context) {
++    delegate_ = [[SolenNotificationDelegate alloc] init];
++    delegate_.context = context;
++    center_ = UNUserNotificationCenter.currentNotificationCenter;
++    center_.delegate = delegate_;
++  }
++  ~Notifications() override { delegate_.context = nullptr; }
++
++  void DisplayNotification(
++      const std::string& id,
++      const GURL& origin,
++      const GURL& document_url,
++      const blink::PlatformNotificationData& data,
++      const blink::NotificationResources& resources) override {
++    Show(id, origin, data, resources, /*persistent=*/false);
++    NotificationEventDispatcher::GetInstance()->DispatchNonPersistentShowEvent(
++        id);
++  }
++
++  void DisplayPersistentNotification(
++      const std::string& id,
++      const GURL& service_worker_scope,
++      const GURL& origin,
++      const blink::PlatformNotificationData& data,
++      const blink::NotificationResources& resources) override {
++    Show(id, origin, data, resources, /*persistent=*/true);
++  }
++
++  void CloseNotification(const std::string& id) override {
++    NSArray* ids = @[ base::SysUTF8ToNSString(id) ];
++    [center_ removePendingNotificationRequestsWithIdentifiers:ids];
++    [center_ removeDeliveredNotificationsWithIdentifiers:ids];
++  }
++
++  void ClosePersistentNotification(const std::string& id) override {
++    CloseNotification(id);
++  }
++
++  void GetDisplayedNotifications(
++      DisplayedNotificationsCallback callback) override {
++    GetDisplayed(nil, std::move(callback));
++  }
++
++  void GetDisplayedNotificationsForOrigin(
++      const GURL& origin,
++      DisplayedNotificationsCallback callback) override {
++    GetDisplayed(base::SysUTF8ToNSString(origin.spec()), std::move(callback));
++  }
++
++  void ScheduleTrigger(base::Time timestamp) override {}
++  base::Time ReadNextTriggerTimestamp() override { return base::Time::Max(); }
++
++  int64_t ReadNextPersistentNotificationId() override {
++    NSUserDefaults* defaults = NSUserDefaults.standardUserDefaults;
++    const NSInteger next = [defaults integerForKey:@"nextNotification"] + 1;
++    [defaults setInteger:next forKey:@"nextNotification"];
++    return next;
++  }
++
++  void RecordNotificationUkmEvent(const NotificationDatabaseData&) override {}
++
++ private:
++  void Show(const std::string& id,
++            const GURL& origin,
++            const blink::PlatformNotificationData& data,
++            const blink::NotificationResources& resources,
++            bool persistent) {
++    UNMutableNotificationContent* content =
++        [[UNMutableNotificationContent alloc] init];
++    content.title = base::SysUTF16ToNSString(data.title);
++    content.subtitle = base::SysUTF8ToNSString(origin.host());
++    content.body = base::SysUTF16ToNSString(data.body);
++    content.threadIdentifier = base::SysUTF8ToNSString(origin.spec());
++    content.sound = data.silent ? nil : UNNotificationSound.defaultSound;
++    content.userInfo = @{
++      kOrigin : base::SysUTF8ToNSString(origin.spec()),
++      kPersistent : @(persistent),
++    };
++    if (UNNotificationAttachment* picture = Attachment(
++            resources.image.drawsNothing() ? resources.notification_icon
++                                           : resources.image)) {
++      content.attachments = @[ picture ];
++    }
++
++    // A category carries the buttons, and without one iOS does not tell when
++    // the user throws a notification away.
++    NSMutableArray<UNNotificationAction*>* actions = [NSMutableArray array];
++    std::string key = "solen";
++    for (size_t i = 0; i < data.actions.size(); i++) {
++      NSString* title = base::SysUTF16ToNSString(data.actions[i]->title);
++      key += "\n" + base::SysNSStringToUTF8(title);
++      [actions
++          addObject:[UNNotificationAction
++                        actionWithIdentifier:[@(i) stringValue]
++                                       title:title
++                                     options:
++                                         UNNotificationActionOptionForeground]];
++    }
++    content.categoryIdentifier = base::SysUTF8ToNSString(key);
++    [categories_
++        addObject:
++            [UNNotificationCategory
++                categoryWithIdentifier:content.categoryIdentifier
++                               actions:actions
++                     intentIdentifiers:@[]
++                               options:
++                                   UNNotificationCategoryOptionCustomDismissAction]];
++    [center_ setNotificationCategories:categories_];
++
++    [center_ addNotificationRequest:
++                 [UNNotificationRequest
++                     requestWithIdentifier:base::SysUTF8ToNSString(id)
++                                   content:content
++                                   trigger:nil]
++              withCompletionHandler:^(NSError* error) {
++                if (error) {
++                  LOG(ERROR) << "Notification not shown: "
++                             << base::SysNSStringToUTF8(error.description);
++                }
++              }];
++  }
++
++  void GetDisplayed(NSString* origin, DisplayedNotificationsCallback callback) {
++    __block DisplayedNotificationsCallback done = std::move(callback);
++    [center_ getDeliveredNotificationsWithCompletionHandler:^(
++                 NSArray<UNNotification*>* shown) {
++      dispatch_async(dispatch_get_main_queue(), ^{
++        std::set<std::string> ids;
++        for (UNNotification* item in shown) {
++          if (!origin ||
++              [item.request.content.userInfo[kOrigin] isEqual:origin]) {
++            ids.insert(base::SysNSStringToUTF8(item.request.identifier));
++          }
++        }
++        // A notification that was only just handed over may be missing from
++        // iOS's list; "false" keeps the engine from forgetting it.
++        std::move(done).Run(std::move(ids), /*supports_synchronization=*/false);
++      });
++    }];
++  }
++
++  UNUserNotificationCenter* __strong center_;
++  SolenNotificationDelegate* __strong delegate_;
++  NSMutableSet<UNNotificationCategory*>* __strong categories_ =
++      [NSMutableSet set];
++};
++
++class ShareSheet : public DocumentService<blink::mojom::ShareService> {
++ public:
++  ShareSheet(RenderFrameHost& frame,
++             mojo::PendingReceiver<blink::mojom::ShareService> receiver)
++      : DocumentService(frame, std::move(receiver)) {}
++
++  void Show(NSArray* items, ShareCallback callback) {
++    __block ShareCallback done = std::move(callback);
++    SolenShare(WebContents::FromRenderFrameHost(&render_frame_host()), items,
++               ^(BOOL shared) {
++                 if (done) {
++                   std::move(done).Run(
++                       shared ? blink::mojom::ShareError::OK
++                              : blink::mojom::ShareError::CANCELED);
++                 }
++               });
++  }
++
++  // blink::mojom::ShareService:
++  void Share(const std::string& title,
++             const std::string& text,
++             const GURL& url,
++             std::vector<blink::mojom::SharedFilePtr> files,
++             ShareCallback callback) override {
++    NSMutableArray* items = [NSMutableArray array];
++    if (!text.empty()) {
++      [items addObject:base::SysUTF8ToNSString(text)];
++    } else if (!title.empty() && !url.is_valid()) {
++      [items addObject:base::SysUTF8ToNSString(title)];
++    }
++    if (url.is_valid()) {
++      [items addObject:[NSURL URLWithString:base::SysUTF8ToNSString(
++                                                url.spec())]];
++    }
++    if (!files.empty() || !items.count) {
++      // Sharing files is not built yet.
++      std::move(callback).Run(blink::mojom::ShareError::PERMISSION_DENIED);
++      return;
++    }
++    Show(items, std::move(callback));
++  }
++};
++
++// Recording needs another kind of audio session, which can lower the sound
++// quality of Bluetooth headphones. It is used only while a page records.
++void SetRecording(bool recording) {
++  static int count = 0;
++  count = std::max(0, count + (recording ? 1 : -1));
++  AVAudioSession* session = AVAudioSession.sharedInstance;
++  NSError* error = nil;
++  if (count) {
++    [session setCategory:AVAudioSessionCategoryPlayAndRecord
++                    mode:AVAudioSessionModeDefault
++                 options:AVAudioSessionCategoryOptionMixWithOthers |
++                         AVAudioSessionCategoryOptionDefaultToSpeaker |
++                         AVAudioSessionCategoryOptionAllowBluetoothHFP |
++                         AVAudioSessionCategoryOptionAllowBluetoothA2DP
++                   error:&error];
++  } else {
++    [session setCategory:AVAudioSessionCategoryPlayback
++                    mode:AVAudioSessionModeDefault
++                 options:AVAudioSessionCategoryOptionMixWithOthers
++                   error:&error];
++  }
++  if (error) {
++    LOG(ERROR) << "Audio session: "
++               << base::SysNSStringToUTF8(error.description);
++  }
++}
++
++// Lives as long as the page records.
++class Recording : public MediaStreamUI {
++ public:
++  Recording() { SetRecording(true); }
++  ~Recording() override { SetRecording(false); }
++  gfx::NativeViewId OnStarted(base::RepeatingClosure stop,
++                              SourceCallback source,
++                              const std::string& label,
++                              std::vector<DesktopMediaID> screen_capture_ids,
++                              StateChangeCallback state_change) override {
++    return 0;
++  }
++  void OnDeviceStoppedForSourceChange(const std::string& label,
++                                      const DesktopMediaID& old_media_id,
++                                      const DesktopMediaID& new_media_id,
++                                      bool captured_surface_control_active)
++      override {}
++  void OnDeviceStopped(const std::string& label,
++                       const DesktopMediaID& media_id) override {}
++};
++
++std::optional<blink::MediaStreamDevice> Find(
++    const blink::MediaStreamDevices& devices,
++    const std::vector<std::string>& wanted) {
++  for (const std::string& id : wanted) {
++    for (const blink::MediaStreamDevice& device : devices) {
++      if (device.id == id) {
++        return device;
++      }
++    }
++  }
++  if (devices.empty()) {
++    return std::nullopt;
++  }
++  return devices.front();
++}
++
++void AnswerMedia(const MediaStreamRequest& request,
++                 MediaResponseCallback callback,
++                 bool audio,
++                 bool video) {
++  blink::mojom::StreamDevicesSet set;
++  set.stream_devices.emplace_back(blink::mojom::StreamDevices::New());
++  blink::mojom::StreamDevices& devices = *set.stream_devices[0];
++  if (audio) {
++    devices.audio_device =
++        Find(MediaCaptureDevices::GetInstance()->GetAudioCaptureDevices(),
++             request.requested_audio_device_ids);
++  }
++  if (video) {
++    devices.video_device =
++        Find(MediaCaptureDevices::GetInstance()->GetVideoCaptureDevices(),
++             request.requested_video_device_ids);
++  }
++  if ((audio && !devices.audio_device) || (video && !devices.video_device)) {
++    std::move(callback).Run(
++        blink::mojom::StreamDevicesSet(),
++        blink::mojom::MediaStreamRequestResult::NO_HARDWARE, nullptr);
++    return;
++  }
++  std::move(callback).Run(set, blink::mojom::MediaStreamRequestResult::OK,
++                          audio ? std::make_unique<Recording>() : nullptr);
++}
++
++void AskSystem(AVMediaType type, base::OnceCallback<void(bool)> callback) {
++  __block base::OnceCallback<void(bool)> done = std::move(callback);
++  [AVCaptureDevice requestAccessForMediaType:type
++                           completionHandler:^(BOOL allowed) {
++                             dispatch_async(dispatch_get_main_queue(), ^{
++                               std::move(done).Run(allowed);
++                             });
++                           }];
++}
++
++// Asks for the microphone, then for the camera, then answers the page.
++void ContinueMedia(base::WeakPtr<WebContents> contents,
++                   MediaStreamRequest request,
++                   MediaResponseCallback callback,
++                   std::vector<blink::PermissionType> open,
++                   bool allowed) {
++  if (!contents || !allowed) {
++    std::move(callback).Run(
++        blink::mojom::StreamDevicesSet(),
++        blink::mojom::MediaStreamRequestResult::PERMISSION_DENIED, nullptr);
++    return;
++  }
++  if (open.empty()) {
++    AnswerMedia(request, std::move(callback),
++                request.audio_type ==
++                    blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE,
++                request.video_type ==
++                    blink::mojom::MediaStreamType::DEVICE_VIDEO_CAPTURE);
++    return;
++  }
++  const blink::PermissionType type = open.back();
++  open.pop_back();
++  const GURL origin = request.url_origin.GetURL();
++  const auto status = SolenPermissionStatus(
++      type, origin, contents->GetBrowserContext()->IsOffTheRecord());
++  auto next = base::BindOnce(&ContinueMedia, contents, request,
++                             std::move(callback), std::move(open));
++  auto system = base::BindOnce(
++      [](AVMediaType media, base::OnceCallback<void(bool)> done, bool yes) {
++        if (yes) {
++          AskSystem(media, std::move(done));
++        } else {
++          std::move(done).Run(false);
++        }
++      },
++      type == blink::PermissionType::AUDIO_CAPTURE ? AVMediaTypeAudio
++                                                   : AVMediaTypeVideo,
++      std::move(next));
++  if (status == blink::mojom::PermissionStatus::ASK) {
++    AskSolenPermission(contents.get(), type, origin, std::move(system));
++  } else {
++    std::move(system).Run(status == blink::mojom::PermissionStatus::GRANTED);
++  }
++}
++
++}  // namespace
++
++std::unique_ptr<PlatformNotificationService> CreateSolenNotifications(
++    BrowserContext* context) {
++  return std::make_unique<Notifications>(context);
++}
++
++void BindSolenShare(
++    RenderFrameHost* frame,
++    mojo::PendingReceiver<blink::mojom::ShareService> receiver) {
++  // Deletes itself with the document.
++  new ShareSheet(*frame, std::move(receiver));
++}
++
++void RequestSolenMediaAccess(WebContents* contents,
++                             const MediaStreamRequest& request,
++                             MediaResponseCallback callback) {
++  std::vector<blink::PermissionType> open;
++  if (request.video_type ==
++      blink::mojom::MediaStreamType::DEVICE_VIDEO_CAPTURE) {
++    open.push_back(blink::PermissionType::VIDEO_CAPTURE);
++  }
++  if (request.audio_type ==
++      blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE) {
++    open.push_back(blink::PermissionType::AUDIO_CAPTURE);
++  }
++  // Anything else is screen capture, which iOS does not offer to web pages.
++  const bool possible = !open.empty();
++  ContinueMedia(contents->GetWeakPtr(), request, std::move(callback),
++                std::move(open), possible);
++}
++
++}  // namespace content
+diff --git a/media/audio/ios/audio_session_manager_ios.mm b/media/audio/ios/audio_session_manager_ios.mm
+index 5e64e74cc2..bd9f09fe06 100644
+--- a/media/audio/ios/audio_session_manager_ios.mm
++++ b/media/audio/ios/audio_session_manager_ios.mm
+@@ -29,8 +29,8 @@ AudioSessionManagerIOS::AudioSessionManagerIOS() {
+   NSError* error = nil;
+   AVAudioSessionCategoryOptions options;
+ #if !BUILDFLAG(IS_IOS_TVOS)
+-  // Solen: playback only, because pages cannot use the microphone yet. With
+-  // recording, Bluetooth headphones can drop to call quality.
++  // Solen: playback only until a page may use the microphone. With recording,
++  // Bluetooth headphones can drop to call quality.
+   options = AVAudioSessionCategoryOptionMixWithOthers;
+ #else
+   options = 0;
+@@ -136,9 +136,9 @@ bool AudioSessionManagerIOS::HasAudioHardware(bool is_input) {
+   AVAudioSession* audio_session = [AVAudioSession sharedInstance];
+   AVAudioSessionRouteDescription* route = [audio_session currentRoute];
+   if (is_input) {
+-    // Search for an audio input hardware.
+-    NSArray* inputs = [route inputs];
+-    return [inputs count];
++    // Solen: while only playing, iOS lists no inputs. Every iPhone and iPad has
++    // a microphone; the session changes when a page may use it.
++    return true;
+   }
+ 
+   // Search for an audio output hardware.
+@@ -232,12 +232,8 @@ void AudioSessionManagerIOS::GetAudioInputDeviceInfo(
+         std::string(base::SysNSStringToUTF8([port UID])));
+   }
+ 
+-  if (!device_names->empty()) {
+-    // Prepend the default device to the list since we always want it to be
+-    // on the top of the list for all platforms. There is no duplicate
+-    // counting here since the default device has been abstracted out before.
+-    device_names->push_front(media::AudioDeviceName::CreateDefault());
+-  }
++  // Solen: see HasAudioHardware().
++  device_names->push_front(media::AudioDeviceName::CreateDefault());
+ }
+ 
+ void AudioSessionManagerIOS::GetAudioOutputDeviceInfo(

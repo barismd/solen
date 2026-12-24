@@ -40,8 +40,8 @@ jobs:
           v8_enable_builtins_profiling=true
           A
           sed -i 's/^ *//' out/p/args.gn
-          gn gen out/p
-          n=third_party/ninja/ninja; [ -x "$n" ] || n=ninja
+          buildtools/linux64/gn gen out/p
+          n=third_party/ninja/ninja; [ -x "$n" ] || { sudo apt-get install -y -q ninja-build > /dev/null; n=ninja; }
           "$n" -C out/p d8 | tail -5
       - run: |
           cd "$RUNNER_TEMP/w/JetStream"; d8="$RUNNER_TEMP/w/v8/out/p/d8"; out="$RUNNER_TEMP/w/profile"; mkdir -p "$out"

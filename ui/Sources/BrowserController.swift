@@ -229,7 +229,12 @@ final class BrowserController: UIViewController {
 
     private func share(_ address: String? = nil) {
         guard let url = URL(string: address ?? model.current?.address ?? "") else { return }
-        let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        share([url]) { _ in }
+    }
+
+    func share(_ items: [Any], _ done: @escaping (Bool) -> Void) {
+        let sheet = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        sheet.completionWithItemsHandler = { _, shared, _, _ in done(shared) }
         sheet.popoverPresentationController?.sourceView = menuButton
         present(sheet, animated: true)
     }

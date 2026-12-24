@@ -164,6 +164,10 @@ final class Model: ObservableObject {
         save()
     }
 
+    func show(_ page: any SolenTab) {
+        if let tab = tabs.first(where: { $0.page === page }), tab !== current { select(tab) }
+    }
+
     private func makePage(_ tab: Tab) -> any SolenTab {
         if tab.webKit, let ui { return WebKitTab(address: tab.address, isPrivate: tab.isPrivate, ui: ui) }
         return engine.openTab(tab.address.isEmpty ? "about:blank" : tab.address, private: tab.isPrivate)

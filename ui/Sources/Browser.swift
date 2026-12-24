@@ -43,11 +43,21 @@ final class SolenBrowser: NSObject, SolenUI {
 
     func tab(_ tab: any SolenTab, askPermission name: String, origin: String, completion: @escaping (Bool) -> Void) {
         let host = URL(string: origin)?.host() ?? origin
-        let question = name == "geolocation" ? L("wants to use your location") : L("wants to read the clipboard")
+        let questions = [
+            "geolocation": "wants to use your location", "clipboard": "wants to read the clipboard", "notifications": "wants to send you notifications",
+            "microphone": "wants to use the microphone", "camera": "wants to use the camera",
+        ]
+        guard let question = questions[name].map(L) else { return completion(false) }
         controller.ask(host, question, accept: L("Allow")) { [model] allowed, _ in
             model.setPermission(name, origin, tab.isPrivate, allowed ? .allowed : .denied)
             completion(allowed)
         }
+    }
+
+    func tabWantsFocus(_ tab: any SolenTab) { model.show(tab) }
+
+    func tab(_ tab: any SolenTab, share items: [Any], completion: @escaping (Bool) -> Void) {
+        controller.share(items, completion)
     }
 
     func tab(_ tab: any SolenTab, askPasswordFor host: String, completion: @escaping (String?, String?) -> Void) {

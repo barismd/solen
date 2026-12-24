@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turns the engine build into Solen.ipa, on Linux or a Mac.   usage: app/package.py path/to/content_shell.app Solen.ipa"""
+"""Turns the engine build into Solen.ipa, on Linux or a Mac.   usage: app/package.py path/to/content_shell.app Solen.ipa [path/to/SolenUI.framework]"""
 import pathlib, plistlib, shutil, subprocess, sys, tempfile, zipfile
 HERE = pathlib.Path(__file__).resolve().parent; ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "tools"))
@@ -12,6 +12,7 @@ KEEP = ("Info.plist", "PkgInfo", "Assets.car", "icudtl.dat", "content_shell.pak"
 DROP = {"content_shell", "Extensions", "net", "Ahem.ttf", "ChromiumAATTest.ttf"}
 # A bonus where the installer can get it; the engine has to start without it.
 ENTITLEMENTS = {"com.apple.developer.kernel.increased-memory-limit": True, "get-task-allow": True}
+LANGUAGES = ["en", "tr"]
 START_PAGE = "https://example.com/"
 SYSTEM = {
     "/usr/lib/libSystem.B.dylib": "getenv snprintf dprintf rename open dup2 close usleep read sysctlbyname os_proc_available_memory clock_gettime_nsec_np pthread_create strstr strlen strncmp dlsym mach_task_self_ mach_vm_region memset bzero memcpy __stack_chk_fail __stack_chk_guard _dyld_image_count _dyld_get_image_header _dyld_get_image_name",
@@ -28,7 +29,7 @@ def launcher(tmp, engine, out, sdk):
         stubs.append(tmp / f"{i}.tbd")
         stubs[-1].write_text(f"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-ios ]\ninstall-name: '{name}'\nexports:\n  - targets: [ arm64-ios ]\n    symbols: [ {', '.join('_' + s for s in symbols.split())} ]\n...\n")
     run(LLVM / "ld64.lld", "-arch", "arm64", "-platform_version", "ios", MIN, sdk, "-adhoc_codesign", "-fixup_chains", "-dead_strip", "-rpath", "@executable_path/Frameworks", "-o", out, tmp / "launcher.o", engine, *stubs)
-def main(source, ipa):
+def main(source, ipa, ui=None):
     source = pathlib.Path(source); extra = {p.name for p in source.iterdir()} - set(KEEP) - DROP
     assert not extra, f"new files in the engine build, decide what to do with them: {extra}"
     with tempfile.TemporaryDirectory() as tmp:
@@ -49,19 +50,26 @@ def main(source, ipa):
         orientations = {k: v for k, v in p.items() if k.startswith(("UISupportedInterfaceOrientations", "CADisable", "NSAppTransport"))}
         info = base | usage | orientations | dict(CFBundleExecutable="Solen", CFBundleName="Solen", CFBundleDisplayName="Solen", CFBundleIdentifier=BID, CFBundlePackageType="APPL",
             LSRequiresIPhoneOS=True, UILaunchScreen={}, UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True, UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False),
-            UIBackgroundModes=["audio"], CFBundleURLTypes=[dict(CFBundleURLName=BID, CFBundleURLSchemes=["solen"])])
+            UIBackgroundModes=["audio"], CFBundleLocalizations=LANGUAGES, CFBundleAllowMixedLocalizations=True, CFBundleURLTypes=[dict(CFBundleURLName=BID, CFBundleURLSchemes=["solen"])])
         assert not info["CFBundleExecutable"].endswith("Runner")  # PartitionAlloc treats that name as a test and takes V8's address range.
         for path, x in ((app, info), (folder, base | dict(CFBundleExecutable=FW, CFBundleName=FW, CFBundleIdentifier=BID + ".engine", CFBundlePackageType="FMWK"))):
             (path / "Info.plist").write_bytes(plistlib.dumps(x, fmt=plistlib.FMT_BINARY))
         macho.sign(engine, BID + ".engine", folder / "Info.plist", executable=False)
         macho.sign(app / "Solen", BID, app / "Info.plist", ENTITLEMENTS)
-        for f in (engine, app / "Solen"): macho.check(f)
+        code = [engine, app / "Solen"]
+        # Without the interface the engine shows its own plain window.
+        if ui:
+            uifw = app / "Frameworks/SolenUI.framework"; shutil.copytree(ui, uifw); code.append(uifw / "SolenUI")
+            (uifw / "en.lproj").mkdir(); (uifw / "en.lproj/Localizable.strings").write_bytes(plistlib.dumps({}, fmt=plistlib.FMT_BINARY))
+            (uifw / "Info.plist").write_bytes(plistlib.dumps(base | dict(CFBundleExecutable="SolenUI", CFBundleName="SolenUI", CFBundleIdentifier=BID + ".ui", CFBundlePackageType="FMWK", CFBundleDevelopmentRegion="en", CFBundleLocalizations=LANGUAGES), fmt=plistlib.FMT_BINARY))
+            macho.sign(code[-1], BID + ".ui", uifw / "Info.plist", executable=False)
+        for f in code: macho.check(f)
         assert not list(app.rglob("*.appex"))
         with zipfile.ZipFile(ipa, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
             for f in sorted(app.rglob("*")):
                 if not f.is_file(): continue
                 i = zipfile.ZipInfo(str(f.relative_to(tmp)), (2026, 1, 1, 0, 0, 0)); i.create_system = 3; i.compress_type = zipfile.ZIP_DEFLATED
-                i.external_attr = (0o100755 if f in (engine, app / "Solen") else 0o100644) << 16
+                i.external_attr = (0o100755 if f in code else 0o100644) << 16
                 with f.open("rb") as r, z.open(i, "w") as w: shutil.copyfileobj(r, w, 1 << 20)
                 print(f"{f.stat().st_size:>12,}  {f.relative_to(app)}")
     print(ipa, f"{pathlib.Path(ipa).stat().st_size:,} bytes")

@@ -261,7 +261,7 @@ final class BrowserController: UIViewController {
         addressBar.alpha = 0
         bar.addSubview(find)
         view.setNeedsLayout()
-        find.becomeFirstResponder()
+        _ = find.becomeFirstResponder()
     }
 
     private func endFind() {

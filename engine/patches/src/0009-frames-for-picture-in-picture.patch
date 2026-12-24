@@ -1,0 +1,276 @@
+diff --git a/media/base/BUILD.gn b/media/base/BUILD.gn
+index 64956f9fe4..3585f3cc7a 100644
+--- a/media/base/BUILD.gn
++++ b/media/base/BUILD.gn
+@@ -469,6 +469,14 @@ source_set("base") {
+     deps += [ "//third_party/libaom" ]
+   }
+ 
++  if (is_ios) {
++    sources += [
++      "solen_frame_tap.cc",
++      "solen_frame_tap.h",
++    ]
++    frameworks = [ "CoreVideo.framework" ]
++  }
++
+   if (is_mac) {
+     frameworks = [
+       "CoreVideo.framework",
+diff --git a/media/base/solen_frame_tap.cc b/media/base/solen_frame_tap.cc
+new file mode 100644
+index 0000000000..63666e641a
+--- /dev/null
++++ b/media/base/solen_frame_tap.cc
+@@ -0,0 +1,94 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "media/base/solen_frame_tap.h"
++
++#include <map>
++#include <utility>
++
++#include "base/apple/scoped_cftyperef.h"
++#include "base/no_destructor.h"
++#include "base/synchronization/lock.h"
++#include "gpu/command_buffer/client/client_shared_image.h"
++#include "gpu/command_buffer/common/mailbox.h"
++#include "media/base/video_frame.h"
++
++namespace media {
++
++namespace {
++
++using Buffer = base::apple::ScopedCFTypeRef<CVPixelBufferRef>;
++
++struct State {
++  base::Lock lock;
++  // Frames that are alive anyway; the converter removes them on release.
++  std::map<gpu::Mailbox, Buffer> buffers GUARDED_BY(lock);
++  Buffer latest GUARDED_BY(lock);
++  SolenFrameTap::Sink sink GUARDED_BY(lock);
++};
++
++State& GetState() {
++  static base::NoDestructor<State> state;
++  return *state;
++}
++
++}  // namespace
++
++// static
++void SolenFrameTap::Remember(const gpu::Mailbox& mailbox,
++                             CVPixelBufferRef buffer) {
++  State& state = GetState();
++  base::AutoLock hold(state.lock);
++  state.buffers[mailbox] = Buffer(buffer, base::scoped_policy::RETAIN);
++}
++
++// static
++void SolenFrameTap::Forget(const gpu::Mailbox& mailbox) {
++  State& state = GetState();
++  base::AutoLock hold(state.lock);
++  state.buffers.erase(mailbox);
++}
++
++// static
++void SolenFrameTap::Present(const VideoFrame& frame) {
++  if (!frame.HasSharedImage()) {
++    return;
++  }
++  State& state = GetState();
++  Buffer buffer;
++  Sink sink;
++  {
++    base::AutoLock hold(state.lock);
++    auto it = state.buffers.find(frame.shared_image()->mailbox());
++    if (it == state.buffers.end()) {
++      return;
++    }
++    buffer = it->second;
++    state.latest = buffer;
++    sink = state.sink;
++  }
++  if (sink) {
++    sink.Run(buffer.get());
++  }
++}
++
++// static
++void SolenFrameTap::SetSink(Sink sink) {
++  State& state = GetState();
++  Buffer latest;
++  {
++    base::AutoLock hold(state.lock);
++    state.sink = sink;
++    if (sink) {
++      latest = state.latest;
++    }
++    // Do not keep a frame alive after picture in picture.
++    state.latest.reset();
++  }
++  if (latest) {
++    sink.Run(latest.get());
++  }
++}
++
++}  // namespace media
+diff --git a/media/base/solen_frame_tap.h b/media/base/solen_frame_tap.h
+new file mode 100644
+index 0000000000..692cff69fe
+--- /dev/null
++++ b/media/base/solen_frame_tap.h
+@@ -0,0 +1,43 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef MEDIA_BASE_SOLEN_FRAME_TAP_H_
++#define MEDIA_BASE_SOLEN_FRAME_TAP_H_
++
++#include <CoreVideo/CoreVideo.h>
++
++#include "base/functional/callback.h"
++#include "media/base/media_export.h"
++
++namespace gpu {
++struct Mailbox;
++}
++
++namespace media {
++
++class VideoFrame;
++
++// Hands the frames of the video that is in picture in picture to iOS's own
++// floating window as the decoder's pixel buffers. No graphics work is involved,
++// because iOS refuses that while the app is in the background. Relies on the
++// decoder, the page and the browser living in one process. All functions can be
++// called on any thread.
++class MEDIA_EXPORT SolenFrameTap {
++ public:
++  using Sink = base::RepeatingCallback<void(CVPixelBufferRef)>;
++
++  // Called by the decoder's frame converter for the lifetime of a frame.
++  static void Remember(const gpu::Mailbox& mailbox, CVPixelBufferRef buffer);
++  static void Forget(const gpu::Mailbox& mailbox);
++
++  // `frame` of the video in picture in picture is on screen now.
++  static void Present(const VideoFrame& frame);
++
++  // A null `sink` ends the delivery. A new one gets the latest frame at once.
++  static void SetSink(Sink sink);
++};
++
++}  // namespace media
++
++#endif  // MEDIA_BASE_SOLEN_FRAME_TAP_H_
+diff --git a/media/gpu/mac/video_toolbox_frame_converter.cc b/media/gpu/mac/video_toolbox_frame_converter.cc
+index a07bf87580..dac8d80dfe 100644
+--- a/media/gpu/mac/video_toolbox_frame_converter.cc
++++ b/media/gpu/mac/video_toolbox_frame_converter.cc
+@@ -4,6 +4,11 @@
+ 
+ #include "media/gpu/mac/video_toolbox_frame_converter.h"
+ 
++#include "build/build_config.h"
++#if BUILDFLAG(IS_IOS)
++#include "media/base/solen_frame_tap.h"
++#endif
++
+ #include <optional>
+ 
+ #include "base/feature_list.h"
+@@ -194,6 +199,10 @@ void VideoToolboxFrameConverter::Convert(
+   }
+ 
+ 
++#if BUILDFLAG(IS_IOS)
++  SolenFrameTap::Remember(shared_image->mailbox(), image.get());
++#endif
++
+   // |image| must be retained until after the release sync token passes.
+   VideoFrame::ReleaseMailboxCB release_cb = base::BindPostTask(
+       gpu_task_runner_,
+@@ -232,6 +241,12 @@ void VideoToolboxFrameConverter::OnVideoFrameReleased(
+   DVLOG(4) << __func__;
+   DCHECK(gpu_task_runner_->RunsTasksInCurrentSequence());
+ 
++#if BUILDFLAG(IS_IOS)
++  if (client_shared_image) {
++    SolenFrameTap::Forget(client_shared_image->mailbox());
++  }
++#endif
++
+   if (!stub_) {
+     // Release |image| immediately.
+     return;
+diff --git a/third_party/blink/renderer/platform/media/video_frame_compositor.cc b/third_party/blink/renderer/platform/media/video_frame_compositor.cc
+index a0e4a3f104..f25ad245b6 100644
+--- a/third_party/blink/renderer/platform/media/video_frame_compositor.cc
++++ b/third_party/blink/renderer/platform/media/video_frame_compositor.cc
+@@ -15,6 +15,9 @@
+ #include "components/viz/common/frame_sinks/begin_frame_args.h"
+ #include "media/base/media_switches.h"
+ #include "media/base/video_frame.h"
++#if BUILDFLAG(IS_IOS)
++#include "media/base/solen_frame_tap.h"
++#endif
+ #include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
+ #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
+ #include "third_party/blink/renderer/platform/wtf/functional.h"
+@@ -390,6 +393,13 @@ bool VideoFrameCompositor::ProcessNewFrame(
+     frame_presented_cb = std::move(new_presented_frame_cb_);
+   }
+ 
++#if BUILDFLAG(IS_IOS)
++  if (scoped_refptr<media::VideoFrame> current = GetCurrentFrame();
++      in_picture_in_picture_ && current) {
++    media::SolenFrameTap::Present(*current);
++  }
++#endif
++
+   if (new_processed_frame_cb_) {
+     std::move(new_processed_frame_cb_)
+         .Run(tick_clock_->NowTicks(), is_frame_readable);
+@@ -413,6 +423,25 @@ void VideoFrameCompositor::SetForceSubmit(bool force_submit) {
+   // The `submitter_` can be null in tests.
+   if (submitter_)
+     submitter_->SetForceSubmit(force_submit);
++#if BUILDFLAG(IS_IOS)
++  // No screen updates arrive while the app is in the background; the usual
++  // fallback of 4 frames a second is too slow for the floating window.
++  in_picture_in_picture_ = force_submit;
++  const bool was_running = background_rendering_timer_.IsRunning();
++  background_rendering_timer_.Start(
++      FROM_HERE,
++      base::Milliseconds(force_submit ? 33 : kBackgroundRenderingTimeoutMs),
++      ConvertToBaseRepeatingCallback(CrossThreadBindRepeating(
++          &VideoFrameCompositor::BackgroundRender, CrossThreadUnretained(this),
++          RenderingMode::kBackground)));
++  if (!was_running) {
++    background_rendering_timer_.Stop();
++  }
++  if (scoped_refptr<media::VideoFrame> frame = GetCurrentFrame();
++      force_submit && frame) {
++    media::SolenFrameTap::Present(*frame);
++  }
++#endif
+ }
+ 
+ base::TimeDelta VideoFrameCompositor::GetLastIntervalWithoutLock()
+diff --git a/third_party/blink/renderer/platform/media/video_frame_compositor.h b/third_party/blink/renderer/platform/media/video_frame_compositor.h
+index 8f474a1526..eaca31e4da 100644
+--- a/third_party/blink/renderer/platform/media/video_frame_compositor.h
++++ b/third_party/blink/renderer/platform/media/video_frame_compositor.h
+@@ -240,6 +240,9 @@ class PLATFORM_EXPORT VideoFrameCompositor : public media::VideoRendererSink,
+   // after each successful UpdateCurrentFrame() call.
+   base::RetainingOneShotTimer background_rendering_timer_;
+ 
++  // Solen: this video is in picture in picture.
++  bool in_picture_in_picture_ = false;
++
+   // Calls StopForceBeginFrames() once we stop receiving calls to
+   // requestVideoFrameCallback() (or SetOnFramePresentedCallback() in our case).
+   base::RetainingOneShotTimer force_begin_frames_timer_;

@@ -5,7 +5,7 @@ HERE = pathlib.Path(__file__).resolve().parent; ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import macho
 LLVM = ROOT / "chromium/src/third_party/llvm-build/Release+Asserts/bin"
-VERSION = "0.3"; ENGINE = (ROOT / "engine/VERSION").read_text().strip(); BID = "com.solen.browser"; MIN = "26.0"
+VERSION = "0.4"; ENGINE = (ROOT / "engine/VERSION").read_text().strip(); BID = "com.solen.browser"; MIN = "26.0"
 FW = "content_shell_framework"; UNUSED = "TestTraceProcessor"
 KEEP = ("Info.plist", "PkgInfo", "Assets.car", "icudtl.dat", "content_shell.pak", "Frameworks")
 # The extensions need Apple's browser entitlement; the rest is test data.
@@ -48,7 +48,8 @@ def main(source, ipa):
         usage = {k: v.replace("content_shell", "Solen") for k, v in p.items() if k.endswith("UsageDescription") and not k.startswith("NFC")}
         orientations = {k: v for k, v in p.items() if k.startswith(("UISupportedInterfaceOrientations", "CADisable", "NSAppTransport"))}
         info = base | usage | orientations | dict(CFBundleExecutable="Solen", CFBundleName="Solen", CFBundleDisplayName="Solen", CFBundleIdentifier=BID, CFBundlePackageType="APPL",
-            LSRequiresIPhoneOS=True, UILaunchScreen={}, UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True, UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False))
+            LSRequiresIPhoneOS=True, UILaunchScreen={}, UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True, UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False),
+            UIBackgroundModes=["audio"], CFBundleURLTypes=[dict(CFBundleURLName=BID, CFBundleURLSchemes=["solen"])])
         assert not info["CFBundleExecutable"].endswith("Runner")  # PartitionAlloc treats that name as a test and takes V8's address range.
         for path, x in ((app, info), (folder, base | dict(CFBundleExecutable=FW, CFBundleName=FW, CFBundleIdentifier=BID + ".engine", CFBundlePackageType="FMWK"))):
             (path / "Info.plist").write_bytes(plistlib.dumps(x, fmt=plistlib.FMT_BINARY))

@@ -1,0 +1,1164 @@
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios.mm b/content/browser/renderer_host/render_widget_host_view_ios.mm
+index 1912930bd0..3364569187 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios.mm
+@@ -1180,7 +1180,11 @@ void RenderWidgetHostViewIOS::ComputeDisplayFeature() {
+     return;
+   }
+ 
++  // Solen: upstream takes the whole view for the hinge of a folding screen, so
++  // pages saw two segments on every device and elements in full screen got the
++  // height of the first one: 0.
+   display_feature_ = std::nullopt;
++#if 0
+   gfx::Rect view_bounds([ui_view_->view_ bounds]);
+   if (view_bounds.IsEmpty()) {
+     return;
+@@ -1201,6 +1205,7 @@ void RenderWidgetHostViewIOS::ComputeDisplayFeature() {
+                         transformed_display_feature.x(),
+                         transformed_display_feature.width()};
+   }
++#endif
+ }
+ 
+ }  // namespace content
+diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
+index 81c01e0bbb..905717fe8f 100644
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -280,8 +280,20 @@ static_library("content_shell_lib") {
+       "browser/shell_browser_main_parts_ios.mm",
+       "browser/shell_file_select_helper.cc",
+       "browser/shell_file_select_helper.h",
++      "browser/shell_javascript_dialog_ios.mm",
+       "browser/shell_platform_delegate_ios.mm",
+       "browser/shell_web_contents_view_delegate_ios.mm",
++      "browser/solen_links_ios.h",
++      "browser/solen_links_ios.mm",
++      "browser/solen_overlay_window_ios.h",
++      "browser/solen_overlay_window_ios.mm",
++    ]
++    frameworks = [
++      "AVFoundation.framework",
++      "AVKit.framework",
++      "CoreMedia.framework",
++      "CoreVideo.framework",
++      "UIKit.framework",
+     ]
+   }
+ 
+diff --git a/content/shell/app/ios/shell_application_ios.mm b/content/shell/app/ios/shell_application_ios.mm
+index 3b3ecf75c0..1347e63816 100644
+--- a/content/shell/app/ios/shell_application_ios.mm
++++ b/content/shell/app/ios/shell_application_ios.mm
+@@ -14,6 +14,7 @@
+ #include "content/shell/browser/shell.h"
+ #include "content/shell/browser/shell_browser_context.h"
+ #include "content/shell/browser/shell_content_browser_client.h"
++#include "content/shell/browser/solen_links_ios.h"
+ #include "ui/gfx/geometry/size.h"
+ 
+ #if BUILDFLAG(IS_IOS_TVOS)
+@@ -41,6 +42,18 @@ static std::unique_ptr<content::ShellMainDelegate> g_main_delegate;
+   window.windowScene = (UIWindowScene*)scene;
+   window.rootViewController = controller;
+   [window makeKeyAndVisible];
++  [self scene:scene openURLContexts:connectionOptions.URLContexts];
++}
++
++// A link another app opened in Solen.
++- (void)scene:(UIScene*)scene
++    openURLContexts:(NSSet<UIOpenURLContext*>*)contexts {
++  for (UIOpenURLContext* context in contexts) {
++    GURL url = content::AddressFromIncomingUrl(context.URL);
++    if (url.is_valid() && !content::Shell::windows().empty()) {
++      content::Shell::windows()[0]->LoadURL(url);
++    }
++  }
+ }
+ 
+ // iOS rejects graphics work in the background, and the graphics context would be
+diff --git a/content/shell/browser/shell.cc b/content/shell/browser/shell.cc
+index f12339ccfc..f3bc5db8f2 100644
+--- a/content/shell/browser/shell.cc
++++ b/content/shell/browser/shell.cc
+@@ -800,8 +800,10 @@ bool Shell::ShouldAllowRunningInsecureContent(WebContents* web_contents,
+ PictureInPictureResult Shell::EnterPictureInPicture(WebContents* web_contents) {
+   // During tests, returning success to pretend the window was created and allow
+   // tests to run accordingly.
++#if !BUILDFLAG(IS_IOS)
+   if (!switches::IsRunWebTestsSwitchPresent())
+     return PictureInPictureResult::kNotSupported;
++#endif
+   return PictureInPictureResult::kSuccess;
+ }
+ 
+diff --git a/content/shell/browser/shell_content_browser_client.cc b/content/shell/browser/shell_content_browser_client.cc
+index 364058c7f6..5edb249802 100644
+--- a/content/shell/browser/shell_content_browser_client.cc
++++ b/content/shell/browser/shell_content_browser_client.cc
+@@ -4,6 +4,13 @@
+ 
+ #include "content/shell/browser/shell_content_browser_client.h"
+ 
++#include "build/build_config.h"
++#if BUILDFLAG(IS_IOS)
++#include "content/public/browser/overlay_window.h"
++#include "content/shell/browser/solen_links_ios.h"
++#include "content/shell/browser/solen_overlay_window_ios.h"
++#endif
++
+ #include <stddef.h>
+ 
+ #include <functional>
+@@ -708,8 +715,41 @@ void ShellContentBrowserClient::CreateThrottlesForNavigation(
+   if (create_throttles_for_navigation_callback_) {
+     create_throttles_for_navigation_callback_.Run(registry);
+   }
++#if BUILDFLAG(IS_IOS)
++  AddUniversalLinkThrottle(registry);
++#endif
+ }
+ 
++#if BUILDFLAG(IS_IOS)
++std::unique_ptr<VideoOverlayWindow>
++ShellContentBrowserClient::CreateWindowForVideoPictureInPicture(
++    VideoPictureInPictureWindowController* controller) {
++  return CreateSolenOverlayWindow(controller);
++}
++
++bool ShellContentBrowserClient::HandleExternalProtocol(
++    const GURL& url,
++    base::RepeatingCallback<WebContents*()> web_contents_getter,
++    FrameTreeNodeId frame_tree_node_id,
++    NavigationUIData* navigation_data,
++    bool is_primary_main_frame,
++    bool is_in_fenced_frame_tree,
++    network::mojom::WebSandboxFlags sandbox_flags,
++    ui::PageTransition page_transition,
++    bool has_user_gesture,
++    const std::optional<url::Origin>& initiating_origin,
++    RenderFrameHost* initiator_document,
++    const net::IsolationInfo& isolation_info,
++    mojo::PendingRemote<network::mojom::URLLoaderFactory>* out_factory) {
++  // An address typed by the user has no initiator.
++  if (is_primary_main_frame) {
++    OpenInOtherApp(url, has_user_gesture || !initiating_origin,
++                   std::move(web_contents_getter));
++  }
++  return true;
++}
++#endif
++
+ std::unique_ptr<LoginDelegate> ShellContentBrowserClient::CreateLoginDelegate(
+     const net::AuthChallengeInfo& auth_info,
+     WebContents* web_contents,
+diff --git a/content/shell/browser/shell_content_browser_client.h b/content/shell/browser/shell_content_browser_client.h
+index 1dce12dc88..8098665cd7 100644
+--- a/content/shell/browser/shell_content_browser_client.h
++++ b/content/shell/browser/shell_content_browser_client.h
+@@ -159,6 +159,23 @@ class ShellContentBrowserClient : public ContentBrowserClient {
+   std::vector<base::FilePath> GetNetworkContextsParentDirectory() override;
+ #if BUILDFLAG(IS_IOS)
+   BluetoothDelegate* GetBluetoothDelegate() override;
++  std::unique_ptr<VideoOverlayWindow> CreateWindowForVideoPictureInPicture(
++      VideoPictureInPictureWindowController* controller) override;
++  bool HandleExternalProtocol(
++      const GURL& url,
++      base::RepeatingCallback<WebContents*()> web_contents_getter,
++      FrameTreeNodeId frame_tree_node_id,
++      NavigationUIData* navigation_data,
++      bool is_primary_main_frame,
++      bool is_in_fenced_frame_tree,
++      network::mojom::WebSandboxFlags sandbox_flags,
++      ui::PageTransition page_transition,
++      bool has_user_gesture,
++      const std::optional<url::Origin>& initiating_origin,
++      RenderFrameHost* initiator_document,
++      const net::IsolationInfo& isolation_info,
++      mojo::PendingRemote<network::mojom::URLLoaderFactory>* out_factory)
++      override;
+ #endif
+   void BindBrowserControlInterface(mojo::ScopedMessagePipeHandle pipe) override;
+   void GetHyphenationDictionary(
+diff --git a/content/shell/browser/shell_javascript_dialog.h b/content/shell/browser/shell_javascript_dialog.h
+index 19b9d3b249..e535ef5018 100644
+--- a/content/shell/browser/shell_javascript_dialog.h
++++ b/content/shell/browser/shell_javascript_dialog.h
+@@ -36,7 +36,7 @@ class ShellJavaScriptDialog {
+   void Cancel();
+ 
+  private:
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_IOS)
+   struct ObjCStorage;
+   std::unique_ptr<ObjCStorage> objc_storage_;
+ #elif BUILDFLAG(IS_WIN)
+diff --git a/content/shell/browser/shell_javascript_dialog_ios.mm b/content/shell/browser/shell_javascript_dialog_ios.mm
+new file mode 100644
+index 0000000000..eea00fc06f
+--- /dev/null
++++ b/content/shell/browser/shell_javascript_dialog_ios.mm
+@@ -0,0 +1,94 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "content/shell/browser/shell_javascript_dialog.h"
++
++#import <UIKit/UIKit.h>
++
++#include <utility>
++
++#include "base/strings/sys_string_conversions.h"
++#include "content/shell/browser/shell_javascript_dialog_manager.h"
++
++namespace content {
++
++struct ShellJavaScriptDialog::ObjCStorage {
++  UIAlertController* __strong alert;
++  JavaScriptDialogManager::DialogClosedCallback callback;
++  raw_ptr<ShellJavaScriptDialogManager> manager;
++};
++
++ShellJavaScriptDialog::ShellJavaScriptDialog(
++    ShellJavaScriptDialogManager* manager,
++    gfx::NativeWindow parent_window,
++    JavaScriptDialogType dialog_type,
++    const std::u16string& message_text,
++    const std::u16string& default_prompt_text,
++    JavaScriptDialogManager::DialogClosedCallback callback)
++    : objc_storage_(std::make_unique<ObjCStorage>()) {
++  UIAlertController* alert = [UIAlertController
++      alertControllerWithTitle:nil
++                       message:base::SysUTF16ToNSString(message_text)
++                preferredStyle:UIAlertControllerStyleAlert];
++  objc_storage_->alert = alert;
++  objc_storage_->callback = std::move(callback);
++  objc_storage_->manager = manager;
++
++  if (dialog_type == JAVASCRIPT_DIALOG_TYPE_PROMPT) {
++    NSString* text = base::SysUTF16ToNSString(default_prompt_text);
++    [alert addTextFieldWithConfigurationHandler:^(UITextField* field) {
++      field.text = text;
++    }];
++  }
++
++  // The alert closes itself before a handler runs. It never outlives `this`
++  // while on screen: Cancel() dismisses it, which runs no handler.
++  __weak UIAlertController* weak_alert = alert;
++  void (^finish)(bool) = ^(bool accepted) {
++    ObjCStorage* storage = objc_storage_.get();
++    std::u16string input;
++    if (accepted && weak_alert.textFields.count) {
++      input = base::SysNSStringToUTF16(weak_alert.textFields.firstObject.text);
++    }
++    auto done = std::move(storage->callback);
++    storage->manager->DialogClosed(this);  // Deletes `this`.
++    std::move(done).Run(accepted, input);
++  };
++  NSBundle* system = [NSBundle bundleForClass:UIApplication.class];
++  if (dialog_type != JAVASCRIPT_DIALOG_TYPE_ALERT) {
++    [alert addAction:[UIAlertAction
++                         actionWithTitle:[system localizedStringForKey:@"Cancel"
++                                                                 value:nil
++                                                                 table:nil]
++                                   style:UIAlertActionStyleCancel
++                                 handler:^(UIAlertAction*) {
++                                   finish(false);
++                                 }]];
++  }
++  UIAlertAction* ok =
++      [UIAlertAction actionWithTitle:[system localizedStringForKey:@"OK"
++                                                             value:nil
++                                                             table:nil]
++                               style:UIAlertActionStyleDefault
++                             handler:^(UIAlertAction*) {
++                               finish(true);
++                             }];
++  [alert addAction:ok];
++  alert.preferredAction = ok;
++
++  UIViewController* top = parent_window.Get().rootViewController;
++  while (top.presentedViewController &&
++         !top.presentedViewController.beingDismissed) {
++    top = top.presentedViewController;
++  }
++  [top presentViewController:alert animated:YES completion:nil];
++}
++
++ShellJavaScriptDialog::~ShellJavaScriptDialog() = default;
++
++void ShellJavaScriptDialog::Cancel() {
++  [objc_storage_->alert dismissViewControllerAnimated:NO completion:nil];
++}
++
++}  // namespace content
+diff --git a/content/shell/browser/shell_javascript_dialog_manager.cc b/content/shell/browser/shell_javascript_dialog_manager.cc
+index 8538ee614d..f8bdd3536f 100644
+--- a/content/shell/browser/shell_javascript_dialog_manager.cc
++++ b/content/shell/browser/shell_javascript_dialog_manager.cc
+@@ -37,7 +37,7 @@ void ShellJavaScriptDialogManager::RunJavaScriptDialog(
+     return;
+   }
+ 
+-#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_IOS)
+   *did_suppress_message = false;
+ 
+   if (dialog_) {
+@@ -79,7 +79,7 @@ void ShellJavaScriptDialogManager::RunBeforeUnloadDialog(
+     return;
+   }
+ 
+-#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_IOS)
+   if (dialog_) {
+     // Seriously!?
+     std::move(callback).Run(true, std::u16string());
+@@ -103,7 +103,7 @@ void ShellJavaScriptDialogManager::RunBeforeUnloadDialog(
+ 
+ void ShellJavaScriptDialogManager::CancelDialogs(WebContents* web_contents,
+                                                  bool reset_state) {
+-#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_IOS)
+   if (dialog_) {
+     dialog_->Cancel();
+     dialog_.reset();
+@@ -120,7 +120,7 @@ void ShellJavaScriptDialogManager::CancelDialogs(WebContents* web_contents,
+ }
+ 
+ void ShellJavaScriptDialogManager::DialogClosed(ShellJavaScriptDialog* dialog) {
+-#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_IOS)
+   DCHECK_EQ(dialog, dialog_.get());
+   dialog_.reset();
+ #else
+diff --git a/content/shell/browser/shell_javascript_dialog_manager.h b/content/shell/browser/shell_javascript_dialog_manager.h
+index 3cf8fc033f..75624f31ad 100644
+--- a/content/shell/browser/shell_javascript_dialog_manager.h
++++ b/content/shell/browser/shell_javascript_dialog_manager.h
+@@ -58,7 +58,7 @@ class ShellJavaScriptDialogManager : public JavaScriptDialogManager {
+                                              const std::u16string& title);
+ 
+  private:
+-#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_IOS)
+   // The dialog being shown. No queueing.
+   std::unique_ptr<ShellJavaScriptDialog> dialog_;
+ #else
+diff --git a/content/shell/browser/shell_platform_delegate_ios.mm b/content/shell/browser/shell_platform_delegate_ios.mm
+index 037eee6f81..62bf634beb 100644
+--- a/content/shell/browser/shell_platform_delegate_ios.mm
++++ b/content/shell/browser/shell_platform_delegate_ios.mm
+@@ -11,6 +11,7 @@
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/trace_event/trace_config.h"
+ #include "content/public/browser/browser_accessibility_state.h"
++#include "content/public/browser/media_session.h"
+ #include "content/public/browser/scoped_accessibility_mode.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/shell/app/resource.h"
+@@ -70,7 +71,11 @@ constexpr ui::AXMode kVoiceOverEnabledAXMode =
+  @private
+   raw_ptr<content::Shell> _shell;
+   std::unique_ptr<content::ScopedAccessibilityMode> _scopedAccessibilityMode;
++  NSArray<NSLayoutConstraint*>* _windowedConstraints;
++  NSArray<NSLayoutConstraint*>* _fullscreenConstraints;
++  BOOL _pageFullscreen;
+ }
++- (void)setPageFullscreen:(BOOL)fullscreen;
+ // Toolbar containing navigation buttons and |urlField|.
+ @property(nonatomic, strong) UIStackView* toolbarBackgroundView;
+ // Toolbar containing navigation buttons and |urlField|.
+@@ -245,7 +250,7 @@ constexpr ui::AXMode kVoiceOverEnabledAXMode =
+ 
+   // Constraint the web content view.
+   _contentView.translatesAutoresizingMaskIntoConstraints = NO;
+-  [NSLayoutConstraint activateConstraints:@[
++  _windowedConstraints = @[
+     [_contentView.topAnchor
+         constraintEqualToAnchor:content::Shell::ShouldHideToolbar()
+                                     ? self.view.safeAreaLayoutGuide.topAnchor
+@@ -256,7 +261,16 @@ constexpr ui::AXMode kVoiceOverEnabledAXMode =
+         constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor],
+     [_contentView.bottomAnchor
+         constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor],
+-  ]];
++  ];
++  _fullscreenConstraints = @[
++    [_contentView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
++    [_contentView.leadingAnchor
++        constraintEqualToAnchor:self.view.leadingAnchor],
++    [_contentView.trailingAnchor
++        constraintEqualToAnchor:self.view.trailingAnchor],
++    [_contentView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
++  ];
++  [NSLayoutConstraint activateConstraints:_windowedConstraints];
+ 
+   // Enable Accessibility if VoiceOver is already running.
+   if (UIAccessibilityIsVoiceOverRunning()) {
+@@ -284,6 +298,34 @@ constexpr ui::AXMode kVoiceOverEnabledAXMode =
+   [self darkModeDidChange];
+ }
+ 
++// A page in full screen gets the whole display, without the system's bars.
++- (void)setPageFullscreen:(BOOL)fullscreen {
++  _pageFullscreen = fullscreen;
++  _toolbarBackgroundView.hidden = fullscreen;
++  [NSLayoutConstraint deactivateConstraints:fullscreen ? _windowedConstraints
++                                                       : _fullscreenConstraints];
++  [NSLayoutConstraint activateConstraints:fullscreen ? _fullscreenConstraints
++                                                     : _windowedConstraints];
++  [self setNeedsStatusBarAppearanceUpdate];
++  [self setNeedsUpdateOfHomeIndicatorAutoHidden];
++  [self.view layoutIfNeeded];
++}
++
++- (BOOL)prefersStatusBarHidden {
++  return _pageFullscreen;
++}
++
++- (BOOL)prefersHomeIndicatorAutoHidden {
++  return _pageFullscreen;
++}
++
++- (void)startPictureInPicture {
++  if (auto* session =
++          content::MediaSession::GetIfExists(_shell->web_contents())) {
++    session->EnterPictureInPicture();
++  }
++}
++
+ - (void)darkModeDidChange {
+   BOOL darkModeEnabled =
+       (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
+@@ -394,6 +436,15 @@ constexpr ui::AXMode kVoiceOverEnabledAXMode =
+ 
+   __weak ContentShellWindowDelegate* weakSelf = self;
+ 
++  if (content::MediaSession::GetIfExists(_shell->web_contents())) {
++    [alertController
++        addAction:[UIAlertAction actionWithTitle:@"Picture in Picture"
++                                           style:UIAlertActionStyleDefault
++                                         handler:^(UIAlertAction* action) {
++                                           [weakSelf startPictureInPicture];
++                                         }]];
++  }
++
+   if ([_tracingHandler isTracing]) {
+     [alertController
+         addAction:[UIAlertAction actionWithTitle:@"End Tracing"
+@@ -751,8 +802,7 @@ void ShellPlatformDelegate::ToggleFullscreenModeForTab(
+   }
+   shell_data.fullscreen = enter_fullscreen;
+   [((ContentShellWindowDelegate*)shell_data.window.rootViewController)
+-      toolbarContentView]
+-      .hidden = enter_fullscreen;
++      setPageFullscreen:enter_fullscreen];
+ }
+ 
+ bool ShellPlatformDelegate::IsFullscreenForTabOrPending(
+diff --git a/content/shell/browser/solen_links_ios.h b/content/shell/browser/solen_links_ios.h
+new file mode 100644
+index 0000000000..147e75897f
+--- /dev/null
++++ b/content/shell/browser/solen_links_ios.h
+@@ -0,0 +1,38 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CONTENT_SHELL_BROWSER_SOLEN_LINKS_IOS_H_
++#define CONTENT_SHELL_BROWSER_SOLEN_LINKS_IOS_H_
++
++#include "base/functional/callback.h"
++#include "content/public/browser/web_contents.h"
++
++#ifdef __OBJC__
++@class NSURL;
++#endif
++class GURL;
++
++namespace content {
++
++class NavigationThrottleRegistry;
++
++// The web address another app asked Solen to open: `https:` as it is, and
++// `solen://open?url=<escaped address>` or `solen:https://...`. Anything else
++// gives an invalid GURL.
++#ifdef __OBJC__
++GURL AddressFromIncomingUrl(NSURL* url);
++#endif
++
++// Offers an address that is not a web page (`tel:`, `maps:`, Android's
++// `intent:`...) to the other apps. Pages may only do this after a tap.
++void OpenInOtherApp(const GURL& url,
++                    bool has_user_gesture,
++                    base::RepeatingCallback<WebContents*()> web_contents);
++
++// Lets an installed app take over a tapped link to its own web site.
++void AddUniversalLinkThrottle(NavigationThrottleRegistry& registry);
++
++}  // namespace content
++
++#endif  // CONTENT_SHELL_BROWSER_SOLEN_LINKS_IOS_H_
+diff --git a/content/shell/browser/solen_links_ios.mm b/content/shell/browser/solen_links_ios.mm
+new file mode 100644
+index 0000000000..236e530302
+--- /dev/null
++++ b/content/shell/browser/solen_links_ios.mm
+@@ -0,0 +1,183 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "content/shell/browser/solen_links_ios.h"
++
++#import <UIKit/UIKit.h>
++
++#include <memory>
++#include <string>
++#include <utility>
++
++#include "base/memory/weak_ptr.h"
++#include "base/strings/escape.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "base/strings/sys_string_conversions.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/navigation_throttle.h"
++#include "content/public/browser/navigation_throttle_registry.h"
++#include "net/base/apple/url_conversions.h"
++#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
++#include "net/base/url_util.h"
++#include "ui/base/page_transition_types.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++namespace content {
++
++namespace {
++
++void Open(NSURL* url,
++          UIApplicationOpenExternalURLOptionsKey option,
++          void (^done)(BOOL)) {
++  [UIApplication.sharedApplication openURL:url
++                                   options:option ? @{option : @YES} : @{}
++                         completionHandler:done];
++}
++
++struct Intent {
++  GURL url;
++  GURL fallback;
++};
++
++// intent://host/path#Intent;scheme=app;S.browser_fallback_url=https%3A...;end
++Intent ParseIntent(const GURL& url) {
++  Intent result;
++  const std::string& spec = url.spec();
++  const size_t mark = spec.find("#Intent;");
++  if (mark == std::string::npos) {
++    return result;
++  }
++  std::string scheme;
++  for (const std::string& part :
++       base::SplitString(spec.substr(mark + 8), ";", base::TRIM_WHITESPACE,
++                         base::SPLIT_WANT_NONEMPTY)) {
++    if (part.starts_with("scheme=")) {
++      scheme = part.substr(7);
++    } else if (part.starts_with("S.browser_fallback_url=")) {
++      result.fallback = GURL(base::UnescapeBinaryURLComponent(part.substr(23)));
++    }
++  }
++  if (!scheme.empty()) {
++    result.url = GURL(scheme + spec.substr(6, mark - 6));  // after "intent"
++  }
++  if (!result.fallback.SchemeIsHTTPOrHTTPS()) {
++    result.fallback = GURL();
++  }
++  return result;
++}
++
++bool IsRefusedScheme(const GURL& url) {
++  // Never leave the browser for these; they would only confuse or loop.
++  return url.SchemeIsHTTPOrHTTPS() || url.SchemeIs("solen") ||
++         url.SchemeIs("javascript") || url.SchemeIs("data") ||
++         url.SchemeIs("file") || url.SchemeIs("about") || url.SchemeIs("blob");
++}
++
++class UniversalLinkThrottle : public NavigationThrottle {
++ public:
++  using NavigationThrottle::NavigationThrottle;
++
++  ThrottleCheckResult WillStartRequest() override {
++    NSURL* url = net::NSURLWithGURL(navigation_handle()->GetURL());
++    if (!url) {
++      return PROCEED;
++    }
++    base::WeakPtr<UniversalLinkThrottle> weak = weak_factory_.GetWeakPtr();
++    Open(url, UIApplicationOpenURLOptionUniversalLinksOnly, ^(BOOL opened) {
++      // iOS answers on the main thread, possibly before openURL returns.
++      dispatch_async(dispatch_get_main_queue(), ^{
++        if (!weak) {
++          return;
++        }
++        if (opened) {
++          weak->CancelDeferredNavigation(CANCEL_AND_IGNORE);
++        } else {
++          weak->Resume();
++        }
++      });
++    });
++    return DEFER;
++  }
++
++  const char* GetNameForLogging() override { return "UniversalLinkThrottle"; }
++
++ private:
++  base::WeakPtrFactory<UniversalLinkThrottle> weak_factory_{this};
++};
++
++}  // namespace
++
++GURL AddressFromIncomingUrl(NSURL* incoming) {
++  GURL url = net::GURLWithNSURL(incoming);
++  if (url.SchemeIs("solen")) {
++    std::string address;
++    if (!net::GetValueForKeyInQuery(url, "url", &address)) {
++      address = url.spec().substr(6);  // after "solen:"
++    }
++    url = GURL(address);
++  }
++  return url.SchemeIsHTTPOrHTTPS() ? url : GURL();
++}
++
++void OpenInOtherApp(const GURL& url,
++                    bool has_user_gesture,
++                    base::RepeatingCallback<WebContents*()> web_contents) {
++  if (!has_user_gesture) {
++    return;
++  }
++  GURL target = url;
++  GURL fallback;
++  if (url.SchemeIs("intent")) {
++    Intent intent = ParseIntent(url);
++    target = intent.url;
++    fallback = intent.fallback;
++  }
++  void (^load)(const GURL&) = ^(const GURL& page) {
++    WebContents* contents = web_contents.Run();
++    if (contents && page.is_valid()) {
++      contents->GetController().LoadURLWithParams(
++          NavigationController::LoadURLParams(page));
++    }
++  };
++  if (target.SchemeIsHTTPOrHTTPS()) {
++    load(target);
++    return;
++  }
++  NSURL* native = target.is_valid() && !IsRefusedScheme(target)
++                      ? net::NSURLWithGURL(target)
++                      : nil;
++  if (!native) {
++    load(fallback);
++    return;
++  }
++  Open(native, nil, ^(BOOL opened) {
++    if (!opened) {
++      load(fallback);
++    }
++  });
++}
++
++void AddUniversalLinkThrottle(NavigationThrottleRegistry& registry) {
++  NavigationHandle& handle = registry.GetNavigationHandle();
++  const std::optional<url::Origin>& from = handle.GetInitiatorOrigin();
++  if (!handle.IsInPrimaryMainFrame() || !handle.HasUserGesture() ||
++      !handle.IsRendererInitiated() || handle.IsPost() || !from ||
++      !handle.GetURL().SchemeIs("https") ||
++      !ui::PageTransitionCoreTypeIs(handle.GetPageTransition(),
++                                    ui::PAGE_TRANSITION_LINK)) {
++    return;
++  }
++  // As in Safari: links inside one site stay in the browser.
++  if (net::registry_controlled_domains::SameDomainOrHost(
++          handle.GetURL(), *from,
++          net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES)) {
++    return;
++  }
++  registry.AddThrottle(std::make_unique<UniversalLinkThrottle>(registry));
++}
++
++}  // namespace content
+diff --git a/content/shell/browser/solen_overlay_window_ios.h b/content/shell/browser/solen_overlay_window_ios.h
+new file mode 100644
+index 0000000000..d4e3d218fb
+--- /dev/null
++++ b/content/shell/browser/solen_overlay_window_ios.h
+@@ -0,0 +1,21 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CONTENT_SHELL_BROWSER_SOLEN_OVERLAY_WINDOW_IOS_H_
++#define CONTENT_SHELL_BROWSER_SOLEN_OVERLAY_WINDOW_IOS_H_
++
++#include <memory>
++
++namespace content {
++
++class VideoOverlayWindow;
++class VideoPictureInPictureWindowController;
++
++// Shows the video in iOS's own floating window.
++std::unique_ptr<VideoOverlayWindow> CreateSolenOverlayWindow(
++    VideoPictureInPictureWindowController* controller);
++
++}  // namespace content
++
++#endif  // CONTENT_SHELL_BROWSER_SOLEN_OVERLAY_WINDOW_IOS_H_
+diff --git a/content/shell/browser/solen_overlay_window_ios.mm b/content/shell/browser/solen_overlay_window_ios.mm
+new file mode 100644
+index 0000000000..78b9186511
+--- /dev/null
++++ b/content/shell/browser/solen_overlay_window_ios.mm
+@@ -0,0 +1,355 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "content/shell/browser/solen_overlay_window_ios.h"
++
++#import <AVFoundation/AVFoundation.h>
++#import <AVKit/AVKit.h>
++#import <UIKit/UIKit.h>
++
++#include <optional>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/memory/raw_ptr.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/time/time.h"
++#include "content/public/browser/overlay_window.h"
++#include "content/public/browser/video_picture_in_picture_window_controller.h"
++#include "content/public/browser/web_contents.h"
++#include "media/base/solen_frame_tap.h"
++#include "services/media_session/public/cpp/media_position.h"
++#include "ui/gfx/geometry/rect.h"
++
++// Owns the system objects. `controller` is cleared when the C++ window goes.
++@interface SolenPictureInPicture
++    : NSObject <AVPictureInPictureControllerDelegate,
++                AVPictureInPictureSampleBufferPlaybackDelegate>
++- (instancetype)initWithController:
++                    (content::VideoPictureInPictureWindowController*)controller
++                            parent:(UIView*)parent;
++- (void)show;
++- (void)hide;
++- (void)detach;
++- (void)enqueue:(CVPixelBufferRef)buffer;
++- (void)setPlaying:(BOOL)playing;
++- (void)setPosition:(const media_session::MediaPosition&)position;
++@property(nonatomic, readonly) BOOL visible;
++@property(nonatomic, readonly) CGSize renderSize;
++@end
++
++@implementation SolenPictureInPicture {
++  raw_ptr<content::VideoPictureInPictureWindowController> _controller;
++  UIView* _host;
++  AVSampleBufferDisplayLayer* _layer;
++  AVPictureInPictureController* _pip;
++  std::optional<media_session::MediaPosition> _position;
++  BOOL _playing;
++  BOOL _wanted;
++  BOOL _restoring;
++}
++
++- (instancetype)initWithController:
++                    (content::VideoPictureInPictureWindowController*)controller
++                            parent:(UIView*)parent {
++  if ((self = [super init])) {
++    _controller = controller;
++    _renderSize = CGSizeMake(320, 180);
++    // iOS wants the layer in the window; it stays covered by the page.
++    _host = [[UIView alloc] initWithFrame:parent.bounds];
++    _host.userInteractionEnabled = NO;
++    _host.isAccessibilityElement = NO;
++    _layer = [[AVSampleBufferDisplayLayer alloc] init];
++    _layer.frame = _host.bounds;
++    _layer.videoGravity = AVLayerVideoGravityResizeAspect;
++    CMTimebaseRef timebase = nullptr;
++    CMTimebaseCreateWithSourceClock(kCFAllocatorDefault,
++                                    CMClockGetHostTimeClock(), &timebase);
++    _layer.controlTimebase = timebase;
++    if (timebase) {
++      CFRelease(timebase);
++    }
++    [_host.layer addSublayer:_layer];
++    [parent insertSubview:_host atIndex:0];
++
++    AVPictureInPictureControllerContentSource* source =
++        [[AVPictureInPictureControllerContentSource alloc]
++            initWithSampleBufferDisplayLayer:_layer
++                            playbackDelegate:self];
++    _pip = [[AVPictureInPictureController alloc] initWithContentSource:source];
++    _pip.delegate = self;
++    [_pip addObserver:self
++           forKeyPath:@"pictureInPicturePossible"
++              options:0
++              context:nil];
++  }
++  return self;
++}
++
++- (void)observeValueForKeyPath:(NSString*)path
++                      ofObject:(id)object
++                        change:(NSDictionary*)change
++                       context:(void*)context {
++  __weak SolenPictureInPicture* weak = self;
++  dispatch_async(dispatch_get_main_queue(), ^{
++    [weak startIfPossible];
++  });
++}
++
++- (void)startIfPossible {
++  if (_wanted && !_visible && _pip.pictureInPicturePossible) {
++    _visible = YES;
++    [_pip startPictureInPicture];
++  }
++}
++
++- (void)show {
++  if (!_wanted) {
++    _wanted = YES;
++    [self startIfPossible];
++  }
++}
++
++- (void)hide {
++  _wanted = NO;
++  if (_visible) {
++    _visible = NO;
++    [_pip stopPictureInPicture];
++  }
++}
++
++- (void)detach {
++  _controller = nullptr;
++  [self hide];
++  [_pip removeObserver:self forKeyPath:@"pictureInPicturePossible"];
++  [_host removeFromSuperview];
++}
++
++- (void)enqueue:(CVPixelBufferRef)buffer {
++  if (_layer.sampleBufferRenderer.status ==
++      AVQueuedSampleBufferRenderingStatusFailed) {
++    [_layer.sampleBufferRenderer flush];
++  }
++  CMVideoFormatDescriptionRef format = nullptr;
++  if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, buffer,
++                                                   &format) != noErr) {
++    return;
++  }
++  CMSampleTimingInfo timing = {kCMTimeInvalid,
++                               CMTimebaseGetTime(_layer.controlTimebase),
++                               kCMTimeInvalid};
++  CMSampleBufferRef sample = nullptr;
++  CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, buffer, format,
++                                           &timing, &sample);
++  CFRelease(format);
++  if (!sample) {
++    return;
++  }
++  CFArrayRef attachments =
++      CMSampleBufferGetSampleAttachmentsArray(sample, /*create=*/true);
++  if (attachments && CFArrayGetCount(attachments)) {
++    CFDictionarySetValue(static_cast<CFMutableDictionaryRef>(const_cast<void*>(
++                             CFArrayGetValueAtIndex(attachments, 0))),
++                         kCMSampleAttachmentKey_DisplayImmediately,
++                         kCFBooleanTrue);
++  }
++  [_layer.sampleBufferRenderer enqueueSampleBuffer:sample];
++  CFRelease(sample);
++}
++
++- (void)updateTimebase {
++  CMTimebaseRef timebase = _layer.controlTimebase;
++  if (_position) {
++    CMTimebaseSetTime(
++        timebase, CMTimeMakeWithSeconds(
++                      _position->GetPosition().InSecondsF(), NSEC_PER_SEC));
++  }
++  CMTimebaseSetRate(timebase, _playing ? 1.0 : 0.0);
++  [_pip invalidatePlaybackState];
++}
++
++- (void)setPlaying:(BOOL)playing {
++  _playing = playing;
++  [self updateTimebase];
++}
++
++- (void)setPosition:(const media_session::MediaPosition&)position {
++  _position = position;
++  [self updateTimebase];
++}
++
++#pragma mark - AVPictureInPictureSampleBufferPlaybackDelegate
++
++- (void)pictureInPictureController:(AVPictureInPictureController*)pip
++                        setPlaying:(BOOL)playing {
++  if (_controller) {
++    if (playing) {
++      _controller->Play();
++    } else {
++      _controller->Pause();
++    }
++  }
++}
++
++- (CMTimeRange)pictureInPictureControllerTimeRangeForPlayback:
++    (AVPictureInPictureController*)pip {
++  if (!_position || _position->duration().is_zero() ||
++      _position->duration().is_max()) {
++    return CMTimeRangeMake(kCMTimeNegativeInfinity, kCMTimePositiveInfinity);
++  }
++  return CMTimeRangeMake(
++      kCMTimeZero, CMTimeMakeWithSeconds(_position->duration().InSecondsF(),
++                                         NSEC_PER_SEC));
++}
++
++- (BOOL)pictureInPictureControllerIsPlaybackPaused:
++    (AVPictureInPictureController*)pip {
++  return !_playing;
++}
++
++- (void)pictureInPictureController:(AVPictureInPictureController*)pip
++         didTransitionToRenderSize:(CMVideoDimensions)size {
++  _renderSize = CGSizeMake(size.width, size.height);
++  if (_controller) {
++    _controller->UpdateLayerBounds();
++  }
++}
++
++- (void)pictureInPictureController:(AVPictureInPictureController*)pip
++                    skipByInterval:(CMTime)interval
++                 completionHandler:(void (^)(void))completion {
++  if (_controller && _position) {
++    base::TimeDelta target =
++        _position->GetPosition() + base::Seconds(CMTimeGetSeconds(interval));
++    _controller->SeekTo(
++        std::clamp(target, base::TimeDelta(), _position->duration()));
++  }
++  completion();
++}
++
++#pragma mark - AVPictureInPictureControllerDelegate
++
++- (void)pictureInPictureController:(AVPictureInPictureController*)pip
++    failedToStartPictureInPictureWithError:(NSError*)error {
++  LOG(ERROR) << "Picture in picture: "
++             << base::SysNSStringToUTF8(error.description);
++  _visible = NO;
++  if (_controller) {
++    _controller->Close(/*should_pause_video=*/false);
++  }
++}
++
++- (void)pictureInPictureController:(AVPictureInPictureController*)pip
++    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler:
++        (void (^)(BOOL))completion {
++  _restoring = YES;
++  completion(YES);
++}
++
++- (void)pictureInPictureControllerDidStopPictureInPicture:
++    (AVPictureInPictureController*)pip {
++  // Going back to the page plays on; the close button pauses, as in Safari.
++  const bool pause = !_restoring;
++  _restoring = NO;
++  if (_visible) {
++    _visible = NO;
++    if (_controller) {
++      _controller->Close(pause);
++    }
++  }
++}
++
++@end
++
++namespace content {
++
++namespace {
++
++class SolenOverlayWindow : public VideoOverlayWindow {
++ public:
++  explicit SolenOverlayWindow(VideoPictureInPictureWindowController* controller)
++      : controller_(controller) {
++    UIWindow* window =
++        controller->GetWebContents()->GetTopLevelNativeWindow().Get();
++    pip_ = [[SolenPictureInPicture alloc]
++        initWithController:controller
++                    parent:window.rootViewController.view];
++  }
++
++  ~SolenOverlayWindow() override {
++    media::SolenFrameTap::SetSink({});
++    [pip_ detach];
++  }
++
++  bool IsActive() const override { return pip_.visible; }
++  void Close() override {
++    Hide();
++    controller_->OnWindowDestroyed(/*should_pause_video=*/true);
++  }
++  void ShowInactive() override {
++    shown_ = true;
++    // The frames come from another thread. A block keeps a buffer alive only
++    // through an object, hence the bridge.
++    __weak SolenPictureInPicture* weak = pip_;
++    media::SolenFrameTap::SetSink(base::BindRepeating(
++        [](SolenPictureInPicture* __weak target, CVPixelBufferRef buffer) {
++          id frame = (__bridge id)buffer;
++          dispatch_async(dispatch_get_main_queue(), ^{
++            [target enqueue:(__bridge CVPixelBufferRef)frame];
++          });
++        },
++        weak));
++    [pip_ show];
++  }
++  void Hide() override {
++    shown_ = false;
++    media::SolenFrameTap::SetSink({});
++    [pip_ hide];
++  }
++  bool IsVisible() const override { return shown_; }
++  gfx::Rect GetBounds() override {
++    return gfx::Rect(gfx::Size(pip_.renderSize));
++  }
++  void UpdateNaturalSize(const gfx::Size& natural_size) override {}
++  void SetPlaybackState(PlaybackState state) override {
++    [pip_ setPlaying:state == PlaybackState::kPlaying];
++  }
++  void SetPlayPauseButtonVisibility(bool is_visible) override {}
++  void SetSkipAdButtonVisibility(bool is_visible) override {}
++  void SetNextTrackButtonVisibility(bool is_visible) override {}
++  void SetPreviousTrackButtonVisibility(bool is_visible) override {}
++  void SetHidePictureInPictureButtonVisibility(bool is_visible) override {}
++  void SetMicrophoneMuted(bool muted) override {}
++  void SetCameraState(bool turned_on) override {}
++  void SetMediaMuted(bool muted) override {}
++  void SetToggleMicrophoneButtonVisibility(bool is_visible) override {}
++  void SetToggleCameraButtonVisibility(bool is_visible) override {}
++  void SetHangUpButtonVisibility(bool is_visible) override {}
++  void SetNextSlideButtonVisibility(bool is_visible) override {}
++  void SetPreviousSlideButtonVisibility(bool is_visible) override {}
++  void SetMediaPosition(const media_session::MediaPosition& position) override {
++    [pip_ setPosition:position];
++  }
++  void SetSourceTitle(const std::u16string& source_title) override {}
++  void SetFaviconImages(
++      const std::vector<media_session::MediaImage>& images) override {}
++  void SetSurfaceId(const viz::SurfaceId& surface_id) override {}
++  void SetPlaybackControlsVisibility(bool is_visible) override {}
++  void SetImmersiveVideoOptions(const ImmersiveOptions& options) override {}
++
++ private:
++  const raw_ptr<VideoPictureInPictureWindowController> controller_;
++  SolenPictureInPicture* __strong pip_;
++  bool shown_ = false;
++};
++
++}  // namespace
++
++std::unique_ptr<VideoOverlayWindow> CreateSolenOverlayWindow(
++    VideoPictureInPictureWindowController* controller) {
++  return std::make_unique<SolenOverlayWindow>(controller);
++}
++
++}  // namespace content
+diff --git a/services/device/wake_lock/power_save_blocker/BUILD.gn b/services/device/wake_lock/power_save_blocker/BUILD.gn
+index ce192d6532..aff5af2421 100644
+--- a/services/device/wake_lock/power_save_blocker/BUILD.gn
++++ b/services/device/wake_lock/power_save_blocker/BUILD.gn
+@@ -68,6 +68,9 @@ source_set("power_save_blocker") {
+       "CoreFoundation.framework",
+       "IOKit.framework",
+     ]
++  } else if (is_ios) {
++    sources += [ "power_save_blocker_ios.mm" ]
++    frameworks = [ "UIKit.framework" ]
+   } else if (is_win) {
+     sources += [ "power_save_blocker_win.cc" ]
+   } else {
+diff --git a/services/device/wake_lock/power_save_blocker/power_save_blocker_ios.mm b/services/device/wake_lock/power_save_blocker/power_save_blocker_ios.mm
+new file mode 100644
+index 0000000000..6ff91cb724
+--- /dev/null
++++ b/services/device/wake_lock/power_save_blocker/power_save_blocker_ios.mm
+@@ -0,0 +1,62 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "services/device/wake_lock/power_save_blocker/power_save_blocker.h"
++
++#import <UIKit/UIKit.h>
++
++#include "base/task/sequenced_task_runner.h"
++
++namespace device {
++
++namespace {
++
++// Main thread only.
++int g_blockers = 0;
++
++void Change(int by) {
++  dispatch_async(dispatch_get_main_queue(), ^{
++    g_blockers += by;
++    UIApplication.sharedApplication.idleTimerDisabled = g_blockers > 0;
++  });
++}
++
++}  // namespace
++
++// Keeps the screen on while a page asks for it, for example during a video. iOS
++// offers nothing for the other wake lock types.
++class PowerSaveBlocker::Delegate {
++ public:
++  explicit Delegate(mojom::WakeLockType type)
++      : active_(type == mojom::WakeLockType::kPreventDisplaySleep ||
++                type ==
++                    mojom::WakeLockType::kPreventDisplaySleepAllowDimming) {
++    if (active_) {
++      Change(1);
++    }
++  }
++
++  Delegate(const Delegate&) = delete;
++  Delegate& operator=(const Delegate&) = delete;
++
++  ~Delegate() {
++    if (active_) {
++      Change(-1);
++    }
++  }
++
++ private:
++  const bool active_;
++};
++
++PowerSaveBlocker::PowerSaveBlocker(
++    mojom::WakeLockType type,
++    mojom::WakeLockReason reason,
++    const std::string& description,
++    scoped_refptr<base::SequencedTaskRunner> ui_task_runner)
++    : delegate_(ui_task_runner, type) {}
++
++PowerSaveBlocker::~PowerSaveBlocker() = default;
++
++}  // namespace device

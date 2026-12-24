@@ -721,10 +721,10 @@ index 0000000000..d4e3d218fb
 +#endif  // CONTENT_SHELL_BROWSER_SOLEN_OVERLAY_WINDOW_IOS_H_
 diff --git a/content/shell/browser/solen_overlay_window_ios.mm b/content/shell/browser/solen_overlay_window_ios.mm
 new file mode 100644
-index 0000000000..78b9186511
+index 0000000000..209413af8e
 --- /dev/null
 +++ b/content/shell/browser/solen_overlay_window_ios.mm
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,378 @@
 +// Copyright 2026 The Solen Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -775,6 +775,8 @@ index 0000000000..78b9186511
 +  std::optional<media_session::MediaPosition> _position;
 +  BOOL _playing;
 +  BOOL _wanted;
++  BOOL _hasFrame;
++  base::TimeTicks _lastTry;
 +  BOOL _restoring;
 +}
 +
@@ -826,8 +828,15 @@ index 0000000000..78b9186511
 +}
 +
 +- (void)startIfPossible {
-+  if (_wanted && !_visible && _pip.pictureInPicturePossible) {
-+    _visible = YES;
++  // iOS says "possible" at once, but silently ignores a start before the layer
++  // has shown a frame. The frames call this again until the window is there.
++  const base::TimeTicks now = base::TimeTicks::Now();
++  if (_wanted && _hasFrame && !_pip.pictureInPictureActive &&
++      _pip.pictureInPicturePossible &&
++      UIApplication.sharedApplication.applicationState ==
++          UIApplicationStateActive &&
++      now - _lastTry > base::Milliseconds(300)) {
++    _lastTry = now;
 +    [_pip startPictureInPicture];
 +  }
 +}
@@ -841,6 +850,7 @@ index 0000000000..78b9186511
 +
 +- (void)hide {
 +  _wanted = NO;
++  _hasFrame = NO;
 +  if (_visible) {
 +    _visible = NO;
 +    [_pip stopPictureInPicture];
@@ -884,6 +894,10 @@ index 0000000000..78b9186511
 +  }
 +  [_layer.sampleBufferRenderer enqueueSampleBuffer:sample];
 +  CFRelease(sample);
++  _hasFrame = YES;
++  if (!_visible) {
++    [self startIfPossible];
++  }
 +}
 +
 +- (void)updateTimebase {
@@ -957,6 +971,15 @@ index 0000000000..78b9186511
 +}
 +
 +#pragma mark - AVPictureInPictureControllerDelegate
++
++// Also when iOS opened the window itself because the app was left.
++- (void)pictureInPictureControllerDidStartPictureInPicture:
++    (AVPictureInPictureController*)pip {
++  _visible = YES;
++  if (!_wanted) {
++    [self hide];
++  }
++}
 +
 +- (void)pictureInPictureController:(AVPictureInPictureController*)pip
 +    failedToStartPictureInPictureWithError:(NSError*)error {

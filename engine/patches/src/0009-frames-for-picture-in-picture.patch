@@ -19,16 +19,17 @@ index 64956f9fe4..3585f3cc7a 100644
        "CoreVideo.framework",
 diff --git a/media/base/solen_frame_tap.cc b/media/base/solen_frame_tap.cc
 new file mode 100644
-index 0000000000..63666e641a
+index 0000000000..bd5e7afb8a
 --- /dev/null
 +++ b/media/base/solen_frame_tap.cc
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,133 @@
 +// Copyright 2026 The Solen Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
 +
 +#include "media/base/solen_frame_tap.h"
 +
++#include <array>
 +#include <map>
 +#include <utility>
 +
@@ -38,6 +39,7 @@ index 0000000000..63666e641a
 +#include "gpu/command_buffer/client/client_shared_image.h"
 +#include "gpu/command_buffer/common/mailbox.h"
 +#include "media/base/video_frame.h"
++#include "ui/gfx/gpu_memory_buffer_handle.h"
 +
 +namespace media {
 +
@@ -51,11 +53,32 @@ index 0000000000..63666e641a
 +  std::map<gpu::Mailbox, Buffer> buffers GUARDED_BY(lock);
 +  Buffer latest GUARDED_BY(lock);
 +  SolenFrameTap::Sink sink GUARDED_BY(lock);
++  // The two newest frames of a software decoder. Its pool writes into a
++  // surface again as soon as the frame is gone, maybe while iOS still shows it.
++  std::array<scoped_refptr<const VideoFrame>, 2> held GUARDED_BY(lock);
 +};
 +
 +State& GetState() {
 +  static base::NoDestructor<State> state;
 +  return *state;
++}
++
++// Frames of software decoders (VP8, AV1...) lie in surfaces as well.
++Buffer BufferOfSoftwareFrame(const VideoFrame& frame) {
++  const gpu::ClientSharedImage& image = *frame.shared_image();
++  if (image.GetGpuMemoryBufferType() !=
++      gfx::GpuMemoryBufferType::IO_SURFACE_BUFFER) {
++    return Buffer();
++  }
++  gfx::GpuMemoryBufferHandle handle = image.CloneGpuMemoryBufferHandle();
++  CVPixelBufferRef buffer = nullptr;
++  if (!handle.io_surface() ||
++      CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault,
++                                       handle.io_surface().get(), nullptr,
++                                       &buffer) != kCVReturnSuccess) {
++    return Buffer();
++  }
++  return Buffer(buffer);
 +}
 +
 +}  // namespace
@@ -86,10 +109,22 @@ index 0000000000..63666e641a
 +  {
 +    base::AutoLock hold(state.lock);
 +    auto it = state.buffers.find(frame.shared_image()->mailbox());
-+    if (it == state.buffers.end()) {
-+      return;
++    if (it != state.buffers.end()) {
++      buffer = it->second;
 +    }
-+    buffer = it->second;
++  }
++  scoped_refptr<const VideoFrame> old;
++  const bool software = !buffer;
++  if (software && !(buffer = BufferOfSoftwareFrame(frame))) {
++    return;
++  }
++  {
++    base::AutoLock hold(state.lock);
++    if (software && state.held[0].get() != &frame) {
++      old = std::move(state.held[1]);
++      state.held[1] = std::move(state.held[0]);
++      state.held[0] = base::WrapRefCounted(&frame);
++    }
 +    state.latest = buffer;
 +    sink = state.sink;
 +  }
@@ -102,11 +137,15 @@ index 0000000000..63666e641a
 +void SolenFrameTap::SetSink(Sink sink) {
 +  State& state = GetState();
 +  Buffer latest;
++  std::array<scoped_refptr<const VideoFrame>, 2> held;
 +  {
 +    base::AutoLock hold(state.lock);
 +    state.sink = sink;
 +    if (sink) {
 +      latest = state.latest;
++    }
++    if (!sink) {
++      held.swap(state.held);
 +    }
 +    // Do not keep a frame alive after picture in picture.
 +    state.latest.reset();

@@ -1,0 +1,67 @@
+diff --git a/base/power_monitor/power_monitor_device_source_ios.mm b/base/power_monitor/power_monitor_device_source_ios.mm
+index eb23611f26..3744b1faef 100644
+--- a/base/power_monitor/power_monitor_device_source_ios.mm
++++ b/base/power_monitor/power_monitor_device_source_ios.mm
+@@ -5,6 +5,7 @@
+ #include "base/power_monitor/power_monitor_device_source.h"
+ 
+ #import <UIKit/UIKit.h>
++#include <time.h>
+ 
+ namespace base {
+ 
+@@ -27,19 +28,52 @@ PowerMonitorDeviceSource::GetBatteryPowerStatus() const {
+ 
+ void PowerMonitorDeviceSource::PlatformInit() {
+   NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
++  // Solen: upstream reports every move to the background as if the device went
++  // to sleep, which stops sound, picture in picture and network connections.
++  // This app may go on running there, so look whether iOS really froze it: a
++  // timer that fires much too late means it did, and connections are dead.
++  __block dispatch_source_t timer = nil;
++  __block uint64_t last_beat = 0;
++  void (^beat)(void) = ^{
++    // Unlike base::TimeTicks this clock goes on while the device sleeps.
++    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
++    const bool frozen = last_beat && now - last_beat > 20 * NSEC_PER_SEC;
++    last_beat = now;
++    if (frozen) {
++      ProcessPowerEvent(SUSPEND_EVENT);
++      ProcessPowerEvent(RESUME_EVENT);
++    }
++  };
+   id foreground =
+       [nc addObserverForName:UIApplicationWillEnterForegroundNotification
+                       object:nil
+                        queue:nil
+                   usingBlock:^(NSNotification* notification) {
+-                    ProcessPowerEvent(RESUME_EVENT);
++                    beat();
++                    last_beat = 0;
++                    if (timer) {
++                      dispatch_source_cancel(timer);
++                      timer = nil;
++                    }
+                   }];
+   id background =
+       [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
+                       object:nil
+                        queue:nil
+                   usingBlock:^(NSNotification* notification) {
+-                    ProcessPowerEvent(SUSPEND_EVENT);
++                    last_beat = 0;
++                    beat();
++                    if (timer) {
++                      return;
++                    }
++                    timer = dispatch_source_create(
++                        DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
++                        dispatch_get_main_queue());
++                    dispatch_source_set_timer(
++                        timer, dispatch_time(DISPATCH_TIME_NOW, 0),
++                        5 * NSEC_PER_SEC, NSEC_PER_SEC);
++                    dispatch_source_set_event_handler(timer, beat);
++                    dispatch_resume(timer);
+                   }];
+   notification_observers_.push_back(foreground);
+   notification_observers_.push_back(background);

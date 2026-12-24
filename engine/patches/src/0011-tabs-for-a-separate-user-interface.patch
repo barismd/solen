@@ -656,10 +656,10 @@ index 0000000000..e0194e636c
 +#endif  // CONTENT_SHELL_BROWSER_SOLEN_TABS_IOS_H_
 diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
 new file mode 100644
-index 0000000000..09019cdc51
+index 0000000000..12e1b1b28b
 --- /dev/null
 +++ b/content/shell/browser/solen_tabs_ios.mm
-@@ -0,0 +1,726 @@
+@@ -0,0 +1,769 @@
 +// Copyright 2026 The Solen Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -681,6 +681,7 @@ index 0000000000..09019cdc51
 +#include "base/strings/sys_string_conversions.h"
 +#include "base/version_info/version_info.h"
 +#include "components/embedder_support/user_agent_utils.h"
++#include "content/public/browser/browser_thread.h"
 +#include "content/public/browser/browsing_data_remover.h"
 +#include "content/public/browser/context_menu_params.h"
 +#include "content/public/browser/media_session.h"
@@ -707,6 +708,7 @@ index 0000000000..09019cdc51
 +#include "third_party/blink/public/mojom/context_menu/context_menu.mojom.h"
 +#include "third_party/blink/public/mojom/favicon/favicon_url.mojom.h"
 +#include "third_party/blink/public/mojom/frame/find_in_page.mojom.h"
++#include "third_party/blink/public/web/blink.h"
 +#include "third_party/skia/include/core/SkBitmap.h"
 +#include "url/gurl.h"
 +
@@ -714,7 +716,10 @@ index 0000000000..09019cdc51
 +- (instancetype)initWithShell:(content::Shell*)shell;
 +- (void)shellClosed;
 +- (void)changed;
++- (void)removePage;
 +@property(nonatomic) BOOL crashed;
++// The address of a page that was removed because it needed too much memory.
++@property(nonatomic, copy) NSString* removedAddress;
 +@property(nonatomic) BOOL playing;
 +@property(nonatomic) double progress;
 +@property(nonatomic) UIImage* icon;
@@ -749,7 +754,10 @@ index 0000000000..09019cdc51
 +  void DidStopLoading() override { [tab_ changed]; }
 +  void DidFinishNavigation(NavigationHandle* handle) override {
 +    if (handle->IsInPrimaryMainFrame() && handle->HasCommitted()) {
-+      tab_.crashed = NO;
++      if (!handle->GetURL().IsAboutBlank()) {
++        tab_.removedAddress = nil;
++      }
++      tab_.crashed = tab_.removedAddress != nil;
 +      if (!handle->IsSameDocument()) {
 +        tab_.icon = nil;
 +      }
@@ -901,6 +909,23 @@ index 0000000000..09019cdc51
 +  }
 +}
 +
++// Called on Blink's main thread.
++void PageNeedsTooMuchMemory(blink::LocalFrameToken page) {
++  GetUIThreadTaskRunner({})->PostTask(
++      FROM_HERE, base::BindOnce(
++                     [](blink::LocalFrameToken page) {
++                       for (Shell* shell : Shell::windows()) {
++                         if (shell->web_contents()
++                                 ->GetPrimaryMainFrame()
++                                 ->GetFrameToken() == page) {
++                           [TabFor(shell) removePage];
++                           return;
++                         }
++                       }
++                     },
++                     page));
++}
++
 +bool SolenIsDark() {
 +  UIWindowScene* scene = GetUi().ui.rootViewController.view.window.windowScene;
 +  return scene.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
@@ -911,6 +936,7 @@ index 0000000000..09019cdc51
 +  if (!ui.ui || ui.started) {
 +    return;
 +  }
++  blink::SetScriptMemoryHandler(&PageNeedsTooMuchMemory);
 +  // The engine always starts with one tab. It becomes the interface's first
 +  // one only as an address; the interface restores its own tabs.
 +  Shell* first = Shell::windows().empty() ? nullptr : Shell::windows()[0].get();
@@ -1163,6 +1189,9 @@ index 0000000000..09019cdc51
 +    return @"";
 +  }
 +  const GURL& url = [self contents]->GetVisibleURL();
++  if (self.removedAddress && url.IsAboutBlank()) {
++    return self.removedAddress;
++  }
 +  return url.IsAboutBlank() ? @"" : base::SysUTF8ToNSString(url.spec());
 +}
 +
@@ -1246,9 +1275,23 @@ index 0000000000..09019cdc51
 +}
 +
 +- (void)reload {
-+  if (_shell) {
++  if (_shell && self.removedAddress) {
++    [self load:self.removedAddress];
++  } else if (_shell) {
 +    _shell->Reload();
 +  }
++}
++
++// An empty page takes its place; the address stays for `reload`.
++- (void)removePage {
++  if (!_shell || self.removedAddress) {
++    return;
++  }
++  NSString* address = self.address;
++  self.removedAddress = address;
++  content::NavigationController::LoadURLParams params(GURL("about:blank"));
++  params.should_replace_current_entry = true;
++  [self contents]->GetController().LoadURLWithParams(params);
 +}
 +
 +- (void)stop {

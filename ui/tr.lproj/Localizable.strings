@@ -34,7 +34,8 @@
 "Search Engine" = "Arama Motoru";
 "Clear History and Website Data" = "Geçmişi ve Site Verilerini Temizle";
 "This removes history, cookies and stored data, and signs you out of websites." = "Geçmiş, çerezler ve kayıtlı veriler silinir, sitelerdeki oturumların kapanır.";
-"This page stopped. Reload to continue." = "Bu sayfa durdu. Devam etmek için yenile.";
+"This page stopped" = "Bu sayfa durdu";
+"It may need too much memory." = "Belleğe sığmamış olabilir.";
 "Private tab: history and cookies are not kept." = "Gizli sekme: geçmiş ve çerezler saklanmaz.";
 "wants to use your location" = "konumunu kullanmak istiyor";
 "wants to read the clipboard" = "panoyu okumak istiyor";

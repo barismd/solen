@@ -17,6 +17,7 @@ final class BrowserController: UIViewController {
     private lazy var suggestions = UIHostingController(rootView: Suggestions(pages: [], open: { [weak self] in self?.submit($0) }))
     private var findBar: FindBar?
     private weak var shownPage: UIView?
+    private weak var stoppedTab: Tab?
     private var fullscreen = false
     private var appearance: (any UITraitChangeRegistration)?
     private var keyboard: CGFloat = 0
@@ -145,7 +146,19 @@ final class BrowserController: UIViewController {
         addressBar.show(tab)
         view.setNeedsLayout()
         overrideUserInterfaceStyle = tab.isPrivate ? .dark : .unspecified
-        if tab.crashed, presentedViewController == nil { showNote(L("This page stopped. Reload to continue.")) }
+        if !tab.crashed { stoppedTab = nil } else if stoppedTab !== tab, presentedViewController == nil {
+            stoppedTab = tab
+            tellStopped(tab)
+        }
+    }
+
+    /// The page crashed or needed more memory than the engine has here.
+    private func tellStopped(_ tab: Tab) {
+        let alert = UIAlertController(title: L("This page stopped"), message: L("It may need too much memory."), preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: L("Reload"), style: .default) { _ in tab.page?.reload() })
+        if !tab.webKit { alert.addAction(UIAlertAction(title: L("Open with WebKit"), style: .default) { [model] _ in model.switchEngine(tab) }) }
+        alert.addAction(UIAlertAction(title: L("Cancel"), style: .cancel))
+        present(alert, animated: true)
     }
 
     // MARK: Full screen

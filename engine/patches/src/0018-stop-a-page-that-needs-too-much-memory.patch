@@ -1,0 +1,144 @@
+diff --git a/third_party/blink/public/web/blink.h b/third_party/blink/public/web/blink.h
+index eed893864a..77f2fc817b 100644
+--- a/third_party/blink/public/web/blink.h
++++ b/third_party/blink/public/web/blink.h
+@@ -33,6 +33,7 @@
+ 
+ #include <vector>
+ 
++#include "third_party/blink/public/common/tokens/tokens.h"
+ #include "third_party/blink/public/platform/web_common.h"
+ #include "third_party/blink/public/platform/web_string.h"
+ #include "v8/include/v8-isolate.h"
+@@ -117,6 +118,11 @@ BLINK_EXPORT void MemoryPressureNotificationToAllIsolates(
+ BLINK_EXPORT void SetBatterySaverModeForAllIsolates(
+     bool battery_saver_mode_enabled);
+ 
++// Solen: `handler` hears on the main thread that the scripts of a page were
++// stopped because V8's heap was full, instead of ending the only process. It
++// gets the page's main frame and should make the page go away.
++BLINK_EXPORT void SetScriptMemoryHandler(void (*handler)(LocalFrameToken));
++
+ // Logs stats. Intended to be called during shutdown.
+ BLINK_EXPORT void LogStatsDuringShutdown();
+ 
+diff --git a/third_party/blink/renderer/bindings/core/v8/v8_initializer.cc b/third_party/blink/renderer/bindings/core/v8/v8_initializer.cc
+index b3cf358067..8de9b48e1a 100644
+--- a/third_party/blink/renderer/bindings/core/v8/v8_initializer.cc
++++ b/third_party/blink/renderer/bindings/core/v8/v8_initializer.cc
+@@ -26,6 +26,7 @@
+ #include "third_party/blink/renderer/bindings/core/v8/v8_initializer.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <limits>
+ #include <memory>
+ #include <utility>
+@@ -34,6 +35,7 @@
+ #include "base/no_destructor.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "base/system/sys_info.h"
++#include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
+ #include "build/build_config.h"
+ #include "components/crash/core/common/crash_key.h"
+@@ -978,6 +980,51 @@ void V8Initializer::InitializeInSandboxAllocator() {
+ #endif
+ }
+ 
++namespace {
++
++std::atomic<void (*)(LocalFrameToken)> g_script_memory_handler = nullptr;
++
++// Solen: all pages share one process and one heap. When that is full, the
++// page whose script runs is stopped; V8 would end the whole browser.
++size_t StopPageNearHeapLimit(void* data, size_t limit, size_t initial_limit) {
++  auto* handler = g_script_memory_handler.load();
++  if (!handler || limit >= initial_limit * 2) {
++    return limit;
++  }
++  v8::Isolate* isolate = static_cast<v8::Isolate*>(data);
++  LocalDOMWindow* window =
++      isolate->InContext() ? ToLocalDOMWindow(isolate->GetCurrentContext())
++                           : nullptr;
++  LocalFrame* page =
++      window && window->GetFrame()
++          ? DynamicTo<LocalFrame>(window->GetFrame()->Tree().Top())
++          : nullptr;
++  if (!page) {
++    // Nobody to blame yet; the next script that needs memory is.
++    return limit + initial_limit / 8;
++  }
++  LOG(ERROR) << "The script heap is full (" << (limit >> 20)
++             << " MB), stopping the page";
++  isolate->TerminateExecution();
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(
++                     [](v8::Isolate* isolate, void (*handler)(LocalFrameToken),
++                        LocalFrameToken page) {
++                       isolate->CancelTerminateExecution();
++                       handler(page);
++                     },
++                     base::Unretained(isolate), handler,
++                     page->GetLocalFrameToken()));
++  // Room for unwinding and for the page's end.
++  return limit + initial_limit / 4;
++}
++
++}  // namespace
++
++void V8Initializer::SetScriptMemoryHandler(void (*handler)(LocalFrameToken)) {
++  g_script_memory_handler = handler;
++}
++
+ v8::Isolate* V8Initializer::InitializeMainThread() {
+   DCHECK(IsMainThread());
+   ThreadScheduler* scheduler = ThreadScheduler::Current();
+@@ -1021,6 +1068,9 @@ v8::Isolate* V8Initializer::InitializeMainThread() {
+         isolate, std::make_unique<V8IdleTaskRunner>(scheduler));
+   }
+ 
++  isolate->AddNearHeapLimitCallback(StopPageNearHeapLimit, isolate);
++  isolate->AutomaticallyRestoreInitialHeapLimit();
++
+   isolate->SetPromiseRejectCallback(PromiseRejectHandlerInMainThread);
+   isolate->SetExceptionPropagationCallback(ExceptionPropagationCallback);
+ 
+diff --git a/third_party/blink/renderer/bindings/core/v8/v8_initializer.h b/third_party/blink/renderer/bindings/core/v8/v8_initializer.h
+index 7a8562075e..be4c931815 100644
+--- a/third_party/blink/renderer/bindings/core/v8/v8_initializer.h
++++ b/third_party/blink/renderer/bindings/core/v8/v8_initializer.h
+@@ -27,6 +27,7 @@
+ #define THIRD_PARTY_BLINK_RENDERER_BINDINGS_CORE_V8_V8_INITIALIZER_H_
+ 
+ #include "third_party/blink/renderer/core/core_export.h"
++#include "third_party/blink/public/common/tokens/tokens.h"
+ #include "third_party/blink/renderer/platform/wtf/allocator/allocator.h"
+ #include "v8/include/v8-callbacks.h"
+ #include "v8/include/v8.h"
+@@ -62,6 +63,9 @@ class CORE_EXPORT V8Initializer {
+   static void SetNearV8HeapLimitOnMainThreadCallback(
+       NearV8HeapLimitCallback callback);
+ 
++  // Solen: see SetScriptMemoryHandler() in public/web/blink.h.
++  static void SetScriptMemoryHandler(void (*handler)(LocalFrameToken));
++
+   static v8::Isolate* InitializeMainThread();
+   static void InitializeWorker(v8::Isolate*);
+ 
+diff --git a/third_party/blink/renderer/controller/blink_initializer.cc b/third_party/blink/renderer/controller/blink_initializer.cc
+index 85cafb2501..1b061fc61c 100644
+--- a/third_party/blink/renderer/controller/blink_initializer.cc
++++ b/third_party/blink/renderer/controller/blink_initializer.cc
+@@ -362,6 +362,11 @@ void BlinkInitializer::OnClearWindowObjectInMainWorld(
+   ModulesInitializer::OnClearWindowObjectInMainWorld(document, settings);
+ }
+ 
++// Function defined in third_party/blink/public/web/blink.h.
++void SetScriptMemoryHandler(void (*handler)(LocalFrameToken)) {
++  V8Initializer::SetScriptMemoryHandler(handler);
++}
++
+ // Function defined in third_party/blink/public/web/blink.h.
+ void OnProcessForegrounded() {
+   Partitions::AdjustPartitionsForForeground();

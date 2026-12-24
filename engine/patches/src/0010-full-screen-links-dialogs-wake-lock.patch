@@ -196,10 +196,10 @@ index 19b9d3b249..e535ef5018 100644
  #elif BUILDFLAG(IS_WIN)
 diff --git a/content/shell/browser/shell_javascript_dialog_ios.mm b/content/shell/browser/shell_javascript_dialog_ios.mm
 new file mode 100644
-index 0000000000..eea00fc06f
+index 0000000000..5adcd12232
 --- /dev/null
 +++ b/content/shell/browser/shell_javascript_dialog_ios.mm
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,106 @@
 +// Copyright 2026 The Solen Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -210,6 +210,7 @@ index 0000000000..eea00fc06f
 +
 +#include <utility>
 +
++#include "base/memory/weak_ptr.h"
 +#include "base/strings/sys_string_conversions.h"
 +#include "content/shell/browser/shell_javascript_dialog_manager.h"
 +
@@ -219,6 +220,7 @@ index 0000000000..eea00fc06f
 +  UIAlertController* __strong alert;
 +  JavaScriptDialogManager::DialogClosedCallback callback;
 +  raw_ptr<ShellJavaScriptDialogManager> manager;
++  base::WeakPtrFactory<ObjCStorage> weak_factory{this};
 +};
 +
 +ShellJavaScriptDialog::ShellJavaScriptDialog(
@@ -285,6 +287,16 @@ index 0000000000..eea00fc06f
 +    top = top.presentedViewController;
 +  }
 +  [top presentViewController:alert animated:YES completion:nil];
++  // UIKit drops an alert without a word when it is busy with another one. The
++  // page would wait for its answer forever.
++  base::WeakPtr<ObjCStorage> open = objc_storage_->weak_factory.GetWeakPtr();
++  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
++                 dispatch_get_main_queue(), ^{
++                   if (open && open->callback &&
++                       !open->alert.presentingViewController) {
++                     finish(false);
++                   }
++                 });
 +}
 +
 +ShellJavaScriptDialog::~ShellJavaScriptDialog() = default;
@@ -295,10 +307,10 @@ index 0000000000..eea00fc06f
 +
 +}  // namespace content
 diff --git a/content/shell/browser/shell_javascript_dialog_manager.cc b/content/shell/browser/shell_javascript_dialog_manager.cc
-index 8538ee614d..f8bdd3536f 100644
+index 8538ee614d..3082a95fa3 100644
 --- a/content/shell/browser/shell_javascript_dialog_manager.cc
 +++ b/content/shell/browser/shell_javascript_dialog_manager.cc
-@@ -37,7 +37,7 @@ void ShellJavaScriptDialogManager::RunJavaScriptDialog(
+@@ -37,9 +37,18 @@ void ShellJavaScriptDialogManager::RunJavaScriptDialog(
      return;
    }
  
@@ -306,17 +318,34 @@ index 8538ee614d..f8bdd3536f 100644
 +#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_IOS)
    *did_suppress_message = false;
  
++#if BUILDFLAG(IS_IOS)
++  // The one process waits for the answer, with all pages in it. A page that
++  // nobody sees must not ask.
++  if (web_contents->GetVisibility() != Visibility::VISIBLE) {
++    *did_suppress_message = true;
++    return;
++  }
++#endif
++
    if (dialog_) {
-@@ -79,7 +79,7 @@ void ShellJavaScriptDialogManager::RunBeforeUnloadDialog(
+     // One dialog at a time, please.
+     *did_suppress_message = true;
+@@ -79,8 +88,12 @@ void ShellJavaScriptDialogManager::RunBeforeUnloadDialog(
      return;
    }
  
 -#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+-  if (dialog_) {
 +#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_IOS)
-   if (dialog_) {
++  if (dialog_
++#if BUILDFLAG(IS_IOS)
++      || web_contents->GetVisibility() != Visibility::VISIBLE
++#endif
++  ) {
      // Seriously!?
      std::move(callback).Run(true, std::u16string());
-@@ -103,7 +103,7 @@ void ShellJavaScriptDialogManager::RunBeforeUnloadDialog(
+     return;
+@@ -103,7 +116,7 @@ void ShellJavaScriptDialogManager::RunBeforeUnloadDialog(
  
  void ShellJavaScriptDialogManager::CancelDialogs(WebContents* web_contents,
                                                   bool reset_state) {
@@ -325,7 +354,7 @@ index 8538ee614d..f8bdd3536f 100644
    if (dialog_) {
      dialog_->Cancel();
      dialog_.reset();
-@@ -120,7 +120,7 @@ void ShellJavaScriptDialogManager::CancelDialogs(WebContents* web_contents,
+@@ -120,7 +133,7 @@ void ShellJavaScriptDialogManager::CancelDialogs(WebContents* web_contents,
  }
  
  void ShellJavaScriptDialogManager::DialogClosed(ShellJavaScriptDialog* dialog) {

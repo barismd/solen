@@ -398,6 +398,22 @@ index 948b640225..76ef64216d 100644
  };
  
  }  // namespace content
+diff --git a/content/shell/browser/shell_platform_delegate.cc b/content/shell/browser/shell_platform_delegate.cc
+index b079df20f3..f661676443 100644
+--- a/content/shell/browser/shell_platform_delegate.cc
++++ b/content/shell/browser/shell_platform_delegate.cc
+@@ -20,9 +20,10 @@ void ShellPlatformDelegate::DidCreateOrAttachWebContents(
+     WebContents* web_contents) {}
+ 
+ void ShellPlatformDelegate::DidCloseLastWindow() {
+-#if !BUILDFLAG(IS_ANDROID)
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+   // On Android the browser process outlives its Activity, which closes its
+   // shell when destroyed, so closing the last shell must not shut down.
++  // Solen: on iOS the interface may have only tabs of another engine.
+   Shell::Shutdown();
+ #endif
+ }
 diff --git a/content/shell/browser/shell_platform_delegate_ios.mm b/content/shell/browser/shell_platform_delegate_ios.mm
 index 62bf634beb..7f0375eeb2 100644
 --- a/content/shell/browser/shell_platform_delegate_ios.mm

@@ -25,7 +25,7 @@ final class SolenBrowser: NSObject, SolenUI {
 
     func openAddress(_ address: String) { model.open(address) }
 
-    func tab(_ opener: any SolenTab, didOpenTab tab: any SolenTab) {
+    func tab(_ opener: any SolenTab, didOpen tab: any SolenTab) {
         model.adopt(tab, after: opener)
     }
 

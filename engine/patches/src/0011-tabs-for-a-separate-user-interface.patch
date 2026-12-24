@@ -633,10 +633,10 @@ index 0000000000..1d4b2bbf39
 +#endif  // CONTENT_SHELL_BROWSER_SOLEN_TABS_IOS_H_
 diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
 new file mode 100644
-index 0000000000..0a4d378ed7
+index 0000000000..a37d343bf1
 --- /dev/null
 +++ b/content/shell/browser/solen_tabs_ios.mm
-@@ -0,0 +1,666 @@
+@@ -0,0 +1,667 @@
 +// Copyright 2026 The Solen Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -679,6 +679,7 @@ index 0000000000..0a4d378ed7
 +#include "third_party/blink/public/common/permissions/permission_utils.h"
 +#include "skia/ext/skia_utils_ios.h"
 +#include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
++#include "third_party/blink/public/mojom/context_menu/context_menu.mojom.h"
 +#include "third_party/blink/public/mojom/favicon/favicon_url.mojom.h"
 +#include "third_party/blink/public/mojom/frame/find_in_page.mojom.h"
 +#include "third_party/skia/include/core/SkBitmap.h"

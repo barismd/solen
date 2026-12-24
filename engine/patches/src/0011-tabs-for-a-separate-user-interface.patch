@@ -1,0 +1,971 @@
+diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
+index 905717fe8f..162e0eaf8d 100644
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -287,6 +287,9 @@ static_library("content_shell_lib") {
+       "browser/solen_links_ios.mm",
+       "browser/solen_overlay_window_ios.h",
+       "browser/solen_overlay_window_ios.mm",
++      "browser/solen_tabs_ios.h",
++      "browser/solen_tabs_ios.mm",
++      "browser/solen_ui_api.h",
+     ]
+     frameworks = [
+       "AVFoundation.framework",
+diff --git a/content/shell/app/ios/shell_application_ios.mm b/content/shell/app/ios/shell_application_ios.mm
+index 1347e63816..ca819df48a 100644
+--- a/content/shell/app/ios/shell_application_ios.mm
++++ b/content/shell/app/ios/shell_application_ios.mm
+@@ -6,6 +6,7 @@
+ 
+ #include "base/base_switches.h"
+ #include "base/command_line.h"
++#include "base/memory/weak_ptr.h"
+ #include "components/crash/core/app/crashpad.h"
+ #include "content/public/app/content_main.h"
+ #include "content/public/app/content_main_runner.h"
+@@ -15,6 +16,7 @@
+ #include "content/shell/browser/shell_browser_context.h"
+ #include "content/shell/browser/shell_content_browser_client.h"
+ #include "content/shell/browser/solen_links_ios.h"
++#include "content/shell/browser/solen_tabs_ios.h"
+ #include "ui/gfx/geometry/size.h"
+ 
+ #if BUILDFLAG(IS_IOS_TVOS)
+@@ -26,12 +28,14 @@ static const char** g_argv = nullptr;
+ static std::unique_ptr<content::ContentMainRunner> g_main_runner;
+ static std::unique_ptr<content::ShellMainDelegate> g_main_delegate;
+ 
+-@implementation ShellAppSceneDelegate
++@implementation ShellAppSceneDelegate {
++  std::vector<base::WeakPtr<content::WebContents>> _hidden;
++}
+ 
+ - (void)scene:(UIScene*)scene
+     willConnectToSession:(UISceneSession*)session
+                  options:(UISceneConnectionOptions*)connectionOptions {
+-  CHECK_EQ(1u, content::Shell::windows().size());
++  CHECK(!content::Shell::windows().empty());
+   UIWindow* window = content::Shell::windows()[0]->window().Get();
+ 
+   // The rootViewController must be added after a windowScene is set
+@@ -42,7 +46,13 @@ static std::unique_ptr<content::ShellMainDelegate> g_main_delegate;
+   window.windowScene = (UIWindowScene*)scene;
+   window.rootViewController = controller;
+   [window makeKeyAndVisible];
+-  [self scene:scene openURLContexts:connectionOptions.URLContexts];
++  if (content::HasSolenUI()) {
++    UIOpenURLContext* context = connectionOptions.URLContexts.anyObject;
++    content::StartSolenUI(context ? content::AddressFromIncomingUrl(context.URL)
++                                  : GURL());
++  } else {
++    [self scene:scene openURLContexts:connectionOptions.URLContexts];
++  }
+ }
+ 
+ // A link another app opened in Solen.
+@@ -50,7 +60,9 @@ static std::unique_ptr<content::ShellMainDelegate> g_main_delegate;
+     openURLContexts:(NSSet<UIOpenURLContext*>*)contexts {
+   for (UIOpenURLContext* context in contexts) {
+     GURL url = content::AddressFromIncomingUrl(context.URL);
+-    if (url.is_valid() && !content::Shell::windows().empty()) {
++    if (url.is_valid() && content::HasSolenUI()) {
++      content::OpenInSolenUI(url);
++    } else if (url.is_valid() && !content::Shell::windows().empty()) {
+       content::Shell::windows()[0]->LoadURL(url);
+     }
+   }
+@@ -59,15 +71,24 @@ static std::unique_ptr<content::ShellMainDelegate> g_main_delegate;
+ // iOS rejects graphics work in the background, and the graphics context would be
+ // lost for good. A hidden page draws nothing.
+ - (void)sceneDidEnterBackground:(UIScene*)scene {
++  _hidden.clear();
+   for (content::Shell* shell : content::Shell::windows()) {
+-    shell->web_contents()->WasHidden();
++    // Tabs that are not on screen were hidden before and stay so afterwards.
++    if (shell->web_contents()->GetVisibility() ==
++        content::Visibility::VISIBLE) {
++      _hidden.push_back(shell->web_contents()->GetWeakPtr());
++      shell->web_contents()->WasHidden();
++    }
+   }
+ }
+ 
+ - (void)sceneWillEnterForeground:(UIScene*)scene {
+-  for (content::Shell* shell : content::Shell::windows()) {
+-    shell->web_contents()->WasShown();
++  for (const base::WeakPtr<content::WebContents>& contents : _hidden) {
++    if (contents) {
++      contents->WasShown();
++    }
+   }
++  _hidden.clear();
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+           switches::kEnableCrashReporter)) {
+     ::crash_reporter::ProcessIntermediateDumps();
+diff --git a/content/shell/browser/shell_content_browser_client.cc b/content/shell/browser/shell_content_browser_client.cc
+index 5edb249802..60461bb9c0 100644
+--- a/content/shell/browser/shell_content_browser_client.cc
++++ b/content/shell/browser/shell_content_browser_client.cc
+@@ -9,6 +9,7 @@
+ #include "content/public/browser/overlay_window.h"
+ #include "content/shell/browser/solen_links_ios.h"
+ #include "content/shell/browser/solen_overlay_window_ios.h"
++#include "content/shell/browser/solen_tabs_ios.h"
+ #endif
+ 
+ #include <stddef.h>
+@@ -612,7 +613,7 @@ void ShellContentBrowserClient::OverrideWebPreferences(
+ #if BUILDFLAG(IS_IOS)
+   // Solen: there are no tabs yet, and a second window would be invisible. Links
+   // for a new window open in the same page.
+-  prefs->supports_multiple_windows = false;
++  prefs->supports_multiple_windows = HasSolenUI();
+ #endif
+ 
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+diff --git a/content/shell/browser/shell_download_manager_delegate.cc b/content/shell/browser/shell_download_manager_delegate.cc
+index b5069bac74..b3de157675 100644
+--- a/content/shell/browser/shell_download_manager_delegate.cc
++++ b/content/shell/browser/shell_download_manager_delegate.cc
+@@ -4,6 +4,12 @@
+ 
+ #include "content/shell/browser/shell_download_manager_delegate.h"
+ 
++#include "build/build_config.h"
++#if BUILDFLAG(IS_IOS)
++#include "base/apple/foundation_util.h"
++#include "content/shell/browser/solen_tabs_ios.h"
++#endif
++
+ #include <algorithm>
+ #include <string>
+ #include <vector>
+@@ -44,6 +50,39 @@
+ 
+ namespace content {
+ 
++#if BUILDFLAG(IS_IOS)
++namespace {
++
++// Tells the user interface about a finished download; deletes itself.
++class SolenDownloadWatcher : public download::DownloadItem::Observer {
++ public:
++  explicit SolenDownloadWatcher(download::DownloadItem* item) : item_(item) {
++    item_->AddObserver(this);
++  }
++
++  void OnDownloadUpdated(download::DownloadItem* item) override {
++    if (item->IsDone()) {
++      if (item->GetState() == download::DownloadItem::COMPLETE) {
++        SolenDownloadFinished(item->GetTargetFilePath().value());
++      }
++      Finish();
++    }
++  }
++  void OnDownloadDestroyed(download::DownloadItem* item) override { Finish(); }
++
++ private:
++  ~SolenDownloadWatcher() override = default;
++  void Finish() {
++    item_->RemoveObserver(this);
++    delete this;
++  }
++
++  const raw_ptr<download::DownloadItem> item_;
++};
++
++}  // namespace
++#endif
++
+ ShellDownloadManagerDelegate::ShellDownloadManagerDelegate()
+     : download_manager_(nullptr), suppress_prompting_(false) {}
+ 
+@@ -71,6 +110,9 @@ bool ShellDownloadManagerDelegate::DetermineDownloadTarget(
+     download::DownloadItem* download,
+     download::DownloadTargetCallback* callback) {
+   DCHECK_CURRENTLY_ON(BrowserThread::UI);
++#if BUILDFLAG(IS_IOS)
++  new SolenDownloadWatcher(download);
++#endif
+   // This assignment needs to be here because even at the call to
+   // SetDownloadManager, the system is not fully initialized.
+   if (default_download_path_.empty()) {
+@@ -80,6 +122,12 @@ bool ShellDownloadManagerDelegate::DetermineDownloadTarget(
+                                  .Append(FILE_PATH_LITERAL("MyFiles"))
+ #endif
+                                  .Append(FILE_PATH_LITERAL("Downloads"));
++#if BUILDFLAG(IS_IOS)
++    // Solen: where the Files app shows them.
++    default_download_path_ = base::apple::GetUserDocumentPath()
++                                 .Append(FILE_PATH_LITERAL("Downloads"));
++    suppress_prompting_ = true;
++#endif
+   }
+ 
+   if (!download->GetForcedFilePath().empty()) {
+@@ -137,6 +185,9 @@ void ShellDownloadManagerDelegate::GenerateFilename(
+     base::CreateDirectory(suggested_directory);
+ 
+   base::FilePath suggested_path(suggested_directory.Append(generated_name));
++#if BUILDFLAG(IS_IOS)
++  suggested_path = base::GetUniquePath(suggested_path);
++#endif
+   GetUIThreadTaskRunner({})->PostTask(
+       FROM_HERE, base::BindOnce(std::move(callback), suggested_path));
+ }
+diff --git a/content/shell/browser/shell_platform_delegate_ios.mm b/content/shell/browser/shell_platform_delegate_ios.mm
+index 62bf634beb..7f0375eeb2 100644
+--- a/content/shell/browser/shell_platform_delegate_ios.mm
++++ b/content/shell/browser/shell_platform_delegate_ios.mm
+@@ -19,6 +19,7 @@
+ #include "content/shell/browser/shell.h"
+ #include "content/shell/browser/shell_content_browser_client.h"
+ #include "content/shell/browser/shell_file_select_helper.h"
++#include "content/shell/browser/solen_tabs_ios.h"
+ #include "services/tracing/public/cpp/perfetto/perfetto_config.h"
+ #include "services/tracing/public/mojom/constants.mojom.h"
+ #include "third_party/perfetto/include/perfetto/tracing/core/trace_config.h"
+@@ -669,6 +670,12 @@ void ShellPlatformDelegate::CreatePlatformWindow(
+   DCHECK(!shell_data_map_.contains(shell));
+   ShellData& shell_data = shell_data_map_[shell];
+ 
++  if (HasSolenUI()) {
++    shell_data.window = SolenWindow();
++    SolenTabCreated(shell);
++    return;
++  }
++
+   UIWindow* window =
+       [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
+   window.backgroundColor = [UIColor whiteColor];
+@@ -694,6 +701,7 @@ gfx::NativeWindow ShellPlatformDelegate::GetNativeWindow(Shell* shell) {
+ }
+ 
+ void ShellPlatformDelegate::CleanUp(Shell* shell) {
++  SolenTabClosed(shell);
+   DCHECK(shell_data_map_.contains(shell));
+   shell_data_map_.erase(shell);
+ }
+@@ -715,6 +723,10 @@ void ShellPlatformDelegate::ResizeWebContent(Shell* shell,
+ void ShellPlatformDelegate::EnableUIControl(Shell* shell,
+                                             UIControl control,
+                                             bool is_enabled) {
++  if (HasSolenUI()) {
++    SolenTabChanged(shell);
++    return;
++  }
+   if (content::Shell::ShouldHideToolbar()) {
+     return;
+   }
+@@ -745,6 +757,10 @@ void ShellPlatformDelegate::EnableUIControl(Shell* shell,
+ }
+ 
+ void ShellPlatformDelegate::SetAddressBarURL(Shell* shell, const GURL& url) {
++  if (HasSolenUI()) {
++    SolenTabChanged(shell);
++    return;
++  }
+   if (Shell::ShouldHideToolbar()) {
+     return;
+   }
+@@ -770,7 +786,9 @@ bool ShellPlatformDelegate::DestroyShell(Shell* shell) {
+   DCHECK(shell_data_map_.contains(shell));
+   ShellData& shell_data = shell_data_map_[shell];
+ 
+-  [shell_data.window resignKeyWindow];
++  if (!HasSolenUI()) {
++    [shell_data.window resignKeyWindow];
++  }
+   return false;  // We have not destroyed the shell here.
+ }
+ 
+@@ -801,6 +819,10 @@ void ShellPlatformDelegate::ToggleFullscreenModeForTab(
+     return;
+   }
+   shell_data.fullscreen = enter_fullscreen;
++  if (HasSolenUI()) {
++    SolenTabFullscreen(shell, enter_fullscreen);
++    return;
++  }
+   [((ContentShellWindowDelegate*)shell_data.window.rootViewController)
+       setPageFullscreen:enter_fullscreen];
+ }
+diff --git a/content/shell/browser/solen_tabs_ios.h b/content/shell/browser/solen_tabs_ios.h
+new file mode 100644
+index 0000000000..3b9fef9517
+--- /dev/null
++++ b/content/shell/browser/solen_tabs_ios.h
+@@ -0,0 +1,39 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CONTENT_SHELL_BROWSER_SOLEN_TABS_IOS_H_
++#define CONTENT_SHELL_BROWSER_SOLEN_TABS_IOS_H_
++
++#ifdef __OBJC__
++#import <UIKit/UIKit.h>
++#endif
++
++#include <string>
++
++class GURL;
++
++namespace content {
++
++class Shell;
++
++// Connects content::Shell, one per tab, to the user interface. Without
++// SolenUI.framework every function but HasSolenUI() does nothing.
++bool HasSolenUI();
++#ifdef __OBJC__
++UIWindow* SolenWindow();
++#endif
++
++void SolenTabCreated(Shell* shell);
++void SolenTabChanged(Shell* shell);
++void SolenTabClosed(Shell* shell);
++void SolenTabFullscreen(Shell* shell, bool fullscreen);
++
++// The window is on screen. `incoming` is empty unless another app sent it.
++void StartSolenUI(const GURL& incoming);
++void OpenInSolenUI(const GURL& url);
++void SolenDownloadFinished(const std::string& path);
++
++}  // namespace content
++
++#endif  // CONTENT_SHELL_BROWSER_SOLEN_TABS_IOS_H_
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+new file mode 100644
+index 0000000000..f0107712e7
+--- /dev/null
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -0,0 +1,537 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "content/shell/browser/solen_tabs_ios.h"
++
++#include <map>
++#include <memory>
++#include <utility>
++#include <vector>
++
++#include "base/logging.h"
++#include "base/memory/raw_ptr.h"
++#include "base/no_destructor.h"
++#include "base/scoped_observation.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/version_info/version_info.h"
++#include "components/embedder_support/user_agent_utils.h"
++#include "content/public/browser/browsing_data_remover.h"
++#include "content/public/browser/media_session.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_entry.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/render_widget_host_view.h"
++#include "content/public/browser/ssl_status.h"
++#include "content/public/browser/stop_find_action.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "components/viz/common/frame_sinks/copy_output_result.h"
++#include "content/shell/browser/shell.h"
++#include "content/shell/browser/shell_browser_context.h"
++#include "content/shell/browser/shell_content_browser_client.h"
++#import "content/shell/browser/solen_ui_api.h"
++#include "net/cert/cert_status_flags.h"
++#include "skia/ext/skia_utils_ios.h"
++#include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
++#include "third_party/blink/public/mojom/favicon/favicon_url.mojom.h"
++#include "third_party/blink/public/mojom/frame/find_in_page.mojom.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "url/gurl.h"
++
++@interface SolenTabImpl : NSObject <SolenTab>
++- (instancetype)initWithShell:(content::Shell*)shell;
++- (void)shellClosed;
++- (void)changed;
++@property(nonatomic) BOOL crashed;
++@property(nonatomic) BOOL playing;
++@property(nonatomic) double progress;
++@property(nonatomic) UIImage* icon;
++@end
++
++@interface SolenEngineImpl : NSObject <SolenEngine>
++@end
++
++namespace content {
++
++namespace {
++
++UIImage* ToImage(const SkBitmap& bitmap, CGFloat scale) {
++  CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++  UIImage* image = skia::SkBitmapToUIImageWithColorSpace(bitmap, scale, space);
++  CGColorSpaceRelease(space);
++  return image;
++}
++
++class TabObserver : public WebContentsObserver {
++ public:
++  TabObserver(WebContents* contents, SolenTabImpl* tab)
++      : WebContentsObserver(contents), tab_(tab) {}
++
++  void LoadProgressChanged(double progress) override {
++    tab_.progress = progress;
++    [tab_ changed];
++  }
++  void TitleWasSet(NavigationEntry* entry) override { [tab_ changed]; }
++  void DidChangeVisibleSecurityState() override { [tab_ changed]; }
++  void DidStartLoading() override { [tab_ changed]; }
++  void DidStopLoading() override { [tab_ changed]; }
++  void DidFinishNavigation(NavigationHandle* handle) override {
++    if (handle->IsInPrimaryMainFrame() && handle->HasCommitted()) {
++      tab_.crashed = NO;
++      if (!handle->IsSameDocument()) {
++        tab_.icon = nil;
++      }
++      [tab_ changed];
++    }
++  }
++  void PrimaryMainFrameRenderProcessGone(
++      base::TerminationStatus status) override {
++    tab_.crashed = YES;
++    [tab_ changed];
++  }
++  void MediaStartedPlaying(const MediaPlayerInfo& info,
++                           const MediaPlayerId& id) override {
++    players_++;
++    UpdatePlaying();
++  }
++  void MediaStoppedPlaying(
++      const MediaPlayerInfo& info,
++      const MediaPlayerId& id,
++      WebContentsObserver::MediaStoppedReason reason) override {
++    players_ = std::max(0, players_ - 1);
++    UpdatePlaying();
++  }
++  void DidUpdateFaviconURL(
++      RenderFrameHost* frame,
++      const std::vector<blink::mojom::FaviconURLPtr>& candidates,
++      blink::mojom::FaviconUpdateReason reason) override {
++    // Touch icons are the sharpest; any other icon is better than none.
++    const blink::mojom::FaviconURL* best = nullptr;
++    for (const auto& icon : candidates) {
++      if (icon->icon_url.is_valid() &&
++          (!best || (icon->icon_type !=
++                         blink::mojom::FaviconIconType::kFavicon &&
++                     best->icon_type ==
++                         blink::mojom::FaviconIconType::kFavicon))) {
++        best = icon.get();
++      }
++    }
++    if (!best) {
++      return;
++    }
++    __weak SolenTabImpl* tab = tab_;
++    web_contents()->DownloadImage(
++        best->icon_url, /*is_favicon=*/true, gfx::Size(64, 64),
++        /*max_bitmap_size=*/256, /*bypass_cache=*/false,
++        base::BindOnce(
++            [](SolenTabImpl* __weak target, int, int, const GURL&,
++               const std::vector<SkBitmap>& bitmaps,
++               const std::vector<gfx::Size>&) {
++              if (target && !bitmaps.empty()) {
++                target.icon = ToImage(bitmaps.front(), 2);
++                [target changed];
++              }
++            },
++            tab));
++  }
++
++ private:
++  void UpdatePlaying() {
++    tab_.playing = players_ > 0;
++    [tab_ changed];
++  }
++
++  SolenTabImpl* __weak tab_;
++  int players_ = 0;
++};
++
++struct Ui {
++  id<SolenUI> __strong ui;
++  UIWindow* __strong window;
++  SolenEngineImpl* __strong engine;
++  std::map<Shell*, SolenTabImpl* __strong> tabs;
++  // The interface asked for the tab that is being created.
++  bool opening = false;
++  bool started = false;
++};
++
++Ui& GetUi() {
++  static base::NoDestructor<Ui> state;
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{
++    NSString* path = [NSBundle.mainBundle.privateFrameworksPath
++        stringByAppendingPathComponent:@"SolenUI.framework"];
++    NSBundle* bundle = [NSBundle bundleWithPath:path];
++    NSError* error = nil;
++    if (![bundle loadAndReturnError:&error]) {
++      LOG(ERROR) << "User interface not loaded: "
++                 << base::SysNSStringToUTF8(error.description);
++      return;
++    }
++    Class type = [bundle classNamed:@"SolenBrowser"];
++    state->engine = [[SolenEngineImpl alloc] init];
++    state->ui = [(id<SolenUI>)[type alloc] initWithEngine:state->engine];
++    if (state->ui) {
++      state->window =
++          [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
++      state->window.rootViewController = state->ui.rootViewController;
++    }
++  });
++  return *state;
++}
++
++SolenTabImpl* TabFor(Shell* shell) {
++  auto it = GetUi().tabs.find(shell);
++  return it == GetUi().tabs.end() ? nil : it->second;
++}
++
++}  // namespace
++
++bool HasSolenUI() {
++  return GetUi().ui != nil;
++}
++
++UIWindow* SolenWindow() {
++  return GetUi().window;
++}
++
++void SolenTabCreated(Shell* shell) {
++  Ui& ui = GetUi();
++  SolenTabImpl* tab = [[SolenTabImpl alloc] initWithShell:shell];
++  ui.tabs[shell] = tab;
++  if (!ui.opening && ui.started) {
++    WebContents* opener = nullptr;
++    if (RenderFrameHost* frame = shell->web_contents()->GetOpener()) {
++      opener = WebContents::FromRenderFrameHost(frame);
++    }
++    Shell* from = opener ? Shell::FromWebContents(opener) : nullptr;
++    [ui.ui tab:(from ? TabFor(from) : tab) didOpenTab:tab];
++  }
++}
++
++void SolenTabChanged(Shell* shell) {
++  [TabFor(shell) changed];
++}
++
++void SolenTabClosed(Shell* shell) {
++  SolenTabImpl* tab = TabFor(shell);
++  if (!tab) {
++    return;
++  }
++  GetUi().tabs.erase(shell);
++  [tab shellClosed];
++  [GetUi().ui tabDidClose:tab];
++}
++
++void SolenTabFullscreen(Shell* shell, bool fullscreen) {
++  if (SolenTabImpl* tab = TabFor(shell)) {
++    [GetUi().ui tab:tab setFullscreen:fullscreen];
++  }
++}
++
++void StartSolenUI(const GURL& incoming) {
++  Ui& ui = GetUi();
++  if (!ui.ui || ui.started) {
++    return;
++  }
++  // The engine always starts with one tab. It becomes the interface's first
++  // one only as an address; the interface restores its own tabs.
++  Shell* first = Shell::windows().empty() ? nullptr : Shell::windows()[0].get();
++  GURL address = incoming;
++  if (address.is_empty() && first) {
++    address = first->web_contents()->GetVisibleURL();
++  }
++  ui.started = true;
++  [ui.ui startWithAddress:address.SchemeIsHTTPOrHTTPS()
++                              ? base::SysUTF8ToNSString(address.spec())
++                              : nil];
++  if (first && Shell::windows().size() > 1) {
++    first->Close();
++  }
++}
++
++void OpenInSolenUI(const GURL& url) {
++  [GetUi().ui openAddress:base::SysUTF8ToNSString(url.spec())];
++}
++
++void SolenDownloadFinished(const std::string& path) {
++  [GetUi().ui downloadDidFinish:base::SysUTF8ToNSString(path)];
++}
++
++}  // namespace content
++
++@implementation SolenTabImpl {
++  raw_ptr<content::Shell> _shell;
++  std::unique_ptr<content::TabObserver> _observer;
++  UIView* _view;
++  BOOL _changePending;
++}
++
++@synthesize desktopSite = _desktopSite;
++
++- (instancetype)initWithShell:(content::Shell*)shell {
++  if ((self = [super init])) {
++    _shell = shell;
++    _view = shell->web_contents()->GetNativeView().Get();
++    _observer =
++        std::make_unique<content::TabObserver>(shell->web_contents(), self);
++  }
++  return self;
++}
++
++- (void)shellClosed {
++  _observer.reset();
++  _shell = nullptr;
++}
++
++// Pages report many small changes at once; the interface hears about them once
++// per turn of the main thread.
++- (void)changed {
++  if (_changePending) {
++    return;
++  }
++  _changePending = YES;
++  dispatch_async(dispatch_get_main_queue(), ^{
++    self->_changePending = NO;
++    if (self->_shell && content::GetUi().started) {
++      [content::GetUi().ui tabDidChange:self];
++    }
++  });
++}
++
++- (content::WebContents*)contents {
++  return _shell ? _shell->web_contents() : nullptr;
++}
++
++- (UIView*)view {
++  return _view;
++}
++
++- (NSString*)title {
++  return _shell ? base::SysUTF16ToNSString([self contents]->GetTitle()) : @"";
++}
++
++- (NSString*)address {
++  if (!_shell) {
++    return @"";
++  }
++  const GURL& url = [self contents]->GetVisibleURL();
++  return url.IsAboutBlank() ? @"" : base::SysUTF8ToNSString(url.spec());
++}
++
++- (BOOL)isPrivate {
++  return _shell && [self contents]->GetBrowserContext()->IsOffTheRecord();
++}
++
++- (BOOL)loading {
++  return _shell && [self contents]->IsLoading();
++}
++
++- (BOOL)canGoBack {
++  return _shell && [self contents]->GetController().CanGoBack();
++}
++
++- (BOOL)canGoForward {
++  return _shell && [self contents]->GetController().CanGoForward();
++}
++
++- (BOOL)secure {
++  if (!_shell) {
++    return NO;
++  }
++  content::NavigationEntry* entry =
++      [self contents]->GetController().GetVisibleEntry();
++  return entry && entry->GetURL().SchemeIsCryptographic() &&
++         entry->GetSSL().certificate &&
++         !net::IsCertStatusError(entry->GetSSL().cert_status);
++}
++
++- (void)setDesktopSite:(BOOL)desktopSite {
++  if (!_shell || _desktopSite == desktopSite) {
++    return;
++  }
++  _desktopSite = desktopSite;
++  blink::UserAgentOverride ua;
++  if (desktopSite) {
++    ua = blink::UserAgentOverride::UserAgentOnly(
++        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
++        "(KHTML, like Gecko) Chrome/" +
++        version_info::GetMajorVersionNumber() + ".0.0.0 Safari/537.36");
++    blink::UserAgentMetadata metadata = content::GetShellUserAgentMetadata();
++    metadata.platform = "macOS";
++    metadata.model = "";
++    metadata.mobile = false;
++    ua.ua_metadata_override = metadata;
++  }
++  [self contents]->SetUserAgentOverride(ua, /*override_in_new_tabs=*/false);
++  content::NavigationController& controller = [self contents]->GetController();
++  if (content::NavigationEntry* entry = controller.GetLastCommittedEntry()) {
++    entry->SetIsOverridingUserAgent(desktopSite);
++    controller.Reload(content::ReloadType::ORIGINAL_REQUEST_URL, true);
++  }
++}
++
++- (void)load:(NSString*)address {
++  GURL url(base::SysNSStringToUTF8(address));
++  if (!_shell || !url.is_valid()) {
++    return;
++  }
++  content::NavigationController::LoadURLParams params(url);
++  params.transition_type = ui::PageTransitionFromInt(
++      ui::PAGE_TRANSITION_TYPED | ui::PAGE_TRANSITION_FROM_ADDRESS_BAR);
++  if (_desktopSite) {
++    params.override_user_agent =
++        content::NavigationController::UA_OVERRIDE_TRUE;
++  }
++  [self contents]->GetController().LoadURLWithParams(params);
++}
++
++- (void)goBack {
++  if (self.canGoBack) {
++    [self contents]->GetController().GoBack();
++  }
++}
++
++- (void)goForward {
++  if (self.canGoForward) {
++    [self contents]->GetController().GoForward();
++  }
++}
++
++- (void)reload {
++  if (_shell) {
++    _shell->Reload();
++  }
++}
++
++- (void)stop {
++  if (_shell) {
++    _shell->Stop();
++  }
++}
++
++- (void)close {
++  if (_shell) {
++    _shell->Close();
++  }
++}
++
++- (void)setShown:(BOOL)shown {
++  if (!_shell) {
++    return;
++  }
++  if (shown) {
++    [self contents]->WasShown();
++  } else {
++    [self contents]->WasHidden();
++  }
++}
++
++- (void)focus {
++  if (_shell) {
++    [self contents]->Focus();
++  }
++}
++
++- (void)find:(NSString*)text forward:(BOOL)forward next:(BOOL)next {
++  if (!_shell) {
++    return;
++  }
++  if (!text.length) {
++    [self contents]->StopFinding(content::STOP_FIND_ACTION_CLEAR_SELECTION);
++    return;
++  }
++  auto options = blink::mojom::FindOptions::New();
++  options->forward = forward;
++  options->new_session = !next;
++  [self contents]->Find(base::SysNSStringToUTF16(text), std::move(options),
++                        /*skip_delay=*/true, [](int) {});
++}
++
++- (void)enterPictureInPicture {
++  if (_shell) {
++    if (auto* session = content::MediaSession::GetIfExists([self contents])) {
++      session->EnterPictureInPicture();
++    }
++  }
++}
++
++- (void)leaveFullscreen {
++  if (_shell) {
++    [self contents]->ExitFullscreen(/*will_cause_resize=*/true);
++  }
++}
++
++- (void)snapshotWithWidth:(CGFloat)width
++               completion:(void (^)(UIImage* _Nullable))completion {
++  content::RenderWidgetHostView* view =
++      _shell ? [self contents]->GetRenderWidgetHostView() : nullptr;
++  const gfx::Size size = view ? view->GetViewBounds().size() : gfx::Size();
++  if (size.IsEmpty() || !view->IsSurfaceAvailableForCopy()) {
++    completion(nil);
++    return;
++  }
++  const CGFloat scale = 2;
++  const gfx::Size output(width * scale,
++                         width * scale * size.height() / size.width());
++  view->CopyFromSurface(
++      gfx::Rect(), output, base::Seconds(2),
++      base::BindOnce(
++          [](void (^done)(UIImage* _Nullable), CGFloat image_scale,
++             const content::CopyFromSurfaceResult& result) {
++            done(result.has_value() && !result->bitmap.drawsNothing()
++                     ? content::ToImage(result->bitmap, image_scale)
++                     : nil);
++          },
++          completion, scale));
++}
++
++@end
++
++@implementation SolenEngineImpl
++
++- (NSInteger)version {
++  return kSolenUIVersion;
++}
++
++- (NSString*)engineVersion {
++  return base::SysUTF8ToNSString(version_info::GetVersionNumber());
++}
++
++- (id<SolenTab>)openTab:(NSString*)address private:(BOOL)isPrivate {
++  content::Ui& ui = content::GetUi();
++  content::BrowserContext* context =
++      content::ShellContentBrowserClient::Get()->browser_context();
++  if (isPrivate) {
++    context = content::ShellContentBrowserClient::Get()
++                  ->off_the_record_browser_context();
++  }
++  GURL url(base::SysNSStringToUTF8(address));
++  ui.opening = true;
++  content::Shell* shell = content::Shell::CreateNewWindow(
++      context, url.is_valid() ? url : GURL("about:blank"), nullptr,
++      gfx::Size());
++  ui.opening = false;
++  return content::TabFor(shell);
++}
++
++- (void)clearBrowsingData:(void (^)(void))completion {
++  content::BrowsingDataRemover* remover =
++      content::ShellContentBrowserClient::Get()
++          ->browser_context()
++          ->GetBrowsingDataRemover();
++  remover->Remove(
++      base::Time(), base::Time::Max(),
++      content::BrowsingDataRemover::DATA_TYPE_COOKIES |
++          content::BrowsingDataRemover::DATA_TYPE_CACHE |
++          content::BrowsingDataRemover::DATA_TYPE_DOM_STORAGE,
++      content::BrowsingDataRemover::ORIGIN_TYPE_UNPROTECTED_WEB |
++          content::BrowsingDataRemover::ORIGIN_TYPE_PROTECTED_WEB);
++  // The remover works through its queue in order and reports only to
++  // observers; new pages wait for the storage service by themselves.
++  completion();
++}
++
++@end
+diff --git a/content/shell/browser/solen_ui_api.h b/content/shell/browser/solen_ui_api.h
+new file mode 100644
+index 0000000000..92de04b1b7
+--- /dev/null
++++ b/content/shell/browser/solen_ui_api.h
+@@ -0,0 +1,84 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// The only thing the engine and the browser's user interface share. The
++// interface lives in Frameworks/SolenUI.framework; the engine loads it and
++// creates one `SolenBrowser`. Everything happens on the main thread. Raise
++// kSolenUIVersion whenever a method changes or disappears.
++
++#ifndef CONTENT_SHELL_BROWSER_SOLEN_UI_API_H_
++#define CONTENT_SHELL_BROWSER_SOLEN_UI_API_H_
++
++#import <UIKit/UIKit.h>
++
++NS_ASSUME_NONNULL_BEGIN
++
++static const NSInteger kSolenUIVersion = 1;
++
++@protocol SolenTab <NSObject>
++@property(nonatomic, readonly) UIView* view;
++@property(nonatomic, readonly) NSString* title;
++// The address to show; empty for a new tab.
++@property(nonatomic, readonly) NSString* address;
++@property(nonatomic, readonly) BOOL isPrivate;
++@property(nonatomic, readonly) BOOL loading;
++@property(nonatomic, readonly) double progress;
++@property(nonatomic, readonly) BOOL canGoBack;
++@property(nonatomic, readonly) BOOL canGoForward;
++// An https page without certificate errors.
++@property(nonatomic, readonly) BOOL secure;
++@property(nonatomic, readonly) BOOL playing;
++@property(nonatomic, readonly, nullable) UIImage* icon;
++// The page's process or renderer is gone; reload brings it back.
++@property(nonatomic, readonly) BOOL crashed;
++@property(nonatomic) BOOL desktopSite;
++
++- (void)load:(NSString*)address;
++- (void)goBack;
++- (void)goForward;
++- (void)reload;
++- (void)stop;
++// The page may not be used afterwards.
++- (void)close;
++// Pages that are not on screen should be hidden: they stop drawing.
++- (void)setShown:(BOOL)shown;
++- (void)focus;
++// Empty text ends the search.
++- (void)find:(NSString*)text forward:(BOOL)forward next:(BOOL)next;
++- (void)enterPictureInPicture;
++- (void)leaveFullscreen;
++// A picture of the visible part of the page, `width` points wide.
++- (void)snapshotWithWidth:(CGFloat)width
++               completion:(void (^)(UIImage* _Nullable image))completion;
++@end
++
++@protocol SolenEngine <NSObject>
++@property(nonatomic, readonly) NSInteger version;
++@property(nonatomic, readonly) NSString* engineVersion;
++- (id<SolenTab>)openTab:(NSString*)address private:(BOOL)isPrivate;
++// Cookies, storage and cache of the normal tabs.
++- (void)clearBrowsingData:(void (^)(void))completion;
++@end
++
++// Implemented by the class `SolenBrowser`.
++@protocol SolenUI <NSObject>
++- (instancetype)initWithEngine:(id<SolenEngine>)engine;
++@property(nonatomic, readonly) UIViewController* rootViewController;
++// Called once, after the window is on screen. `address` may come from another
++// app or from the start switches.
++- (void)startWithAddress:(nullable NSString*)address;
++- (void)openAddress:(NSString*)address;
++// A page opened a tab of its own.
++- (void)tab:(id<SolenTab>)opener didOpenTab:(id<SolenTab>)tab;
++// Title, address, progress, icon... changed.
++- (void)tabDidChange:(id<SolenTab>)tab;
++// Also after `close`.
++- (void)tabDidClose:(id<SolenTab>)tab;
++- (void)tab:(id<SolenTab>)tab setFullscreen:(BOOL)fullscreen;
++- (void)downloadDidFinish:(NSString*)path;
++@end
++
++NS_ASSUME_NONNULL_END
++
++#endif  // CONTENT_SHELL_BROWSER_SOLEN_UI_API_H_

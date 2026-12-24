@@ -45,13 +45,14 @@ jobs:
           "$n" -C out/p d8 | tail -5
       - run: |
           cd "$RUNNER_TEMP/w/JetStream"; d8="$RUNNER_TEMP/w/v8/out/p/d8"; out="$RUNNER_TEMP/w/profile"; mkdir -p "$out"
+          # Without prefetching: that needs WebAssembly, which --jitless turns off here.
           # One process per test: a test that needs too long without JIT must not cost the others.
           tests="$(node -e '
             const s = require("fs").readFileSync("JetStreamDriver.js", "utf8"), names = new Set();
             for (const m of s.matchAll(/name:\s*["\x27`]([\w.\-+ ]+)["\x27`]/g)) names.add(m[1]);
             console.log([...names].join("\n"))' | grep -viE 'wasm|workers|segmentation|-SP$|test')"
           echo "$tests"
-          echo "$tests" | xargs -P 4 -I{} sh -c 't="$1"; f="$(echo "$t" | tr -c "A-Za-z0-9\n" _)"; timeout 1500 "$2" --jitless --turbo-profiling-output="$3/$f.pgo" cli.js -- --iteration-count=4 --worst-case-count=1 "$t" > "$3/$f.log" 2>&1; echo "$t: $? $(tail -1 "$3/$f.log" | cut -c1-120)"' _ {} "$d8" "$out"
+          echo "$tests" | xargs -P 4 -I{} sh -c 't="$1"; f="$(echo "$t" | tr -c "A-Za-z0-9\n" _)"; timeout 1500 "$2" --jitless --turbo-profiling-output="$3/$f.pgo" cli.js -- --iteration-count=4 --worst-case-count=1 --no-prefetch "$t" > "$3/$f.log" 2>&1 || rm -f "$3/$f.pgo"; echo "$t: $? $(tail -1 "$3/$f.log" | cut -c1-120)"' _ {} "$d8" "$out"
           ls -la "$out" | head -80
       - run: |
           cd "$RUNNER_TEMP/w"; t=v8/tools/builtins-pgo; mkdir -p hints result

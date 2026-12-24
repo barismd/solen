@@ -1,0 +1,17 @@
+name: Interface
+# Builds the browser's user interface in a few minutes.
+on:
+  workflow_dispatch:
+  push:
+    paths: ["ui/**", ".github/workflows/ui.yml"]
+permissions:
+  contents: read
+jobs:
+  ui:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - run: ui/build.sh "$RUNNER_TEMP/ui"
+      - uses: actions/upload-artifact@v5
+        with: { name: ui, path: "${{ runner.temp }}/ui", retention-days: 30 }

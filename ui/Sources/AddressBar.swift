@@ -1,0 +1,134 @@
+import UIKit
+
+/// The capsule that shows where the page is and takes what the user types.
+final class AddressBar: UIView, UITextFieldDelegate {
+    var onSubmit: (String) -> Void = { _ in }
+    var onEdit: (String?) -> Void = { _ in }  // nil: editing ended
+    var onReload: () -> Void = {}
+    var onSwipe: (Int) -> Void = { _ in }
+
+    private let field = UITextField()
+    private let label = UILabel()
+    private let lock = UIImageView()
+    private let reload = UIButton(type: .system)
+    private let progress = UIView()
+    private var address = ""
+    private var fraction = 0.0
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        let glass = UIGlassEffect(style: .regular)
+        glass.isInteractive = true
+        let back = UIVisualEffectView(effect: glass)
+        back.cornerConfiguration = .capsule()
+        back.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        back.frame = bounds
+        addSubview(back)
+
+        field.delegate = self
+        field.placeholder = L("Search or enter address")
+        field.keyboardType = .webSearch
+        field.returnKeyType = .go
+        field.autocapitalizationType = .none
+        field.autocorrectionType = .no
+        field.spellCheckingType = .no
+        field.clearButtonMode = .whileEditing
+        field.font = .preferredFont(forTextStyle: .body)
+        field.adjustsFontForContentSizeCategory = true
+        field.addTarget(self, action: #selector(edited), for: .editingChanged)
+
+        label.font = .preferredFont(forTextStyle: .body)
+        label.adjustsFontForContentSizeCategory = true
+        label.textAlignment = .center
+        label.lineBreakMode = .byTruncatingHead
+        lock.preferredSymbolConfiguration = .init(textStyle: .caption1)
+        lock.tintColor = .secondaryLabel
+        lock.contentMode = .center
+        reload.addAction(UIAction { [weak self] _ in self?.onReload() }, for: .primaryActionTriggered)
+        progress.backgroundColor = .tintColor
+        progress.layer.cornerRadius = 1.25
+        for view in [field, label, lock, reload, progress] { back.contentView.addSubview(view) }
+
+        addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(beginEditing)))
+        for direction in [UISwipeGestureRecognizer.Direction.left, .right] {
+            let swipe = UISwipeGestureRecognizer(target: self, action: #selector(swiped))
+            swipe.direction = direction
+            addGestureRecognizer(swipe)
+        }
+        isAccessibilityElement = false
+        label.isAccessibilityElement = true
+        label.accessibilityTraits = .searchField
+        label.accessibilityHint = L("Search or enter address")
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var intrinsicContentSize: CGSize { CGSize(width: UIView.noIntrinsicMetric, height: 48) }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let box = bounds.insetBy(dx: 16, dy: 0)
+        field.frame = box
+        let width = min(label.intrinsicContentSize.width, box.width - 76)
+        label.frame = CGRect(x: bounds.midX - width / 2, y: 0, width: width, height: bounds.height)
+        lock.frame = CGRect(x: label.frame.minX - 20, y: 0, width: 16, height: bounds.height)
+        reload.frame = CGRect(x: bounds.maxX - 46, y: 0, width: 44, height: bounds.height)
+        progress.frame = CGRect(x: 20, y: bounds.height - 4, width: max(0, bounds.width - 40) * fraction, height: 2.5)
+    }
+
+    func show(_ tab: Tab?) {
+        address = tab?.address ?? ""
+        label.text = address.isEmpty ? L("Search or enter address") : tab?.host
+        label.textColor = address.isEmpty ? .placeholderText : .label
+        let icon = tab?.isPrivate == true ? "hand.raised.fill" : tab?.secure == true ? "lock.fill" : "exclamationmark.triangle"
+        lock.image = address.isEmpty && tab?.isPrivate != true ? nil : UIImage(systemName: icon)
+        let loading = tab?.loading == true
+        reload.setImage(UIImage(systemName: loading ? "xmark" : "arrow.clockwise", withConfiguration: UIImage.SymbolConfiguration(scale: .small)), for: .normal)
+        reload.accessibilityLabel = loading ? L("Stop") : L("Reload")
+        fraction = loading ? max(0.08, tab?.progress ?? 0) : 0
+        updateVisibility()
+        setNeedsLayout()
+        UIView.animate(withDuration: 0.25) { self.layoutIfNeeded() }
+    }
+
+    private func updateVisibility() {
+        let editing = field.isEditing
+        field.isHidden = !editing
+        label.isHidden = editing
+        lock.isHidden = editing
+        progress.isHidden = editing || fraction == 0
+        reload.isHidden = editing || address.isEmpty
+    }
+
+    @objc func beginEditing() {
+        guard !field.isEditing else { return }
+        field.text = address
+        field.isHidden = false
+        field.becomeFirstResponder()
+    }
+
+    func endEditing() { field.resignFirstResponder() }
+
+    @objc private func edited() { onEdit(field.text ?? "") }
+    @objc private func swiped(_ gesture: UISwipeGestureRecognizer) {
+        if !field.isEditing { onSwipe(gesture.direction == .left ? 1 : -1) }
+    }
+
+    func textFieldDidBeginEditing(_ textField: UITextField) {
+        updateVisibility()
+        DispatchQueue.main.async { textField.selectAll(nil) }
+        onEdit("")
+    }
+
+    func textFieldDidEndEditing(_ textField: UITextField) {
+        updateVisibility()
+        onEdit(nil)
+    }
+
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        let text = textField.text ?? ""
+        textField.resignFirstResponder()
+        if !text.trimmingCharacters(in: .whitespaces).isEmpty { onSubmit(text) }
+        return true
+    }
+}

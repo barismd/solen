@@ -1,0 +1,355 @@
+import SwiftUI
+import UIKit
+
+/// iPhone: the page with a floating bar below. iPad: tabs and bar above the page.
+final class BrowserController: UIViewController {
+    private let model: Model
+    private let pageArea = UIView()
+    private let bar = UIView()
+    private let addressBar = AddressBar()
+    private let backButton = UIButton(configuration: .glass())
+    private let forwardButton = UIButton(configuration: .glass())
+    private let tabsButton = UIButton(configuration: .glass())
+    private let menuButton = UIButton(configuration: .glass())
+    private let row = UIStackView()
+    private lazy var strip = UIHostingController(rootView: TabStrip(model: model))
+    private lazy var startPage = UIHostingController(rootView: StartPage(model: model, open: { [weak self] in self?.submit($0) }))
+    private lazy var suggestions = UIHostingController(rootView: Suggestions(pages: [], open: { [weak self] in self?.submit($0) }))
+    private var findBar: FindBar?
+    private weak var shownPage: UIView?
+    private var fullscreen = false
+    private var keyboard: CGFloat = 0
+
+    init(model: Model) {
+        self.model = model
+        super.init(nibName: nil, bundle: nil)
+        model.onChange = { [weak self] in self?.update() }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private var isWide: Bool { traitCollection.horizontalSizeClass == .regular && view.bounds.width >= 600 }
+    private var isLow: Bool { traitCollection.verticalSizeClass == .compact }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        view.addSubview(pageArea)
+        for child in [startPage, suggestions, strip] as [UIViewController] {
+            addChild(child)
+            view.addSubview(child.view)
+            child.didMove(toParent: self)
+        }
+        strip.view.backgroundColor = .clear
+        strip.safeAreaRegions = []
+        suggestions.view.isHidden = true
+        view.addSubview(bar)
+        bar.addSubview(row)
+        row.spacing = 8
+        row.alignment = .center
+        for item in [backButton, forwardButton, addressBar, tabsButton, menuButton] { row.addArrangedSubview(item) }
+
+        func set(_ button: UIButton, _ symbol: String, _ name: String, _ action: @escaping () -> Void) {
+            button.configuration?.image = UIImage(systemName: symbol)
+            button.configuration?.cornerStyle = .capsule
+            button.configuration?.baseForegroundColor = .label
+            button.accessibilityLabel = L(name)
+            button.addAction(UIAction { _ in action() }, for: .primaryActionTriggered)
+            button.widthAnchor.constraint(equalToConstant: 48).isActive = true
+            button.heightAnchor.constraint(equalToConstant: 48).isActive = true
+            button.setContentHuggingPriority(.required, for: .horizontal)
+        }
+        set(backButton, "chevron.backward", "Back") { [weak self] in self?.model.current?.page?.goBack() }
+        set(forwardButton, "chevron.forward", "Forward") { [weak self] in self?.model.current?.page?.goForward() }
+        set(tabsButton, "square.on.square", "Tabs") { [weak self] in self?.showTabs() }
+        set(menuButton, "ellipsis", "Menu") {}
+        menuButton.showsMenuAsPrimaryAction = true
+        menuButton.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in done(self?.menuItems() ?? []) }])
+
+        addressBar.onSubmit = { [weak self] in self?.submit($0) }
+        addressBar.onEdit = { [weak self] in self?.edited($0) }
+        addressBar.onReload = { [weak self] in
+            guard let tab = self?.model.current else { return }
+            if tab.loading { tab.page?.stop() } else { tab.page?.reload() }
+        }
+        addressBar.onSwipe = { [weak self] in self?.step($0) }
+
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(keyboardChanged), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+        center.addObserver(self, selector: #selector(memoryLow), name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        registerForTraitChanges([UITraitHorizontalSizeClass.self, UITraitVerticalSizeClass.self]) { (self: Self, _) in self.view.setNeedsLayout() }
+        update()
+    }
+
+    @objc private func memoryLow() { model.unload(keeping: 0) }
+
+    @objc private func keyboardChanged(_ note: Notification) {
+        guard let end = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+        keyboard = max(0, view.bounds.maxY - view.convert(end, from: nil).minY)
+        UIView.animate(withDuration: 0.25) { self.view.setNeedsLayout(); self.view.layoutIfNeeded() }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let safe = view.bounds.inset(by: view.safeAreaInsets)
+        let editing = !suggestions.view.isHidden || findBar != nil
+        backButton.isHidden = !isWide && !isLow && editing
+        forwardButton.isHidden = !(isWide || isLow)
+        tabsButton.isHidden = findBar != nil
+        strip.view.isHidden = !isWide || fullscreen
+        bar.isHidden = fullscreen
+        if fullscreen {
+            pageArea.frame = view.bounds
+        } else if isWide {
+            strip.view.frame = CGRect(x: safe.minX, y: safe.minY, width: safe.width, height: 40)
+            bar.frame = CGRect(x: safe.minX, y: safe.minY + 40, width: safe.width, height: 60)
+            pageArea.frame = CGRect(x: safe.minX, y: bar.frame.maxY, width: safe.width, height: safe.maxY - bar.frame.maxY)
+        } else {
+            let bottom = editing && keyboard > 0 ? view.bounds.maxY - keyboard : max(safe.maxY, view.bounds.maxY - 20)
+            bar.frame = CGRect(x: safe.minX, y: bottom - 60, width: safe.width, height: 60)
+            pageArea.frame = CGRect(x: safe.minX, y: safe.minY, width: safe.width, height: max(safe.maxY, view.bounds.maxY - 20) - 60 - safe.minY)
+        }
+        row.frame = bar.bounds.insetBy(dx: 12, dy: 6)
+        shownPage?.frame = pageArea.bounds
+        startPage.view.frame = pageArea.frame
+        suggestions.view.frame = isWide
+            ? CGRect(x: safe.minX + 80, y: bar.frame.maxY, width: safe.width - 160, height: min(360, pageArea.frame.height))
+            : CGRect(x: 0, y: 0, width: view.bounds.width, height: bar.frame.minY)
+        findBar?.frame = addressBar.convert(addressBar.bounds, to: bar)
+    }
+
+    private func update() {
+        guard isViewLoaded, let tab = model.current else { return }
+        if shownPage !== tab.page?.view {
+            shownPage?.removeFromSuperview()
+            if let page = tab.page?.view {
+                page.frame = pageArea.bounds
+                pageArea.addSubview(page)
+                shownPage = page
+            }
+            endFind()
+        }
+        startPage.view.isHidden = !tab.address.isEmpty
+        backButton.isEnabled = tab.canGoBack
+        forwardButton.isEnabled = tab.canGoForward
+        addressBar.show(tab)
+        overrideUserInterfaceStyle = tab.isPrivate ? .dark : .unspecified
+        if tab.crashed, presentedViewController == nil { showNote(L("This page stopped. Reload to continue.")) }
+    }
+
+    // MARK: Full screen
+
+    func setFullscreen(_ on: Bool, for page: any SolenTab) {
+        guard page === model.current?.page || !on else { return }
+        fullscreen = on
+        view.backgroundColor = on ? .black : .systemBackground
+        setNeedsStatusBarAppearanceUpdate()
+        setNeedsUpdateOfHomeIndicatorAutoHidden()
+        startPage.view.isHidden = on || model.current?.address.isEmpty == false
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
+    }
+
+    override var prefersStatusBarHidden: Bool { fullscreen }
+    override var prefersHomeIndicatorAutoHidden: Bool { fullscreen }
+
+    // MARK: Actions
+
+    private func submit(_ text: String) {
+        addressBar.endEditing()
+        guard let tab = model.current else { return }
+        model.load(text, in: tab)
+    }
+
+    private func edited(_ text: String?) {
+        suggestions.view.isHidden = text == nil || (isWide && text == "")
+        suggestions.rootView.pages = model.suggestions(for: text ?? "")
+        view.setNeedsLayout()
+        UIView.animate(withDuration: 0.2) { self.view.layoutIfNeeded() }
+    }
+
+    private func step(_ by: Int) {
+        guard let current = model.current, let index = model.tabs.firstIndex(where: { $0 === current }) else { return }
+        if model.tabs.indices.contains(index + by) { model.select(model.tabs[index + by]) } else if by > 0, !current.address.isEmpty { model.open("") }
+    }
+
+    private func showTabs() {
+        let show = { [self] in
+            let grid = UIHostingController(rootView: TabGrid(model: model, close: { [weak self] in self?.dismiss(animated: true) }))
+            grid.modalPresentationStyle = .fullScreen
+            grid.modalTransitionStyle = .crossDissolve
+            present(grid, animated: true)
+        }
+        guard let tab = model.current, let page = tab.page, !tab.address.isEmpty else { return show() }
+        page.snapshot(withWidth: 260) { image in
+            if let image { tab.picture = image }
+            show()
+        }
+    }
+
+    private func showPanel(_ panel: Panel) {
+        let view = PanelView(model: model, panel: panel, open: { [weak self] address in
+            self?.dismiss(animated: true)
+            self?.submit(address)
+        })
+        present(UIHostingController(rootView: view), animated: true)
+    }
+
+    private func menuItems() -> [UIMenuElement] {
+        guard let tab = model.current else { return [] }
+        func item(_ name: String, _ symbol: String, on: Bool = false, _ action: @escaping () -> Void) -> UIAction {
+            UIAction(title: L(name), image: UIImage(systemName: symbol), state: on ? .on : .off) { _ in action() }
+        }
+        var page: [UIMenuElement] = []
+        if !tab.address.isEmpty {
+            let marked = model.isBookmarked(tab.address)
+            page = [
+                item("Share", "square.and.arrow.up") { [weak self] in self?.share() },
+                item(marked ? "Remove Bookmark" : "Add Bookmark", marked ? "bookmark.slash" : "bookmark") { [model] in model.toggleBookmark(tab) },
+                item("Find on Page", "magnifyingglass") { [weak self] in self?.beginFind() },
+                item("Desktop Site", "desktopcomputer", on: tab.page?.desktopSite == true) { tab.page?.desktopSite.toggle() },
+            ]
+            if tab.playing { page.insert(item("Picture in Picture", "pip.enter") { tab.page?.enterPictureInPicture() }, at: 0) }
+        }
+        return [
+            UIMenu(options: .displayInline, children: [
+                item("New Tab", "plus") { [model] in model.open("") },
+                item("New Private Tab", "hand.raised") { [model] in model.open("", isPrivate: true) },
+            ]),
+            UIMenu(options: .displayInline, children: page),
+            UIMenu(options: .displayInline, children: [
+                item("Bookmarks", "book") { [weak self] in self?.showPanel(.bookmarks) },
+                item("History", "clock") { [weak self] in self?.showPanel(.history) },
+                item("Downloads", "arrow.down.circle") { [weak self] in self?.showPanel(.downloads) },
+                item("Settings", "gearshape") { [weak self] in self?.showPanel(.settings) },
+            ]),
+        ]
+    }
+
+    private func share() {
+        guard let url = URL(string: model.current?.address ?? "") else { return }
+        let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        sheet.popoverPresentationController?.sourceView = menuButton
+        present(sheet, animated: true)
+    }
+
+    func showNote(_ text: String) {
+        let label = UILabel()
+        label.text = text
+        label.font = .preferredFont(forTextStyle: .subheadline)
+        label.numberOfLines = 2
+        label.textAlignment = .center
+        let glass = UIVisualEffectView(effect: UIGlassEffect(style: .regular))
+        glass.cornerConfiguration = .capsule()
+        let size = label.sizeThatFits(CGSize(width: view.bounds.width - 88, height: 80))
+        glass.frame = CGRect(x: view.bounds.midX - size.width / 2 - 20, y: isWide ? bar.frame.maxY + 12 : bar.frame.minY - size.height - 32, width: size.width + 40, height: size.height + 20)
+        label.frame = CGRect(x: 20, y: 10, width: size.width, height: size.height)
+        glass.contentView.addSubview(label)
+        view.addSubview(glass)
+        UIAccessibility.post(notification: .announcement, argument: text)
+        UIView.animate(withDuration: 0.4, delay: 3, options: .allowUserInteraction) { glass.alpha = 0 } completion: { _ in glass.removeFromSuperview() }
+    }
+
+    // MARK: Find on page
+
+    private func beginFind() {
+        guard findBar == nil else { return }
+        let find = FindBar { [weak self] text, forward, next in self?.model.current?.page?.find(text, forward: forward, next: next) }
+        find.onDone = { [weak self] in self?.endFind() }
+        findBar = find
+        addressBar.isUserInteractionEnabled = false
+        addressBar.alpha = 0
+        bar.addSubview(find)
+        view.setNeedsLayout()
+        find.becomeFirstResponder()
+    }
+
+    private func endFind() {
+        guard let find = findBar else { return }
+        findBar = nil
+        model.current?.page?.find("", forward: true, next: false)
+        find.endEditing(true)
+        find.removeFromSuperview()
+        addressBar.isUserInteractionEnabled = true
+        addressBar.alpha = 1
+        view.setNeedsLayout()
+    }
+
+    // MARK: Keyboard
+
+    override var canBecomeFirstResponder: Bool { true }
+
+    override var keyCommands: [UIKeyCommand]? {
+        func key(_ input: String, _ flags: UIKeyModifierFlags, _ name: String, _ action: Selector) -> UIKeyCommand {
+            let command = UIKeyCommand(title: L(name), action: action, input: input, modifierFlags: flags)
+            command.wantsPriorityOverSystemBehavior = true
+            return command
+        }
+        return [
+            key("t", .command, "New Tab", #selector(keyNewTab)),
+            key("n", [.command, .shift], "New Private Tab", #selector(keyNewPrivateTab)),
+            key("w", .command, "Close Tab", #selector(keyClose)),
+            key("l", .command, "Search or enter address", #selector(keyAddress)),
+            key("r", .command, "Reload", #selector(keyReload)),
+            key("f", .command, "Find on Page", #selector(keyFind)),
+            key("[", .command, "Back", #selector(keyBack)),
+            key("]", .command, "Forward", #selector(keyForward)),
+            key("\t", .control, "Next Tab", #selector(keyNext)),
+            key("\t", [.control, .shift], "Previous Tab", #selector(keyPrevious)),
+        ]
+    }
+
+    @objc private func keyNewTab() { model.open(""); addressBar.beginEditing() }
+    @objc private func keyNewPrivateTab() { model.open("", isPrivate: true); addressBar.beginEditing() }
+    @objc private func keyClose() { if let tab = model.current { model.close(tab) } }
+    @objc private func keyAddress() { addressBar.beginEditing() }
+    @objc private func keyReload() { model.current?.page?.reload() }
+    @objc private func keyFind() { if model.current?.address.isEmpty == false { beginFind() } }
+    @objc private func keyBack() { model.current?.page?.goBack() }
+    @objc private func keyForward() { model.current?.page?.goForward() }
+    @objc private func keyNext() { step(1) }
+    @objc private func keyPrevious() { step(-1) }
+}
+
+final class FindBar: UIView, UITextFieldDelegate {
+    private let field = UITextField()
+    private let search: (String, Bool, Bool) -> Void
+    var onDone: () -> Void = {}
+
+    init(search: @escaping (String, Bool, Bool) -> Void) {
+        self.search = search
+        super.init(frame: .zero)
+        let glass = UIVisualEffectView(effect: UIGlassEffect(style: .regular))
+        glass.cornerConfiguration = .capsule()
+        glass.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(glass)
+        field.placeholder = L("Find on Page")
+        field.autocapitalizationType = .none
+        field.autocorrectionType = .no
+        field.returnKeyType = .search
+        field.delegate = self
+        field.addAction(UIAction { [weak self] _ in self?.run(forward: true, next: false) }, for: .editingChanged)
+        func button(_ symbol: String, _ name: String, _ action: @escaping () -> Void) -> UIButton {
+            let button = UIButton(type: .system, primaryAction: UIAction(image: UIImage(systemName: symbol)) { _ in action() })
+            button.accessibilityLabel = L(name)
+            button.widthAnchor.constraint(equalToConstant: 40).isActive = true
+            return button
+        }
+        let stack = UIStackView(arrangedSubviews: [
+            field,
+            button("chevron.up", "Previous") { [weak self] in self?.run(forward: false, next: true) },
+            button("chevron.down", "Next") { [weak self] in self?.run(forward: true, next: true) },
+            button("xmark", "Done") { [weak self] in self?.onDone() },
+        ])
+        stack.isLayoutMarginsRelativeArrangement = true
+        stack.directionalLayoutMargins = .init(top: 0, leading: 16, bottom: 0, trailing: 6)
+        stack.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        glass.contentView.addSubview(stack)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+    private func run(forward: Bool, next: Bool) { search(field.text ?? "", forward, next) }
+    override var canBecomeFirstResponder: Bool { true }
+    override func becomeFirstResponder() -> Bool { field.becomeFirstResponder() }
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool { run(forward: true, next: true); return false }
+}

@@ -1,0 +1,277 @@
+import SwiftUI
+import UIKit
+
+struct Page: Codable, Identifiable, Hashable {
+    var id = UUID()
+    var title: String
+    var address: String
+    var date = Date()
+}
+
+enum SearchEngine: String, CaseIterable, Identifiable {
+    case google = "Google", duckduckgo = "DuckDuckGo", bing = "Bing", yandex = "Yandex", brave = "Brave"
+    var id: String { rawValue }
+    var prefix: String {
+        switch self {
+        case .google: "https://www.google.com/search?q="
+        case .duckduckgo: "https://duckduckgo.com/?q="
+        case .bing: "https://www.bing.com/search?q="
+        case .yandex: "https://yandex.com/search/?text="
+        case .brave: "https://search.brave.com/search?q="
+        }
+    }
+}
+
+/// One tab of the interface. A restored tab gets its engine page only when it is first shown.
+final class Tab: ObservableObject, Identifiable {
+    let id = UUID()
+    let isPrivate: Bool
+    fileprivate(set) var page: (any SolenTab)?
+    @Published fileprivate(set) var title: String
+    @Published fileprivate(set) var address: String
+    @Published fileprivate(set) var icon: UIImage?
+    @Published fileprivate(set) var loading = false
+    @Published fileprivate(set) var progress = 0.0
+    @Published fileprivate(set) var canGoBack = false
+    @Published fileprivate(set) var canGoForward = false
+    @Published fileprivate(set) var secure = false
+    @Published fileprivate(set) var playing = false
+    @Published fileprivate(set) var crashed = false
+    @Published var picture: UIImage?
+    fileprivate var lastShown = Date.distantPast
+
+    init(title: String = "", address: String = "", isPrivate: Bool = false, page: (any SolenTab)? = nil) {
+        self.title = title
+        self.address = address
+        self.isPrivate = isPrivate
+        self.page = page
+    }
+
+    var name: String { !title.isEmpty ? title : address.isEmpty ? L("New Tab") : host }
+    var host: String {
+        guard let host = URL(string: address)?.host() else { return address }
+        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
+
+    fileprivate func update() {
+        guard let page else { return }
+        func set<T: Equatable>(_ path: ReferenceWritableKeyPath<Tab, T>, _ value: T) {
+            if self[keyPath: path] != value { self[keyPath: path] = value }
+        }
+        set(\.title, page.address.isEmpty ? "" : page.title)
+        set(\.address, page.address)
+        set(\.icon, page.icon)
+        set(\.loading, page.loading)
+        set(\.progress, page.progress)
+        set(\.canGoBack, page.canGoBack)
+        set(\.canGoForward, page.canGoForward)
+        set(\.secure, page.secure)
+        set(\.playing, page.playing)
+        set(\.crashed, page.crashed)
+    }
+}
+
+final class Model: ObservableObject {
+    let engine: any SolenEngine
+    @Published private(set) var tabs: [Tab] = []
+    @Published private(set) var current: Tab?
+    @Published private(set) var bookmarks: [Page]
+    @Published private(set) var history: [Page]
+    /// The current tab or its state changed.
+    var onChange: () -> Void = {}
+
+    private let folder = URL.applicationSupportDirectory.appending(path: "SolenUI")
+    private var saving = false
+
+    init(engine: any SolenEngine) {
+        self.engine = engine
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        bookmarks = Self.read(folder.appending(path: "bookmarks.json"))
+        history = Self.read(folder.appending(path: "history.json"))
+    }
+
+    private static func read(_ url: URL) -> [Page] {
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        return (try? JSONDecoder().decode([Page].self, from: data)) ?? []
+    }
+
+    /// Several changes in a row are written once.
+    private func save() {
+        guard !saving else { return }
+        saving = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [self] in
+            saving = false
+            let open = tabs.filter { !$0.isPrivate && !$0.address.isEmpty }
+            let session = open.map { Page(title: $0.title, address: $0.address) }
+            UserDefaults.standard.set(open.firstIndex { $0 === current } ?? 0, forKey: "currentTab")
+            let files = [("bookmarks", bookmarks), ("history", history), ("session", session)]
+            let folder = folder
+            DispatchQueue.global(qos: .utility).async {
+                for (name, pages) in files {
+                    try? JSONEncoder().encode(pages).write(to: folder.appending(path: name + ".json"), options: .atomic)
+                }
+            }
+        }
+    }
+
+    // MARK: Tabs
+
+    func restore() {
+        tabs = Self.read(folder.appending(path: "session.json")).map { Tab(title: $0.title, address: $0.address) }
+        let index = UserDefaults.standard.integer(forKey: "currentTab")
+        if !tabs.isEmpty { select(tabs[min(max(index, 0), tabs.count - 1)]) }
+    }
+
+    func open(_ address: String, isPrivate: Bool = false) {
+        // An unused tab is taken before a new one is made.
+        if let current, current.address.isEmpty, current.isPrivate == isPrivate, !address.isEmpty {
+            load(address, in: current)
+            return
+        }
+        let tab = Tab(address: address, isPrivate: isPrivate)
+        tabs.append(tab)
+        select(tab)
+    }
+
+    func adopt(_ page: any SolenTab, after opener: any SolenTab) {
+        let tab = Tab(isPrivate: page.isPrivate, page: page)
+        let index = tabs.firstIndex { $0.page === opener }.map { $0 + 1 } ?? tabs.count
+        tabs.insert(tab, at: index)
+        tab.update()
+        select(tab)
+    }
+
+    func select(_ tab: Tab) {
+        if tab !== current { current?.page?.setShown(false) }
+        if tab.page == nil { tab.page = engine.openTab(tab.address.isEmpty ? "about:blank" : tab.address, private: tab.isPrivate) }
+        current = tab
+        tab.lastShown = .now
+        tab.page?.setShown(true)
+        unload(keeping: 6)
+        onChange()
+        save()
+    }
+
+    /// Frees the pages of tabs that were not used for the longest time; they load again when shown.
+    func unload(keeping count: Int) {
+        let live = tabs.filter { $0.page != nil && $0 !== current }.sorted { $0.lastShown > $1.lastShown }
+        for tab in live.dropFirst(count) where !tab.playing && !tab.isPrivate && !tab.address.isEmpty {
+            let page = tab.page
+            tab.page = nil
+            page?.close()
+        }
+    }
+
+    func close(_ tab: Tab) {
+        guard let index = tabs.firstIndex(where: { $0 === tab }) else { return }
+        tabs.remove(at: index)
+        if tab === current {
+            current = nil
+            if tabs.isEmpty { open("") } else { select(tabs[min(index, tabs.count - 1)]) }
+        }
+        let page = tab.page
+        tab.page = nil
+        page?.close()
+        save()
+    }
+
+    func closeAll() {
+        let old = tabs
+        tabs = []
+        current?.page?.setShown(false)
+        current = nil
+        open("")
+        for tab in old {
+            let page = tab.page
+            tab.page = nil
+            page?.close()
+        }
+        save()
+    }
+
+    /// The page closed itself.
+    func closed(_ page: any SolenTab) {
+        if let tab = tabs.first(where: { $0.page === page }) {
+            tab.page = nil
+            close(tab)
+        }
+    }
+
+    func changed(_ page: any SolenTab) {
+        guard let tab = tabs.first(where: { $0.page === page }) else { return }
+        let before = tab.address
+        let wasLoading = tab.loading
+        tab.update()
+        if !tab.isPrivate, !tab.address.isEmpty, tab.address != before || (wasLoading && !tab.loading) { record(tab) }
+        if tab === current { onChange() }
+        if tab.address != before { save() }
+    }
+
+    func load(_ text: String, in tab: Tab) {
+        tab.page?.load(address(for: text))
+        tab.page?.focus()
+    }
+
+    // MARK: Addresses
+
+    var searchEngine: SearchEngine {
+        get { SearchEngine(rawValue: UserDefaults.standard.string(forKey: "searchEngine") ?? "") ?? .google }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "searchEngine") }
+    }
+
+    func address(for text: String) -> String {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.contains("://") || text.hasPrefix("about:") || text.hasPrefix("data:") { return text }
+        let host = text.prefix { !"/?#".contains($0) }
+        let name = host.split(separator: ":").first ?? ""
+        if !text.contains(" "), name == "localhost" || (name.contains(".") && !name.hasSuffix(".") && !name.hasPrefix(".")) {
+            let isAddress = name.allSatisfy { $0.isNumber || $0 == "." }
+            return (isAddress || name == "localhost" ? "http://" : "https://") + text
+        }
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return searchEngine.prefix + (text.addingPercentEncoding(withAllowedCharacters: allowed) ?? text)
+    }
+
+    func suggestions(for text: String) -> [Page] {
+        guard !text.isEmpty else { return [] }
+        var seen = Set<String>()
+        return (bookmarks + history).lazy
+            .filter { $0.title.localizedCaseInsensitiveContains(text) || $0.address.localizedCaseInsensitiveContains(text) }
+            .filter { seen.insert($0.address).inserted }
+            .prefix(6).map { $0 }
+    }
+
+    // MARK: Bookmarks and history
+
+    func isBookmarked(_ address: String) -> Bool { bookmarks.contains { $0.address == address } }
+
+    func toggleBookmark(_ tab: Tab) {
+        if isBookmarked(tab.address) {
+            bookmarks.removeAll { $0.address == tab.address }
+        } else {
+            bookmarks.append(Page(title: tab.name, address: tab.address))
+        }
+        save()
+    }
+
+    func removeBookmarks(at offsets: IndexSet) { bookmarks.remove(atOffsets: offsets); save() }
+    func moveBookmarks(from: IndexSet, to: Int) { bookmarks.move(fromOffsets: from, toOffset: to); save() }
+    func removeHistory(_ page: Page) { history.removeAll { $0.id == page.id }; save() }
+
+    private func record(_ tab: Tab) {
+        if history.first?.address == tab.address {
+            history[0].title = tab.name
+        } else {
+            history.insert(Page(title: tab.name, address: tab.address), at: 0)
+            if history.count > 5000 { history.removeLast(history.count - 5000) }
+        }
+        save()
+    }
+
+    func clearEverything(_ done: @escaping () -> Void) {
+        history = []
+        save()
+        engine.clearBrowsingData(done)
+    }
+}

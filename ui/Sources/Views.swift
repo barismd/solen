@@ -1,0 +1,276 @@
+import SwiftUI
+
+struct Icon: View {
+    let image: UIImage?
+    let name: String
+    var size: CGFloat = 24
+    var body: some View {
+        if let image {
+            Image(uiImage: image).resizable().scaledToFit().frame(width: size, height: size).clipShape(.rect(cornerRadius: size / 4))
+        } else {
+            Text(name.first.map { String($0).uppercased() } ?? "•")
+                .font(.system(size: size * 0.55, weight: .semibold, design: .rounded))
+                .frame(width: size, height: size)
+                .background(.tint.opacity(0.18), in: .rect(cornerRadius: size / 4))
+        }
+    }
+}
+
+// MARK: Start page
+
+struct StartPage: View {
+    @ObservedObject var model: Model
+    let open: (String) -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 28) {
+                if model.current?.isPrivate == true {
+                    Label(L("Private tab: history and cookies are not kept."), systemImage: "hand.raised.fill").foregroundStyle(.secondary)
+                }
+                section(L("Bookmarks"), Array(model.bookmarks.prefix(12)))
+                if model.current?.isPrivate != true { section(L("Recent"), recent) }
+            }
+            .padding(24)
+            .frame(maxWidth: 820)
+            .frame(maxWidth: .infinity)
+        }
+        .background(Color(.systemBackground))
+    }
+
+    private var recent: [Page] {
+        var hosts = Set<String>()
+        return Array(model.history.lazy.filter { hosts.insert(URL(string: $0.address)?.host() ?? $0.address).inserted }.prefix(8))
+    }
+
+    @ViewBuilder private func section(_ title: String, _ pages: [Page]) -> some View {
+        if !pages.isEmpty {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(title).font(.title2.bold())
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 14, alignment: .top)], spacing: 18) {
+                    ForEach(pages) { page in
+                        Button { open(page.address) } label: {
+                            VStack(spacing: 7) {
+                                Icon(image: nil, name: page.title, size: 56)
+                                Text(page.title).font(.caption).lineLimit(2).multilineTextAlignment(.center).foregroundStyle(.primary)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: Suggestions
+
+struct Suggestions: View {
+    var pages: [Page]
+    let open: (String) -> Void
+    var body: some View {
+        List(pages) { page in
+            Button { open(page.address) } label: { PageRow(page: page) }
+        }
+        .listStyle(.plain)
+        .background(.background)
+    }
+}
+
+struct PageRow: View {
+    let page: Page
+    var body: some View {
+        HStack(spacing: 12) {
+            Icon(image: nil, name: page.title, size: 30)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(page.title).lineLimit(1).foregroundStyle(.primary)
+                Text(page.address).font(.caption).lineLimit(1).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+// MARK: Tabs
+
+struct TabStrip: View {
+    @ObservedObject var model: Model
+    var body: some View {
+        HStack(spacing: 4) {
+            ScrollViewReader { reader in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(model.tabs) { tab in StripItem(model: model, tab: tab).id(tab.id) }
+                    }
+                    .padding(.horizontal, 12)
+                }
+                .onChange(of: model.current?.id) { _, id in withAnimation { reader.scrollTo(id) } }
+            }
+            Button(L("New Tab"), systemImage: "plus") { model.open("") }
+                .labelStyle(.iconOnly).frame(width: 44, height: 40)
+        }
+    }
+}
+
+private struct StripItem: View {
+    let model: Model
+    @ObservedObject var tab: Tab
+    var body: some View {
+        let selected = model.current === tab
+        HStack(spacing: 8) {
+            Icon(image: tab.icon, name: tab.name, size: 18)
+            Text(tab.name).font(.footnote).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+            if tab.playing { Image(systemName: "speaker.wave.2.fill").font(.caption2) }
+            Button(L("Close Tab"), systemImage: "xmark") { model.close(tab) }.labelStyle(.iconOnly).font(.caption2)
+        }
+        .padding(.horizontal, 10)
+        .frame(width: 190, height: 34)
+        .background(selected ? AnyShapeStyle(.tint.opacity(0.18)) : AnyShapeStyle(.quaternary.opacity(0.5)), in: .capsule)
+        .contentShape(.capsule)
+        .onTapGesture { model.select(tab) }
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+    }
+}
+
+struct TabGrid: View {
+    @ObservedObject var model: Model
+    let close: () -> Void
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 158, maximum: 260), spacing: 16)], spacing: 16) {
+                    ForEach(model.tabs) { tab in
+                        TabCard(model: model, tab: tab) { model.select(tab); close() }
+                    }
+                }
+                .padding(16)
+                .animation(.snappy, value: model.tabs.map(\.id))
+            }
+            .navigationTitle(L("Tabs"))
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(L("Close All"), role: .destructive) { model.closeAll(); close() }
+                }
+                ToolbarItem(placement: .topBarTrailing) { Button(L("Done"), action: close) }
+                ToolbarItemGroup(placement: .bottomBar) {
+                    Button(L("New Private Tab"), systemImage: "hand.raised") { model.open("", isPrivate: true); close() }
+                    Spacer()
+                    Button(L("New Tab"), systemImage: "plus") { model.open(""); close() }
+                }
+            }
+        }
+    }
+}
+
+private struct TabCard: View {
+    let model: Model
+    @ObservedObject var tab: Tab
+    let select: () -> Void
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Icon(image: tab.icon, name: tab.name, size: 20)
+                Text(tab.name).font(.footnote.weight(.medium)).lineLimit(1)
+                Spacer(minLength: 0)
+                Button(L("Close Tab"), systemImage: "xmark") { model.close(tab) }
+                    .labelStyle(.iconOnly).font(.footnote).foregroundStyle(.secondary).frame(width: 32, height: 32)
+            }
+            .padding(.leading, 10)
+            .frame(height: 38)
+            Color(.secondarySystemBackground)
+                .aspectRatio(0.8, contentMode: .fit)
+                .overlay(alignment: .top) {
+                    if let picture = tab.picture { Image(uiImage: picture).resizable().scaledToFill() }
+                }
+                .clipped()
+        }
+        .background(.background.secondary)
+        .clipShape(.rect(cornerRadius: 16))
+        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(model.current === tab ? AnyShapeStyle(.tint) : AnyShapeStyle(.separator), lineWidth: model.current === tab ? 3 : 1) }
+        .contentShape(.rect(cornerRadius: 16))
+        .onTapGesture(perform: select)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+// MARK: Panels
+
+enum Panel { case bookmarks, history, downloads, settings }
+
+struct PanelView: View {
+    @ObservedObject var model: Model
+    let panel: Panel
+    let open: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var search = ""
+    @State private var files: [URL] = []
+    @State private var confirming = false
+
+    var body: some View {
+        NavigationStack {
+            content
+                .toolbar { ToolbarItem(placement: .topBarTrailing) { Button(L("Done")) { dismiss() } } }
+                .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        switch panel {
+        case .bookmarks:
+            List {
+                ForEach(model.bookmarks) { row($0) }.onDelete(perform: model.removeBookmarks).onMove(perform: model.moveBookmarks)
+            }
+            .overlay { if model.bookmarks.isEmpty { ContentUnavailableView(L("No bookmarks yet"), systemImage: "bookmark") } }
+            .toolbar { ToolbarItem(placement: .topBarLeading) { EditButton() } }
+            .navigationTitle(L("Bookmarks"))
+        case .history:
+            List(found) { page in
+                row(page).swipeActions { Button(L("Delete"), role: .destructive) { model.removeHistory(page) } }
+            }
+            .searchable(text: $search)
+            .overlay { if found.isEmpty { ContentUnavailableView(L("Nothing here"), systemImage: "clock") } }
+            .navigationTitle(L("History"))
+        case .downloads:
+            List {
+                ForEach(files, id: \.self) { file in
+                    ShareLink(item: file) { Label(file.lastPathComponent, systemImage: "doc") }
+                }
+                .onDelete { offsets in
+                    for index in offsets { try? FileManager.default.removeItem(at: files[index]) }
+                    readFiles()
+                }
+            }
+            .overlay { if files.isEmpty { ContentUnavailableView(L("No downloads"), systemImage: "arrow.down.circle") } }
+            .onAppear(perform: readFiles)
+            .navigationTitle(L("Downloads"))
+        case .settings:
+            Form {
+                Picker(L("Search Engine"), selection: Binding(get: { model.searchEngine }, set: { model.searchEngine = $0; model.objectWillChange.send() })) {
+                    ForEach(SearchEngine.allCases) { Text($0.rawValue).tag($0) }
+                }
+                Section {
+                    Button(L("Clear History and Website Data"), role: .destructive) { confirming = true }
+                        .confirmationDialog(L("This removes history, cookies and stored data, and signs you out of websites."), isPresented: $confirming, titleVisibility: .visible) {
+                            Button(L("Clear"), role: .destructive) { model.clearEverything { dismiss() } }
+                        }
+                }
+                Section { LabeledContent("Chromium", value: model.engine.engineVersion) }
+            }
+            .navigationTitle(L("Settings"))
+        }
+    }
+
+    private var found: [Page] {
+        let all = search.isEmpty ? model.history : model.history.filter { $0.title.localizedCaseInsensitiveContains(search) || $0.address.localizedCaseInsensitiveContains(search) }
+        return Array(all.prefix(500))
+    }
+
+    private func row(_ page: Page) -> some View {
+        Button { open(page.address) } label: { PageRow(page: page) }
+    }
+
+    private func readFiles() {
+        let folder = URL.documentsDirectory.appending(path: "Downloads")
+        files = ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []).filter { $0.pathExtension != "crdownload" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+}

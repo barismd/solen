@@ -1,0 +1,230 @@
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm b/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
+index 122735282a..633fd29af9 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
+@@ -145,7 +145,9 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ }
+ 
+ - (void)layoutSubviews {
+-  CHECK(_view);
++  if (!_view) {
++    return;
++  }
+   [super layoutSubviews];
+   _view->UpdateScreenInfo();
+ 
+@@ -270,9 +272,8 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ }
+ 
+ - (BOOL)becomeFirstResponder {
+-  CHECK(_view);
+   BOOL result = [super becomeFirstResponder];
+-  if (result || _view->CanBecomeFirstResponderForTesting()) {
++  if (_view && (result || _view->CanBecomeFirstResponderForTesting())) {
+     _view->OnFirstResponderChanged();
+   }
+   return result;
+@@ -287,7 +288,9 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ }
+ 
+ - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+-  CHECK(_view);
++  if (!_view) {
++    return;
++  }
+   // Workaround for focus corner cases, like Android's Action::DOWN in
+   // RenderWidgetHostViewAndroid::OnTouchEvent.
+   if (!self.isFirstResponder) {
+@@ -307,7 +310,9 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ }
+ 
+ - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+-  CHECK(_view);
++  if (!_view) {
++    return;
++  }
+   for (UITouch* touch in touches) {
+     _view->OnTouchEvent(input::WebTouchEventBuilder::Build(
+         blink::WebInputEvent::Type::kTouchEnd, touch, event, self,
+@@ -319,7 +324,9 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ }
+ 
+ - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+-  CHECK(_view);
++  if (!_view) {
++    return;
++  }
+   for (UITouch* touch in touches) {
+     _view->OnTouchEvent(input::WebTouchEventBuilder::Build(
+         blink::WebInputEvent::Type::kTouchMove, touch, event, self,
+@@ -328,7 +335,9 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ }
+ 
+ - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+-  CHECK(_view);
++  if (!_view) {
++    return;
++  }
+   for (UITouch* touch in touches) {
+     _view->OnTouchEvent(input::WebTouchEventBuilder::Build(
+         blink::WebInputEvent::Type::kTouchCancel, touch, event, self,
+@@ -341,7 +350,9 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+                       ofObject:(id)object
+                         change:(NSDictionary*)change
+                        context:(void*)context {
+-  CHECK(_view);
++  if (!_view) {
++    return;
++  }
+   if (context == kObservingContext) {
+     _view->ContentInsetChanged();
+   } else {
+@@ -368,7 +379,9 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ }
+ 
+ - (void)keyboardWillChangeFrame:(NSNotification*)notification {
+-  CHECK(_view);
++  if (!_view) {
++    return;
++  }
+   UIWindow* window = self.window;
+   if (!window) {
+     _keyboardHeight = 0;
+@@ -530,6 +543,9 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ }
+ 
+ - (void)unmarkText {
++  if (!_view) {
++    return;
++  }
+   if (![self hasMarkedText]) {
+     return;
+   }
+@@ -554,7 +570,9 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ }
+ 
+ - (void)handleEditCommands:(const std::vector<std::string>&)commands {
+-  CHECK(_view);
++  if (!_view) {
++    return;
++  }
+   // If there's a pending key down event, forward it along with the edit
+   // commands to the renderer. This allows the renderer to associate the
+   // commands with the keyboard event that triggered them.
+@@ -735,6 +753,10 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ - (void)handleKeyEntry:(BEKeyEntry*)entry
+     withCompletionHandler:
+         (void (^)(BEKeyEntry* theEvent, BOOL wasHandled))completionHandler {
++  if (!_view) {
++    completionHandler(entry, NO);
++    return;
++  }
+   CHECK(_view);
+ 
+   input::NativeWebKeyboardEvent nativeEvent(
+@@ -821,6 +843,9 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ 
+ - (BOOL)replaceText:(NSString*)originalText
+            withText:(NSString*)replacementText {
++  if (!_view) {
++    return NO;
++  }
+   if (replacementText == originalText) {
+     return NO;
+   }
+@@ -861,6 +886,10 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+             withCompletionHandler:
+                 (void (^)(NSArray<UITextSelectionRect*>* rects))
+                     completionHandler {
++  if (!_view) {
++    completionHandler(@[]);
++    return;
++  }
+   auto* state = [self editState];
+   if (!state || !state->selection.is_empty()) {
+     completionHandler(@[]);
+@@ -937,6 +966,9 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+                             touchPhase:(BESelectionTouchPhase)touch
+                            baseIsStart:(BOOL)boundaryIsStart
+                                  flags:(BESelectionFlags)flags {
++  if (!_view) {
++    return;
++  }
+   auto* region = [self selectionRegion];
+   if (!region || !region->focus.HasHandle()) {
+     return;
+@@ -1127,10 +1159,16 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ }
+ 
+ - (void)autoscrollToPoint:(CGPoint)point {
++  if (!_view) {
++    return;
++  }
+   _view->StartAutoscrollForSelectionToPoint(gfx::PointF(point.x, point.y));
+ }
+ 
+ - (void)cancelAutoscroll {
++  if (!_view) {
++    return;
++  }
+   _view->StopAutoscroll();
+ }
+ 
+@@ -1163,7 +1201,9 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ }
+ 
+ - (void)insertText:(NSString*)text {
+-  CHECK(_view);
++  if (!_view) {
++    return;
++  }
+   if (auto event = std::exchange(_currentKeyDownEvent, std::nullopt)) {
+     // If this insert was triggered by a key down event, forward it to the
+     // renderer as kKeyDown. This ensures both keydown and keypress events
+@@ -1209,6 +1249,9 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ 
+ - (void)setMarkedText:(nullable NSString*)markedText
+         selectedRange:(NSRange)selectedRange {
++  if (!_view) {
++    return;
++  }
+   _markedText = base::SysNSStringToUTF16(markedText);
+   std::vector<ui::ImeTextSpan> imeTextSpans;
+   if (_markedText.length() > 0) {
+@@ -1327,6 +1370,9 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ }
+ 
+ - (NSArray*)accessibilityElements {
++  if (!_view) {
++    return nil;
++  }
+   ui::BrowserAccessibilityManager* manager =
+       _view->host()->GetRootBrowserAccessibilityManager();
+   if (manager) {
+@@ -1419,17 +1465,23 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ }
+ 
+ - (void)handlePreviousAccessoryAction {
+-  CHECK(_view);
++  if (!_view) {
++    return;
++  }
+   _view->AdvanceFocusForIME(blink::mojom::FocusType::kBackward);
+ }
+ 
+ - (void)handleNextAccessoryAction {
+-  CHECK(_view);
++  if (!_view) {
++    return;
++  }
+   _view->AdvanceFocusForIME(blink::mojom::FocusType::kForward);
+ }
+ 
+ - (void)handleDoneAccessoryAction {
+-  CHECK(_view);
++  if (!_view) {
++    return;
++  }
+   _view->ClearFocusedElement();
+ }
+ 

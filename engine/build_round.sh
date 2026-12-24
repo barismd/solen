@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# One round of the engine build on a GitHub Mac. Steps: prepare | sync | restore | check | build | pack
+# One round of the engine build on a GitHub Mac. Steps: prepare | sync | restore | check | build | shard | join | pack
+# SOLEN_RELEASE=1 adds release.gn: about a day of work for one machine, so several share it (engine-release.yml).
 set -euo pipefail
 export LC_ALL=en_US.UTF-8 DEPOT_TOOLS_METRICS=0 DEPOT_TOOLS_UPDATE=0
 ROOT="${GITHUB_WORKSPACE:?}"; WORK="${RUNNER_TEMP:?}/engine"; SRC="$WORK/src"; OUT="$SRC/out/ios"
@@ -58,7 +59,8 @@ check_actool() {
 }
 configure() {
   cd "$SRC"
-  cmp -s "$ROOT/engine/args.gn" "$OUT/args.gn" || cp "$ROOT/engine/args.gn" "$OUT/args.gn"
+  cat "$ROOT/engine/args.gn" $([ -n "${SOLEN_RELEASE:-}" ] && echo "$ROOT/engine/release.gn") > "$WORK/args.gn"
+  cmp -s "$WORK/args.gn" "$OUT/args.gn" || cp "$WORK/args.gn" "$OUT/args.gn"
   gn gen out/ios
   n=third_party/ninja/ninja; [ -x "$n" ] || n=ninja
 }
@@ -83,21 +85,47 @@ check() {
   xcrun simctl shutdown "$id" || true
   check_patched
 }
+# Compiles until done, failed or out of time; sets `code` (75: out of time).
+run_ninja() {
+  # GitHub kills the job at 360 minutes; leave room to compress and upload.
+  local deadline=$(( $(cat "$WORK/started") + ${SOLEN_MINUTES:-315} * 60 ))
+  NINJA_STATUS='[%f/%t %es] ' python3 "$ROOT/engine/ninja_timed.py" "$deadline" "$n" -C out/ios -k 50 "$@" > "$WORK/ninja.log" 2>&1 &
+  local pid=$!; code=0
+  while kill -0 "$pid" 2>/dev/null; do sleep 60; tail -1 "$WORK/ninja.log" | cut -c1-160; done
+  wait "$pid" || code=$?
+  grep -n -A12 '^FAILED' "$WORK/ninja.log" | head -150 || true
+  tail -3 "$WORK/ninja.log" | cut -c1-300; df -h /
+}
+# shard INDEX COUNT: compiles one part of all object files. Unfinished parts are left to the joining machine.
+shard() {
+  local n code goals; configure
+  goals="$("$n" -C out/ios -t inputs "$GOAL" | grep '\.o$' | python3 "$ROOT/engine/shards.py" goals "$1" "$2")"
+  echo "objects in this part: $(wc -l <<< "$goals")"
+  # Too many names for a command line.
+  printf 'include build.ninja\nbuild solen_part: phony %s\n' "$(tr '\n' ' ' <<< "$goals")" > out/ios/part.ninja
+  run_ninja -f part.ninja solen_part
+  rm out/ios/part.ninja
+  [ "$code" = 0 ] || [ "$code" = 75 ] || echo "::warning::This part had failures"
+}
+# Puts the parts of all machines together.
+join() {
+  local d logs=(); mkdir -p "$OUT"
+  for d in "$WORK"/downloaded/*/; do
+    zstd -dc "$d/ios.tar.zst" | tar -xf - -C "$SRC/out"; rm "$d/ios.tar.zst"
+    cp "$OUT/.ninja_log" "$OUT/.ninja_deps" "$d"; logs+=("$d")
+  done
+  python3 "$ROOT/engine/shards.py" merge "$OUT" "${logs[@]}"
+  python3 "$ROOT/engine/patches.py" stamp "$SRC" "$OUT"
+  du -sh "$OUT"; df -h /
+}
 build() {
-  local n; configure
+  local n code; configure
   echo "remaining: $("$n" -C out/ios -n "$GOAL" | tail -1 | cut -c1-120)"
   check_actool
   check_patched
   # Everything written in Rust waits for these small generated files; stop within minutes if they cannot be made.
   "$n" -C out/ios gen/third_party/boringssl/raw_bssl_sys_bindings/bindgen.rs gen/build/rust/allocator/allocator_impls_ffi_generator/bindings.rs | tail -40 | cut -c1-1500
-  # GitHub kills the job at 360 minutes; leave room to compress and upload.
-  local deadline=$(( $(cat "$WORK/started") + ${SOLEN_MINUTES:-315} * 60 )) code=0
-  NINJA_STATUS='[%f/%t %es] ' python3 "$ROOT/engine/ninja_timed.py" "$deadline" "$n" -C out/ios -k 50 "$GOAL" > "$WORK/ninja.log" 2>&1 &
-  local pid=$!
-  while kill -0 "$pid" 2>/dev/null; do sleep 60; tail -1 "$WORK/ninja.log" | cut -c1-160; done
-  wait "$pid" || code=$?
-  grep -n -A12 '^FAILED' "$WORK/ninja.log" | head -150 || true
-  tail -3 "$WORK/ninja.log" | cut -c1-300; df -h /
+  run_ninja "$GOAL"
   case "$code" in
     0) echo "result=done" >> "$GITHUB_OUTPUT" ;;
     75) echo "result=partial" >> "$GITHUB_OUTPUT"; echo "Deadline reached; the next round continues." ;;

@@ -8,7 +8,7 @@ solutions = [{
     "checkout_ios_webkit": False,
     "checkout_js_coverage_modules": False,
     "checkout_telemetry_dependencies": False,
-    "checkout_pgo_profiles": False,
+    "checkout_pgo_profiles": True,
   },
 }]
 target_os = ["ios"]

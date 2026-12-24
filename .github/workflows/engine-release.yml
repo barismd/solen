@@ -1,0 +1,50 @@
+name: Engine release
+# The engine with Google's speed profiles, built from scratch. Four Macs compile a part each, a fifth joins the parts and links.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency: { group: engine-release, cancel-in-progress: false }
+env:
+  SOLEN_RELEASE: 1
+jobs:
+  part:
+    runs-on: macos-26
+    timeout-minutes: 360
+    strategy: { fail-fast: false, matrix: { part: [0, 1, 2, 3] } }
+    steps:
+      - uses: actions/checkout@v5
+      - run: engine/build_round.sh prepare
+      - run: engine/build_round.sh sync
+      - run: engine/build_round.sh restore
+      - run: engine/build_round.sh shard "${{ matrix.part }}" 4
+      - run: engine/build_round.sh pack
+      - uses: actions/upload-artifact@v4
+        with: { name: "part-${{ matrix.part }}", path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 7 }
+      - uses: actions/upload-artifact@v4
+        with: { name: "log-part-${{ matrix.part }}", path: "${{ runner.temp }}/engine/ninja.log" }
+  join:
+    runs-on: macos-26
+    timeout-minutes: 360
+    needs: part
+    steps:
+      - uses: actions/checkout@v5
+      - run: engine/build_round.sh prepare
+      - run: engine/build_round.sh sync
+      - uses: actions/download-artifact@v5
+        with: { pattern: "part-*", path: "${{ runner.temp }}/engine/downloaded" }
+      - run: engine/build_round.sh join
+      - id: build
+        run: engine/build_round.sh build
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.build.outcome == 'success'
+        with: { name: log-1, path: "${{ runner.temp }}/engine/ninja.log" }
+      - run: engine/build_round.sh pack "${{ steps.build.outputs.result }}"
+      - if: steps.build.outputs.result == 'done'
+        uses: actions/upload-artifact@v4
+        with: { name: app, path: "${{ runner.temp }}/engine/app/content_shell.tar.zst", compression-level: 0, retention-days: 30 }
+      - uses: actions/upload-artifact@v4
+        with: { name: partial-1, path: "${{ runner.temp }}/engine/upload/ios.tar.zst", compression-level: 0, retention-days: 30 }
+      - if: steps.build.outputs.result != 'done'
+        run: echo "Not finished; see the log." && exit 1

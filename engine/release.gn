@@ -1,0 +1,9 @@
+
+# Added to args.gn for releases: Google's recorded profiles tell the compiler and V8's interpreter which code is hot.
+is_official_build=true
+# Linking with ThinLTO needs more memory than GitHub's Macs have.
+use_thin_lto=false
+enable_dsyms=false
+enable_stripping=false
+# V8 only picks its profile by itself when its sandbox is on, which does not fit into an iPhone's address space.
+v8_builtins_profiling_log_file="tools/builtins-pgo/profiles/x64.profile"

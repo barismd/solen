@@ -107,6 +107,9 @@ final class AddressBar: UIView, UITextFieldDelegate {
         field.becomeFirstResponder()
     }
 
+    /// Fills in text as if it had been typed.
+    func type(_ text: String) { field.text = text; edited() }
+
     func endEditing() { field.resignFirstResponder() }
 
     @objc private func edited() { onEdit(field.text ?? "") }

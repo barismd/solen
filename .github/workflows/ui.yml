@@ -1,5 +1,5 @@
 name: Interface
-# Builds the browser's user interface in a few minutes.
+# Builds the browser's user interface in a few minutes and takes pictures of it on simulators.
 on:
   workflow_dispatch:
   push:
@@ -15,3 +15,7 @@ jobs:
       - run: ui/build.sh "$RUNNER_TEMP/ui"
       - uses: actions/upload-artifact@v5
         with: { name: ui, path: "${{ runner.temp }}/ui", retention-days: 30 }
+      - run: ui/build.sh "$RUNNER_TEMP/pictures" demo
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with: { name: pictures, path: "${{ runner.temp }}/pictures", retention-days: 30 }

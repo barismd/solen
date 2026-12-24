@@ -6,6 +6,7 @@ struct Page: Codable, Identifiable, Hashable {
     var title: String
     var address: String
     var date = Date()
+    var webKit: Bool?
 }
 
 enum SearchEngine: String, CaseIterable, Identifiable {
@@ -38,12 +39,15 @@ final class Tab: ObservableObject, Identifiable {
     @Published fileprivate(set) var playing = false
     @Published fileprivate(set) var crashed = false
     @Published var picture: UIImage?
+    /// Drawn by Apple's engine, see WebKitTab.
+    fileprivate(set) var webKit = false
     fileprivate var lastShown = Date.distantPast
 
-    init(title: String = "", address: String = "", isPrivate: Bool = false, page: (any SolenTab)? = nil) {
+    init(title: String = "", address: String = "", isPrivate: Bool = false, webKit: Bool = false, page: (any SolenTab)? = nil) {
         self.title = title
         self.address = address
         self.isPrivate = isPrivate
+        self.webKit = webKit
         self.page = page
     }
 
@@ -73,6 +77,7 @@ final class Tab: ObservableObject, Identifiable {
 
 final class Model: ObservableObject {
     let engine: any SolenEngine
+    weak var ui: (any SolenUI)?
     @Published private(set) var tabs: [Tab] = []
     @Published private(set) var current: Tab?
     @Published private(set) var bookmarks: [Page]
@@ -102,7 +107,7 @@ final class Model: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [self] in
             saving = false
             let open = tabs.filter { !$0.isPrivate && !$0.address.isEmpty }
-            let session = open.map { Page(title: $0.title, address: $0.address) }
+            let session = open.map { Page(title: $0.title, address: $0.address, webKit: $0.webKit ? true : nil) }
             UserDefaults.standard.set(open.firstIndex { $0 === current } ?? 0, forKey: "currentTab")
             let files = [("bookmarks", bookmarks), ("history", history), ("session", session)]
             let folder = folder
@@ -117,7 +122,7 @@ final class Model: ObservableObject {
     // MARK: Tabs
 
     func restore() {
-        tabs = Self.read(folder.appending(path: "session.json")).map { Tab(title: $0.title, address: $0.address) }
+        tabs = Self.read(folder.appending(path: "session.json")).map { Tab(title: $0.title, address: $0.address, webKit: $0.webKit == true) }
         let index = UserDefaults.standard.integer(forKey: "currentTab")
         if !tabs.isEmpty { select(tabs[min(max(index, 0), tabs.count - 1)]) }
     }
@@ -141,7 +146,7 @@ final class Model: ObservableObject {
     }
 
     func adopt(_ page: any SolenTab, after opener: any SolenTab) {
-        let tab = Tab(isPrivate: page.isPrivate, page: page)
+        let tab = Tab(isPrivate: page.isPrivate, webKit: page is WebKitTab, page: page)
         let index = tabs.firstIndex { $0.page === opener }.map { $0 + 1 } ?? tabs.count
         tabs.insert(tab, at: index)
         tab.update()
@@ -150,13 +155,28 @@ final class Model: ObservableObject {
 
     func select(_ tab: Tab) {
         if tab !== current { current?.page?.setShown(false) }
-        if tab.page == nil { tab.page = engine.openTab(tab.address.isEmpty ? "about:blank" : tab.address, private: tab.isPrivate) }
+        if tab.page == nil { tab.page = makePage(tab) }
         current = tab
         tab.lastShown = .now
         tab.page?.setShown(true)
         unload(keeping: 6)
         onChange()
         save()
+    }
+
+    private func makePage(_ tab: Tab) -> any SolenTab {
+        if tab.webKit, let ui { return WebKitTab(address: tab.address, isPrivate: tab.isPrivate, ui: ui) }
+        return engine.openTab(tab.address.isEmpty ? "about:blank" : tab.address, private: tab.isPrivate)
+    }
+
+    /// Opens the same address with the other engine. Both keep their own cookies.
+    func switchEngine(_ tab: Tab) {
+        let old = tab.page
+        tab.page?.setShown(false)
+        tab.page = nil
+        old?.close()
+        tab.webKit.toggle()
+        select(tab)
     }
 
     /// Frees the pages of tabs that were not used for the longest time; they load again when shown.

@@ -7,13 +7,14 @@ func L(_ key: String) -> String {
 /// The engine creates one of these and tells it about its tabs.
 @objc(SolenBrowser)
 final class SolenBrowser: NSObject, SolenUI {
-    private let model: Model
-    private let controller: BrowserController
+    let model: Model
+    let controller: BrowserController
 
     init(engine: any SolenEngine) {
         model = Model(engine: engine)
         controller = BrowserController(model: model)
         super.init()
+        model.ui = self
     }
 
     var rootViewController: UIViewController { controller }

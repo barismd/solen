@@ -6,7 +6,7 @@ final class BrowserController: UIViewController {
     private let model: Model
     private let pageArea = UIView()
     private let bar = UIView()
-    private let addressBar = AddressBar()
+    let addressBar = AddressBar()
     private let backButton = UIButton(configuration: .glass())
     private let forwardButton = UIButton(configuration: .glass())
     private let tabsButton = UIButton(configuration: .glass())
@@ -173,7 +173,7 @@ final class BrowserController: UIViewController {
         if model.tabs.indices.contains(index + by) { model.select(model.tabs[index + by]) } else if by > 0, !current.address.isEmpty { model.open("") }
     }
 
-    private func showTabs() {
+    func showTabs() {
         let show = { [self] in
             let grid = UIHostingController(rootView: TabGrid(model: model, close: { [weak self] in self?.dismiss(animated: true) }))
             grid.modalPresentationStyle = .fullScreen
@@ -187,7 +187,7 @@ final class BrowserController: UIViewController {
         }
     }
 
-    private func showPanel(_ panel: Panel) {
+    func showPanel(_ panel: Panel) {
         let view = PanelView(model: model, panel: panel, open: { [weak self] address in
             self?.dismiss(animated: true)
             self?.submit(address)
@@ -208,6 +208,7 @@ final class BrowserController: UIViewController {
                 item(marked ? "Remove Bookmark" : "Add Bookmark", marked ? "bookmark.slash" : "bookmark") { [model] in model.toggleBookmark(tab) },
                 item("Find on Page", "magnifyingglass") { [weak self] in self?.beginFind() },
                 item("Desktop Site", "desktopcomputer", on: tab.page?.desktopSite == true) { tab.page?.desktopSite.toggle() },
+                item("Open with WebKit", "safari", on: tab.webKit) { [model] in model.switchEngine(tab) },
             ]
             if tab.playing { page.insert(item("Picture in Picture", "pip.enter") { tab.page?.enterPictureInPicture() }, at: 0) }
         }

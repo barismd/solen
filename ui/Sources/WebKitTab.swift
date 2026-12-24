@@ -1,0 +1,186 @@
+import UIKit
+import WebKit
+
+/// A tab drawn by Apple's engine instead of Chromium. It runs in Apple's own process with JIT and can play protected
+/// video, so it helps with the few pages that are too heavy for an engine without JIT. Extensions do not reach it.
+final class WebKitTab: NSObject, SolenTab, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+    private let web: WKWebView
+    private weak var ui: (any SolenUI)?
+    private var observers: [NSKeyValueObservation] = []
+    private var files: [ObjectIdentifier: URL] = [:]
+    private var waiting = ""
+    let isPrivate: Bool
+    private(set) var crashed = false
+
+    private static let privateStore = WKWebsiteDataStore.nonPersistent()
+
+    init(address: String, isPrivate: Bool, ui: any SolenUI, configuration: WKWebViewConfiguration? = nil) {
+        let setup = configuration ?? WKWebViewConfiguration()
+        if configuration == nil {
+            setup.websiteDataStore = isPrivate ? Self.privateStore : .default()
+            setup.allowsInlineMediaPlayback = true
+            setup.preferences.isElementFullscreenEnabled = true
+            // Without this part many sites take the page for an embedded view and refuse to sign in or play.
+            setup.applicationNameForUserAgent = UIDevice.current.userInterfaceIdiom == .pad ? "Version/26.0 Safari/605.1.15" : "Version/26.0 Mobile/15E148 Safari/604.1"
+        }
+        web = WKWebView(frame: .zero, configuration: setup)
+        self.isPrivate = isPrivate
+        self.ui = ui
+        super.init()
+        web.navigationDelegate = self
+        web.uiDelegate = self
+        web.allowsBackForwardNavigationGestures = true
+        web.isFindInteractionEnabled = false
+        func watch<T>(_ path: KeyPath<WKWebView, T>) {
+            observers.append(web.observe(path) { [weak self] _, _ in self?.changed() })
+        }
+        watch(\.title); watch(\.url); watch(\.isLoading); watch(\.estimatedProgress); watch(\.canGoBack); watch(\.canGoForward); watch(\.hasOnlySecureContent)
+        if !address.isEmpty { load(address) }
+    }
+
+    private func changed() { ui?.tabDidChange(self) }
+
+    var view: UIView { web }
+    var title: String { web.title ?? "" }
+    var address: String {
+        let address = web.url?.absoluteString ?? waiting
+        return address == "about:blank" ? "" : address
+    }
+    var loading: Bool { web.isLoading }
+    var progress: Double { web.estimatedProgress }
+    var canGoBack: Bool { web.canGoBack }
+    var canGoForward: Bool { web.canGoForward }
+    var secure: Bool { web.url?.scheme == "https" && web.hasOnlySecureContent }
+    private(set) var playing = false
+    var icon: UIImage? { nil }
+    var desktopSite: Bool {
+        get { web.configuration.defaultWebpagePreferences.preferredContentMode == .desktop }
+        set { web.configuration.defaultWebpagePreferences.preferredContentMode = newValue ? .desktop : .mobile; web.reload() }
+    }
+
+    func load(_ address: String) {
+        guard let url = URL(string: address) else { return }
+        waiting = address
+        web.load(URLRequest(url: url))
+    }
+
+    func goBack() { web.goBack() }
+    func goForward() { web.goForward() }
+    func reload() { crashed = false; web.reload() }
+    func stop() { web.stopLoading() }
+    func close() {
+        observers = []
+        web.stopLoading()
+        web.removeFromSuperview()
+    }
+
+    func setShown(_ shown: Bool) {
+        // There is no event for "plays sound"; asking when the tab leaves the screen is enough to keep it alive.
+        web.requestMediaPlaybackState { [weak self] in self?.playing = $0 == .playing }
+    }
+
+    func focus() { web.becomeFirstResponder() }
+
+    func find(_ text: String, forward: Bool, next: Bool) {
+        let setup = WKFindConfiguration()
+        setup.backwards = !forward
+        setup.wraps = true
+        web.find(text, configuration: setup) { _ in }
+    }
+
+    func enterPictureInPicture() {
+        web.evaluateJavaScript("[...document.querySelectorAll('video')].sort((a, b) => b.clientWidth - a.clientWidth)[0]?.webkitSetPresentationMode('picture-in-picture')")
+    }
+
+    func leaveFullscreen() { web.closeAllMediaPresentations {} }
+
+    func snapshot(withWidth width: CGFloat, completion: @escaping (UIImage?) -> Void) {
+        let setup = WKSnapshotConfiguration()
+        setup.snapshotWidth = width as NSNumber
+        web.takeSnapshot(with: setup) { image, _ in completion(image) }
+    }
+
+    // MARK: Navigation
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = action.request.url, let scheme = url.scheme?.lowercased() else { return decisionHandler(.cancel) }
+        if action.shouldPerformDownload { return decisionHandler(.download) }
+        if ["http", "https", "about", "data", "blob", "file"].contains(scheme) { return decisionHandler(.allow) }
+        decisionHandler(.cancel)
+        if action.navigationType == .linkActivated { UIApplication.shared.open(url) }
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        decisionHandler(response.canShowMIMEType ? .allow : .download)
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { download.delegate = self }
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { download.delegate = self }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { crashed = true; changed() }
+
+    func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        let method = challenge.protectionSpace.authenticationMethod
+        guard [NSURLAuthenticationMethodHTTPBasic, NSURLAuthenticationMethodHTTPDigest].contains(method), challenge.previousFailureCount < 3, let ui else {
+            return completionHandler(.performDefaultHandling, nil)
+        }
+        ui.tab(self, askPasswordFor: challenge.protectionSpace.host) { user, password in
+            guard let user, let password else { return completionHandler(.cancelAuthenticationChallenge, nil) }
+            completionHandler(.useCredential, URLCredential(user: user, password: password, persistence: .forSession))
+        }
+    }
+
+    // MARK: Windows and dialogs
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        guard let ui else { return nil }
+        let tab = WebKitTab(address: "", isPrivate: isPrivate, ui: ui, configuration: configuration)
+        ui.tab(self, didOpen: tab)
+        return tab.web
+    }
+
+    func webViewDidClose(_ webView: WKWebView) { ui?.tabDidClose(self) }
+
+    private func dialog(_ message: String, cancel: Bool, text: String? = nil, done: @escaping (String?) -> Void) {
+        let alert = UIAlertController(title: web.url?.host(), message: message, preferredStyle: .alert)
+        if let text { alert.addTextField { $0.text = text } }
+        if cancel { alert.addAction(UIAlertAction(title: L("Cancel"), style: .cancel) { _ in done(nil) }) }
+        alert.addAction(UIAlertAction(title: L("OK"), style: .default) { _ in done(alert.textFields?.first?.text ?? "") })
+        var top = web.window?.rootViewController
+        while let next = top?.presentedViewController { top = next }
+        if let top { top.present(alert, animated: true) } else { done(nil) }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        dialog(message, cancel: false) { _ in completionHandler() }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        dialog(message, cancel: true) { completionHandler($0 != nil) }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
+        dialog(prompt, cancel: true, text: defaultText ?? "", done: completionHandler)
+    }
+
+    // MARK: Downloads
+
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+        let folder = URL.documentsDirectory.appending(path: "Downloads")
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let name = suggestedFilename as NSString
+        var file = folder.appending(path: suggestedFilename), number = 1
+        while FileManager.default.fileExists(atPath: file.path) {
+            file = folder.appending(path: "\(name.deletingPathExtension) (\(number))" + (name.pathExtension.isEmpty ? "" : "." + name.pathExtension))
+            number += 1
+        }
+        files[ObjectIdentifier(download)] = file
+        completionHandler(file)
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        if let file = files.removeValue(forKey: ObjectIdentifier(download)) { ui?.downloadDidFinish(file.path) }
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) { files[ObjectIdentifier(download)] = nil }
+}

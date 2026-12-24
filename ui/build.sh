@@ -1,11 +1,35 @@
 #!/usr/bin/env bash
-# Builds SolenUI.framework on a Mac: ui/build.sh OUT. The interface to the engine comes out of the engine patch.
+# Builds the interface on a Mac. The interface to the engine comes out of the engine patch.
+#   ui/build.sh OUT        SolenUI.framework for the app
+#   ui/build.sh OUT demo   the interface alone as an app for simulators, with pictures of its screens
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"; OUT="$1/SolenUI.framework"; WORK="$(mktemp -d)"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"; WORK="$(mktemp -d)"
 ( cd "$WORK" && git init -q . && git apply --include='*/solen_ui_api.h' "$ROOT"/engine/patches/src/0011-*.patch )
-mkdir -p "$OUT/tr.lproj"
-xcrun --sdk iphoneos swiftc -O -swift-version 5 -parse-as-library -target arm64-apple-ios26.0 -module-name SolenUI \
-  -import-objc-header "$WORK/content/shell/browser/solen_ui_api.h" -emit-library -o "$OUT/SolenUI" \
-  -Xlinker -install_name -Xlinker @rpath/SolenUI.framework/SolenUI "$ROOT"/ui/Sources/*.swift
-plutil -convert binary1 -o "$OUT/tr.lproj/Localizable.strings" "$ROOT/ui/tr.lproj/Localizable.strings"
-ls -l "$OUT"
+compile() { xcrun --sdk "$1" swiftc -O -swift-version 5 -parse-as-library -target "$2" -import-objc-header "$WORK/content/shell/browser/solen_ui_api.h" "${@:3}" "$ROOT"/ui/Sources/*.swift; }
+words() { mkdir -p "$1/tr.lproj"; plutil -convert binary1 -o "$1/tr.lproj/Localizable.strings" "$ROOT/ui/tr.lproj/Localizable.strings"; }
+framework() {
+  local out="$1/SolenUI.framework"; words "$out"
+  compile iphoneos arm64-apple-ios26.0 -module-name SolenUI -emit-library -o "$out/SolenUI" -Xlinker -install_name -Xlinker @rpath/SolenUI.framework/SolenUI
+  ls -l "$out"
+}
+demo() {
+  local app="$WORK/Demo.app" id device scene side; words "$app"; mkdir -p "$1"
+  compile iphonesimulator arm64-apple-ios26.0-simulator -module-name Demo -emit-executable -o "$app/Demo" "$ROOT/ui/demo/Demo.swift"
+  plutil -convert binary1 -o "$app/Info.plist" "$ROOT/ui/demo/Info.plist"
+  xcrun simctl list devices available | grep -E 'iPhone|iPad'
+  for device in iPhone iPad; do
+    id="$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; w={"iPhone":["iPhone 17","iPhone 16"],"iPad":["iPad (A16)","iPad Air 11"]}[sys.argv[1]]; a=[x for k in sorted(d, reverse=True) if "iOS" in k for x in d[k]]; print(next((x["udid"] for n in w for x in a if x["name"].startswith(n)), next(x["udid"] for x in a if sys.argv[1] in x["name"])))' $device)"
+    xcrun simctl boot "$id"; xcrun simctl bootstatus "$id" > /dev/null
+    xcrun simctl spawn "$id" defaults write -g AppleLanguages -array "${DEMO_LANGUAGE:-tr}"
+    xcrun simctl install "$id" "$app"
+    for side in 0 1; do for scene in start page tabs edit private bookmarks settings; do
+      SIMCTL_CHILD_SCENE=$scene SIMCTL_CHILD_LANDSCAPE=$side xcrun simctl launch --terminate-running-process "$id" com.solen.demo -AppleLanguages "(${DEMO_LANGUAGE:-tr})" > /dev/null
+      sleep $([ $scene = tabs ] && echo 26 || echo 12)
+      xcrun simctl io "$id" screenshot --type=png "$1/$device-$([ $side = 1 ] && echo landscape || echo portrait)-$scene.png" 2> /dev/null
+    done; done
+    xcrun simctl shutdown "$id"
+  done
+  find "$HOME/Library/Logs/DiagnosticReports" -name 'Demo*' -exec cp {} "$1/" \; 2> /dev/null || true
+  ls -l "$1"
+}
+if [ "${2:-}" = demo ]; then demo "$1"; else framework "$1"; fi

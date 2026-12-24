@@ -92,6 +92,44 @@ index 534a47c426..81c01e0bbb 100644
        "//components/permissions",
        "//components/strings:components_strings",
        "//services/tracing/public/cpp",
+diff --git a/content/shell/app/shell_main_delegate.cc b/content/shell/app/shell_main_delegate.cc
+index b7c740fa45..5d8b70445e 100644
+--- a/content/shell/app/shell_main_delegate.cc
++++ b/content/shell/app/shell_main_delegate.cc
+@@ -84,7 +84,10 @@
+ #endif
+ 
+ #if BUILDFLAG(IS_IOS)
++#include "base/apple/scoped_cftyperef.h"
++#include "base/strings/sys_string_conversions.h"
+ #include "content/shell/app/ios/shell_application_ios.h"
++#include "third_party/icu/source/common/unicode/locid.h"
+ #endif
+ 
+ #if BUILDFLAG(IS_IOS_TVOS)
+@@ -316,6 +319,22 @@ void ShellMainDelegate::PreSandboxStartup() {
+   crash_reporter::InitializeCrashKeys();
+ 
+   InitializeResourceBundle();
++
++#if BUILDFLAG(IS_IOS)
++  // Solen: dates and numbers of pages follow the phone's language.
++  base::apple::ScopedCFTypeRef<CFArrayRef> languages(
++      CFLocaleCopyPreferredLanguages());
++  if (languages && CFArrayGetCount(languages.get())) {
++    UErrorCode status = U_ZERO_ERROR;
++    icu::Locale locale = icu::Locale::forLanguageTag(
++        base::SysCFStringRefToUTF8(static_cast<CFStringRef>(
++            CFArrayGetValueAtIndex(languages.get(), 0))),
++        status);
++    if (U_SUCCESS(status)) {
++      icu::Locale::setDefault(locale, status);
++    }
++  }
++#endif
+ }
+ 
+ std::variant<int, MainFunctionParams> ShellMainDelegate::RunProcess(
 diff --git a/content/shell/browser/DEPS b/content/shell/browser/DEPS
 index 4704dcc811..c99abc6ccf 100644
 --- a/content/shell/browser/DEPS

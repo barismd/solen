@@ -152,7 +152,7 @@ index 8c0100bbb5..431a5701a1 100644
    raw_ptr<ClientHintsControllerDelegate> client_hints_controller_delegate_ =
        nullptr;
 diff --git a/content/shell/browser/shell_content_browser_client.cc b/content/shell/browser/shell_content_browser_client.cc
-index f24c794112..dcdfbcd38f 100644
+index f24c794112..e224017429 100644
 --- a/content/shell/browser/shell_content_browser_client.cc
 +++ b/content/shell/browser/shell_content_browser_client.cc
 @@ -9,6 +9,7 @@
@@ -163,7 +163,20 @@ index f24c794112..dcdfbcd38f 100644
  #include "content/shell/browser/solen_tabs_ios.h"
  #endif
  
-@@ -677,6 +678,9 @@ void ShellContentBrowserClient::RegisterBrowserInterfaceBindersForFrame(
+@@ -617,7 +618,11 @@ void ShellContentBrowserClient::OverrideWebPreferences(
+ #endif
+ 
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+-          switches::kForceDarkMode)) {
++          switches::kForceDarkMode)
++#if BUILDFLAG(IS_IOS)
++      || SolenIsDark()
++#endif
++  ) {
+     prefs->preferred_color_scheme = blink::mojom::PreferredColorScheme::kDark;
+   } else {
+     prefs->preferred_color_scheme = blink::mojom::PreferredColorScheme::kLight;
+@@ -677,6 +682,9 @@ void ShellContentBrowserClient::RegisterBrowserInterfaceBindersForFrame(
    map->Add<network_hints::mojom::NetworkHintsHandler>(&BindNetworkHintsHandler);
    map->Add<content::rust_test::mojom::RustTestService>(
        base::BindRepeating(&BindRustTestServiceReceiver));

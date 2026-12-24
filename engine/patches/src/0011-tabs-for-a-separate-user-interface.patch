@@ -568,10 +568,10 @@ index 65490b2532..82c058fa65 100644
  
 diff --git a/content/shell/browser/solen_tabs_ios.h b/content/shell/browser/solen_tabs_ios.h
 new file mode 100644
-index 0000000000..6f162c767c
+index 0000000000..e0194e636c
 --- /dev/null
 +++ b/content/shell/browser/solen_tabs_ios.h
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,82 @@
 +// Copyright 2026 The Solen Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -610,6 +610,8 @@ index 0000000000..6f162c767c
 +// Connects content::Shell, one per tab, to the user interface. Without
 +// SolenUI.framework every function but HasSolenUI() does nothing.
 +bool HasSolenUI();
++// Whether the system is dark, whatever style the interface itself has.
++bool SolenIsDark();
 +#ifdef __OBJC__
 +UIWindow* SolenWindow();
 +#endif
@@ -654,10 +656,10 @@ index 0000000000..6f162c767c
 +#endif  // CONTENT_SHELL_BROWSER_SOLEN_TABS_IOS_H_
 diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
 new file mode 100644
-index 0000000000..5bf610b373
+index 0000000000..09019cdc51
 --- /dev/null
 +++ b/content/shell/browser/solen_tabs_ios.mm
-@@ -0,0 +1,715 @@
+@@ -0,0 +1,726 @@
 +// Copyright 2026 The Solen Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -897,6 +899,11 @@ index 0000000000..5bf610b373
 +  if (SolenTabImpl* tab = TabFor(shell)) {
 +    [GetUi().ui tab:tab setFullscreen:fullscreen];
 +  }
++}
++
++bool SolenIsDark() {
++  UIWindowScene* scene = GetUi().ui.rootViewController.view.window.windowScene;
++  return scene.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
 +}
 +
 +void StartSolenUI(const GURL& incoming) {
@@ -1355,6 +1362,12 @@ index 0000000000..5bf610b373
 +  return content::TabFor(shell);
 +}
 +
++- (void)appearanceDidChange {
++  for (content::Shell* shell : content::Shell::windows()) {
++    shell->web_contents()->NotifyPreferencesChanged();
++  }
++}
++
 +- (void)clearBrowsingData:(void (^)(void))completion {
 +  content::BrowsingDataRemover* remover =
 +      content::ShellContentBrowserClient::Get()
@@ -1375,10 +1388,10 @@ index 0000000000..5bf610b373
 +@end
 diff --git a/content/shell/browser/solen_ui_api.h b/content/shell/browser/solen_ui_api.h
 new file mode 100644
-index 0000000000..23967c7c94
+index 0000000000..ced9e2f26b
 --- /dev/null
 +++ b/content/shell/browser/solen_ui_api.h
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,119 @@
 +// Copyright 2026 The Solen Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1446,6 +1459,9 @@ index 0000000000..23967c7c94
 +- (id<SolenTab>)openTab:(NSString*)address private:(BOOL)isPrivate;
 +// Cookies, storage and cache of the normal tabs.
 +- (void)clearBrowsingData:(void (^)(void))completion;
++@optional
++// The system switched between light and dark.
++- (void)appearanceDidChange;
 +@end
 +
 +// Implemented by the class `SolenBrowser`.

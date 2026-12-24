@@ -1,8 +1,16 @@
 diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
-index 36cf8aa004..95e727168e 100644
+index 36cf8aa004..a249579414 100644
 --- a/content/shell/BUILD.gn
 +++ b/content/shell/BUILD.gn
-@@ -287,6 +287,8 @@ static_library("content_shell_lib") {
+@@ -130,6 +130,7 @@ static_library("content_shell_app") {
+       "app/ios/web_tests_support_ios.h",
+       "app/ios/web_tests_support_ios.mm",
+     ]
++    deps += [ "//third_party/icu" ]
+ 
+     if (target_platform == "tvos") {
+       sources += [
+@@ -287,6 +288,8 @@ static_library("content_shell_lib") {
        "browser/solen_links_ios.mm",
        "browser/solen_overlay_window_ios.h",
        "browser/solen_overlay_window_ios.mm",
@@ -11,7 +19,7 @@ index 36cf8aa004..95e727168e 100644
        "browser/solen_services_ios.h",
        "browser/solen_services_ios.mm",
        "browser/solen_tabs_ios.h",
-@@ -443,6 +445,9 @@ static_library("content_shell_lib") {
+@@ -443,6 +446,9 @@ static_library("content_shell_lib") {
      deps += [
        "//components/application_locale_storage",
        "//components/client_hints/browser:in_memory",

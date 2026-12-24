@@ -41,6 +41,8 @@ final class AddressBar: UIView, UITextFieldDelegate {
         label.adjustsFontForContentSizeCategory = true
         label.textAlignment = .center
         label.lineBreakMode = .byTruncatingHead
+        label.adjustsFontSizeToFitWidth = true
+        label.minimumScaleFactor = 0.8
         lock.preferredSymbolConfiguration = .init(textStyle: .caption1)
         lock.tintColor = .secondaryLabel
         lock.contentMode = .center
@@ -69,7 +71,7 @@ final class AddressBar: UIView, UITextFieldDelegate {
         super.layoutSubviews()
         let box = bounds.insetBy(dx: 16, dy: 0)
         field.frame = box
-        let width = min(label.intrinsicContentSize.width, box.width - 76)
+        let width = min(label.intrinsicContentSize.width, bounds.width - (address.isEmpty ? 32 : 92))
         label.frame = CGRect(x: bounds.midX - width / 2, y: 0, width: width, height: bounds.height)
         lock.frame = CGRect(x: label.frame.minX - 20, y: 0, width: 16, height: bounds.height)
         reload.frame = CGRect(x: bounds.maxX - 46, y: 0, width: 44, height: bounds.height)

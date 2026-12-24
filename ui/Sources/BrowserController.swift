@@ -102,7 +102,8 @@ final class BrowserController: UIViewController {
         super.viewDidLayoutSubviews()
         let safe = view.bounds.inset(by: view.safeAreaInsets)
         let editing = !suggestions.view.isHidden || findBar != nil
-        backButton.isHidden = !isWide && !isLow && editing
+        // An iPhone held upright has room for the address only without buttons that do nothing.
+        backButton.isHidden = !isWide && !isLow && (editing || !backButton.isEnabled)
         forwardButton.isHidden = !(isWide || isLow)
         tabsButton.isHidden = findBar != nil
         strip.view.isHidden = !isWide || fullscreen
@@ -142,6 +143,7 @@ final class BrowserController: UIViewController {
         backButton.isEnabled = tab.canGoBack
         forwardButton.isEnabled = tab.canGoForward
         addressBar.show(tab)
+        view.setNeedsLayout()
         overrideUserInterfaceStyle = tab.isPrivate ? .dark : .unspecified
         if tab.crashed, presentedViewController == nil { showNote(L("This page stopped. Reload to continue.")) }
     }

@@ -22,9 +22,13 @@ demo() {
     xcrun simctl boot "$id"; xcrun simctl bootstatus "$id" > /dev/null
     xcrun simctl spawn "$id" defaults write -g AppleLanguages -array "${DEMO_LANGUAGE:-tr}"
     xcrun simctl install "$id" "$app"
-    for side in 0 1; do for scene in start page tabs edit private bookmarks settings; do
-      SIMCTL_CHILD_SCENE=$scene SIMCTL_CHILD_LANDSCAPE=$side xcrun simctl launch --terminate-running-process "$id" com.solen.demo -AppleLanguages "(${DEMO_LANGUAGE:-tr})" > /dev/null
-      sleep $([ $scene = tabs ] && echo 26 || echo 12)
+    open -a Simulator --args -CurrentDeviceUDID "$id" || true; sleep 5
+    for side in 0 1; do
+      # An iPad app cannot turn the screen itself.
+      [ $side$device = 1iPad ] && { osascript -e 'tell application "Simulator" to activate' -e 'delay 1' -e 'tell application "System Events" to key code 123 using command down' || true; sleep 4; }
+      for scene in start page tabs edit private bookmarks settings; do
+      SIMCTL_CHILD_SCENE=$scene SIMCTL_CHILD_LANDSCAPE=$([ $device = iPhone ] && echo $side || echo 0) xcrun simctl launch --terminate-running-process "$id" com.solen.demo -AppleLanguages "(${DEMO_LANGUAGE:-tr})" > /dev/null
+      sleep $([ $scene = tabs ] && echo 32 || echo 12)
       xcrun simctl io "$id" screenshot --type=png "$1/$device-$([ $side = 1 ] && echo landscape || echo portrait)-$scene.png" 2> /dev/null
     done; done
     xcrun simctl shutdown "$id"

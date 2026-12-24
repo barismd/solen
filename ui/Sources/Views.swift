@@ -6,7 +6,9 @@ struct Icon: View {
     var size: CGFloat = 24
     var body: some View {
         if let image {
-            Image(uiImage: image).resizable().scaledToFit().frame(width: size, height: size).clipShape(.rect(cornerRadius: size / 4))
+            // Icons made for a dark tab strip are white; the tile keeps them visible.
+            Image(uiImage: image).resizable().scaledToFit().frame(width: size, height: size)
+                .background(Color(.systemGray4)).clipShape(.rect(cornerRadius: size / 4))
         } else {
             Text(name.first.map { String($0).uppercased() } ?? "•")
                 .font(.system(size: size * 0.55, weight: .semibold, design: .rounded))
@@ -51,7 +53,7 @@ struct StartPage: View {
                         Button { open(page.address) } label: {
                             VStack(spacing: 7) {
                                 Icon(image: Icons.image(for: page.address), name: page.title, size: 56)
-                                Text(page.title).font(.caption).lineLimit(2).multilineTextAlignment(.center).foregroundStyle(.primary)
+                                Text(page.title).font(.caption).lineLimit(1).foregroundStyle(.primary)
                             }
                             .frame(maxWidth: .infinity)
                         }

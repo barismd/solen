@@ -1,0 +1,64 @@
+name: V8 profile
+# Records which paths of V8's interpreter are hot when no JIT runs. Google's own profile is recorded with JIT, where the
+# interpreter only sees cold code. The result becomes engine/v8-jitless.profile; record it again for every new V8.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  record:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env: { DEPOT_TOOLS_METRICS: 0, DEPOT_TOOLS_UPDATE: 0 }
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          mkdir -p "$RUNNER_TEMP/w" && cd "$RUNNER_TEMP/w"
+          git clone -q --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git
+          echo "$PWD/depot_tools" >> "$GITHUB_PATH"; export PATH="$PWD/depot_tools:$PATH"
+          depot_tools/ensure_bootstrap
+          rev="$(curl -sf "https://chromium.googlesource.com/chromium/src/+/refs/tags/$(cat "$GITHUB_WORKSPACE/engine/VERSION")/DEPS?format=TEXT" | base64 -d | sed -n "s/.*'v8_revision': '\(.*\)'.*/\1/p")"
+          echo "V8 $rev"
+          printf 'solutions = [{"name": "v8", "url": "https://chromium.googlesource.com/v8/v8.git", "managed": False, "custom_deps": {}}]\n' > .gclient
+          gclient sync --no-history --shallow -D --revision "v8@$rev" > sync.log 2>&1 || { tail -40 sync.log; exit 1; }
+          git clone -q --depth 1 https://github.com/WebKit/JetStream.git
+      - run: |
+          cd "$RUNNER_TEMP/w/v8"
+          for p in "$GITHUB_WORKSPACE"/engine/patches/v8/*.patch; do git apply --whitespace=nowarn "$p"; done
+          mkdir -p out/p
+          # The same choices as engine/args.gn: they decide what the interpreter's code looks like.
+          cat > out/p/args.gn <<'A'
+          is_debug=false
+          target_cpu="x64"
+          symbol_level=0
+          use_siso=false
+          v8_enable_sandbox=false
+          cppgc_enable_caged_heap=false
+          v8_enable_drumbrake=true
+          v8_drumbrake_bounds_checks=true
+          v8_enable_builtins_profiling=true
+          A
+          sed -i 's/^ *//' out/p/args.gn
+          gn gen out/p
+          n=third_party/ninja/ninja; [ -x "$n" ] || n=ninja
+          "$n" -C out/p d8 | tail -5
+      - run: |
+          cd "$RUNNER_TEMP/w/JetStream"; d8="$RUNNER_TEMP/w/v8/out/p/d8"; out="$RUNNER_TEMP/w/profile"; mkdir -p "$out"
+          # One process per test: a test that needs too long without JIT must not cost the others.
+          tests="$(node -e '
+            const s = require("fs").readFileSync("JetStreamDriver.js", "utf8"), names = new Set();
+            for (const m of s.matchAll(/name:\s*["\x27`]([\w.\-+ ]+)["\x27`]/g)) names.add(m[1]);
+            console.log([...names].join("\n"))' | grep -viE 'wasm|workers|segmentation|-SP$|test')"
+          echo "$tests"
+          echo "$tests" | xargs -P 4 -I{} sh -c 't="$1"; f="$(echo "$t" | tr -c "A-Za-z0-9\n" _)"; timeout 1500 "$2" --jitless --turbo-profiling-output="$3/$f.pgo" cli.js -- --iteration-count=4 --worst-case-count=1 "$t" > "$3/$f.log" 2>&1; echo "$t: $? $(tail -1 "$3/$f.log" | cut -c1-120)"' _ {} "$d8" "$out"
+          ls -la "$out" | head -80
+      - run: |
+          cd "$RUNNER_TEMP/w"; t=v8/tools/builtins-pgo; mkdir -p hints result
+          for f in profile/*.pgo; do [ -s "$f" ] && python3 $t/get_hints.py "$f" "hints/$(basename "$f" .pgo).hints" || true; done
+          # Every test has one vote for each branch; ties leave the branch open.
+          python3 $t/combine_hints.py diff 1 result/v8-jitless.profile $(for f in hints/*.hints; do echo "$f 1"; done)
+          wc -l result/*; cp v8/out/p/args.gn result/; tar czf result/hints.tgz hints
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: v8-profile, path: "${{ runner.temp }}/w/result", retention-days: 30 }

@@ -338,7 +338,7 @@ index 0000000000..3b9fef9517
 +#endif  // CONTENT_SHELL_BROWSER_SOLEN_TABS_IOS_H_
 diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
 new file mode 100644
-index 0000000000..f0107712e7
+index 0000000000..8682f04068
 --- /dev/null
 +++ b/content/shell/browser/solen_tabs_ios.mm
 @@ -0,0 +1,537 @@
@@ -368,10 +368,10 @@ index 0000000000..f0107712e7
 +#include "content/public/browser/render_frame_host.h"
 +#include "content/public/browser/render_widget_host_view.h"
 +#include "content/public/browser/ssl_status.h"
-+#include "content/public/browser/stop_find_action.h"
 +#include "content/public/browser/web_contents.h"
 +#include "content/public/browser/web_contents_observer.h"
 +#include "components/viz/common/frame_sinks/copy_output_result.h"
++#include "content/public/common/stop_find_action.h"
 +#include "content/shell/browser/shell.h"
 +#include "content/shell/browser/shell_browser_context.h"
 +#include "content/shell/browser/shell_content_browser_client.h"

@@ -362,10 +362,10 @@ struct TransferRow: View {
 /// The HTML format that every desktop browser reads and writes.
 enum BookmarkFile {
     static func read(_ text: String) -> [Page] {
-        text.matches(of: /(?i)<a\s[^>]*?href="([^"]+)"[^>]*>(.*?)<\/a>/).compactMap { found in
+        text.matches(of: #/(?i)<a\s[^>]*?href="([^"]+)"[^>]*>(.*?)</a>/#).compactMap { found in
             let address = plain(String(found.1))
             guard address.hasPrefix("http") else { return nil }
-            let title = plain(found.2.replacing(/<[^>]*>/, with: ""))
+            let title = plain(found.2.replacing(#/<[^>]*>/#, with: ""))
             return Page(title: title.isEmpty ? address : title, address: address)
         }
     }

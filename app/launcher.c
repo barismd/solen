@@ -104,6 +104,8 @@ int main(int argc, char **argv) {
   static const char *args[64] = {
     "Solen", "--single-process", "--enable-logging=stderr", "--vmodule=gpu_init=1",
     script, tiles, "--disable-features=BackForwardCache", "--enable-blink-features=WebShare",
+    // Dates are chosen with the system's picker; Blink's own does not exist on iOS and ends the process.
+    "--disable-blink-features=InputMultipleFieldsUI,InputMultipleFieldsUIWithPointerChecks",
   };
   static char home[1024], path[1100], old[1100], extra[4096];
   int n = 0;

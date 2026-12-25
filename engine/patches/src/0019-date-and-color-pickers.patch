@@ -1,0 +1,289 @@
+diff --git a/content/browser/date_time_chooser/ios/date_time_chooser_coordinator.mm b/content/browser/date_time_chooser/ios/date_time_chooser_coordinator.mm
+index 528fd724c2..d133e0c336 100644
+--- a/content/browser/date_time_chooser/ios/date_time_chooser_coordinator.mm
++++ b/content/browser/date_time_chooser/ios/date_time_chooser_coordinator.mm
+@@ -31,7 +31,7 @@
+   _dateTimeChooserController = [[DateTimeChooserViewController alloc]
+       initWithConfigs:std::move(configs)];
+   _dateTimeChooserController.delegate = _dateTimeChooserMediator;
+-  _dateTimeChooserController.view.backgroundColor = [UIColor whiteColor];
++  _dateTimeChooserController.view.backgroundColor = UIColor.systemBackgroundColor;
+   _dateTimeChooserController.modalInPresentation = true;
+   _dateTimeChooserController.modalPresentationStyle =
+       UIModalPresentationPopover;
+@@ -39,8 +39,12 @@
+       _dateTimeChooserController;
+   _dateTimeChooserController.popoverPresentationController.sourceView =
+       baseViewController.view;
++  // Solen: in the middle; the page does not say where the field is.
++  const CGRect bounds = baseViewController.view.bounds;
+   _dateTimeChooserController.popoverPresentationController.sourceRect =
+-      baseViewController.view.bounds;
++      CGRectMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds), 1, 1);
++  _dateTimeChooserController.popoverPresentationController
++      .permittedArrowDirections = 0;
+ 
+   [baseViewController presentViewController:_dateTimeChooserController
+                                    animated:true
+diff --git a/content/browser/date_time_chooser/ios/date_time_chooser_view_controller.mm b/content/browser/date_time_chooser/ios/date_time_chooser_view_controller.mm
+index 8321d8b183..d1c6cedb99 100644
+--- a/content/browser/date_time_chooser/ios/date_time_chooser_view_controller.mm
++++ b/content/browser/date_time_chooser/ios/date_time_chooser_view_controller.mm
+@@ -4,6 +4,8 @@
+ 
+ #import "content/browser/date_time_chooser/ios/date_time_chooser_view_controller.h"
+ 
++#include <cmath>
++
+ #import "base/notreached.h"
+ #import "content/browser/date_time_chooser/ios/date_time_chooser_util.h"
+ #import "third_party/blink/public/mojom/choosers/date_time_chooser.mojom.h"
+@@ -17,6 +19,9 @@ const CGFloat kToolBarHeight = 44;
+ // Initalized time for the date picker. For TEXT_INPUT_TYPE_MONTH, it is the
+ // number of month. Otherwise, it's in milliseconds.
+ @property(nonatomic, assign) NSInteger initTime;
++// The range the page allows, in milliseconds.
++@property(nonatomic, assign) double minimum;
++@property(nonatomic, assign) double maximum;
+ // Updated with the selected date in the date picker
+ @property(nonatomic, strong) NSDate* selectedDate;
+ @end
+@@ -29,9 +34,30 @@ const CGFloat kToolBarHeight = 44;
+   }
+   _delegate = nil;
+   _type = configs->dialog_type;
+-  _initTime = configs->dialog_value;
+-  // TODO(crbug.com/40274667): Handle other values in `configs` such as minimum
+-  // or maximum.
++  _minimum = configs->minimum;
++  _maximum = configs->maximum;
++  if (std::isfinite(configs->dialog_value)) {
++    _initTime = configs->dialog_value;
++  } else {
++    // Solen: an empty field starts with the present day and minute, in the
++    // phone's time zone.
++    NSDate* now = [NSDate date];
++    const NSInteger minutes =
++        (now.timeIntervalSince1970 +
++         [NSTimeZone.localTimeZone secondsFromGMTForDate:now]) /
++        60;
++    if (_type == ui::TextInputType::TEXT_INPUT_TYPE_MONTH) {
++      _initTime = GetNumberOfMonthsFromDate(
++          [NSDate dateWithTimeIntervalSince1970:minutes * 60.0]);
++    } else if (_type == ui::TextInputType::TEXT_INPUT_TYPE_TIME) {
++      _initTime = minutes % (24 * 60) * 60000;
++    } else if (_type == ui::TextInputType::TEXT_INPUT_TYPE_DATE ||
++               _type == ui::TextInputType::TEXT_INPUT_TYPE_WEEK) {
++      _initTime = minutes / (24 * 60) * (24 * 60) * 60000;
++    } else {
++      _initTime = minutes * 60000;
++    }
++  }
+   return self;
+ }
+ 
+@@ -78,7 +104,22 @@ const CGFloat kToolBarHeight = 44;
+   datePicker.datePickerMode = mode;
+   datePicker.preferredDatePickerStyle = style;
+ 
++  // Solen: iOS does not know every year the web does.
++  const double kFarthest = 6.2e13;
++  if (self.type != ui::TextInputType::TEXT_INPUT_TYPE_MONTH &&
++      self.type != ui::TextInputType::TEXT_INPUT_TYPE_TIME) {
++    if (std::abs(self.minimum) < kFarthest) {
++      datePicker.minimumDate =
++          [NSDate dateWithTimeIntervalSince1970:self.minimum / 1000];
++    }
++    if (std::abs(self.maximum) < kFarthest) {
++      datePicker.maximumDate =
++          [NSDate dateWithTimeIntervalSince1970:self.maximum / 1000];
++    }
++  }
++
+   [datePicker setDate:initValue animated:FALSE];
++  self.selectedDate = datePicker.date;
+   [datePicker addTarget:self
+                  action:@selector(datePickerValueChanged:)
+        forControlEvents:UIControlEventValueChanged];
+@@ -152,11 +193,15 @@ const CGFloat kToolBarHeight = 44;
+   verticalStack.layoutMargins = UIEdgeInsetsMake(0, 0, 0, 0);
+   verticalStack.translatesAutoresizingMaskIntoConstraints = NO;
+   [self.view addSubview:verticalStack];
+-  [self.view setBounds:CGRectMake(CGRectGetMinX(datePicker.bounds),
+-                                  CGRectGetMinY(datePicker.bounds),
+-                                  CGRectGetWidth(datePicker.bounds),
+-                                  CGRectGetHeight(datePicker.bounds) +
+-                                      CGRectGetHeight(toolbar.bounds))];
++  UILayoutGuide* safe = self.view.safeAreaLayoutGuide;
++  [NSLayoutConstraint activateConstraints:@[
++    [verticalStack.topAnchor constraintEqualToAnchor:safe.topAnchor],
++    [verticalStack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
++    [verticalStack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
++    [verticalStack.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
++  ]];
++  self.preferredContentSize = [verticalStack
++      systemLayoutSizeFittingSize:UILayoutFittingCompressedSize];
+ }
+ 
+ @end
+diff --git a/content/shell/browser/color_chooser/shell_color_chooser_ios.h b/content/shell/browser/color_chooser/shell_color_chooser_ios.h
+index 1ea33fbd3e..3ff6a59efc 100644
+--- a/content/shell/browser/color_chooser/shell_color_chooser_ios.h
++++ b/content/shell/browser/color_chooser/shell_color_chooser_ios.h
+@@ -5,9 +5,9 @@
+ #ifndef CONTENT_SHELL_BROWSER_COLOR_CHOOSER_SHELL_COLOR_CHOOSER_IOS_H_
+ #define CONTENT_SHELL_BROWSER_COLOR_CHOOSER_SHELL_COLOR_CHOOSER_IOS_H_
+ 
++#include <memory>
+ #include <vector>
+ 
+-#include "base/memory/raw_ptr.h"
+ #include "content/public/browser/color_chooser.h"
+ #include "third_party/blink/public/mojom/choosers/color_chooser.mojom-forward.h"
+ 
+@@ -37,7 +37,9 @@ class ShellColorChooserIOS : public ColorChooser {
+   void SetSelectedColor(SkColor color) override;
+ 
+  private:
+-  raw_ptr<WebContents> web_contents_;
++  // The picker and its delegate.
++  struct Picker;
++  std::unique_ptr<Picker> picker_;
+ };
+ 
+ }  // namespace content
+diff --git a/content/shell/browser/color_chooser/shell_color_chooser_ios.mm b/content/shell/browser/color_chooser/shell_color_chooser_ios.mm
+index 6376ae436c..a1e071e193 100644
+--- a/content/shell/browser/color_chooser/shell_color_chooser_ios.mm
++++ b/content/shell/browser/color_chooser/shell_color_chooser_ios.mm
+@@ -4,17 +4,110 @@
+ 
+ #include "content/shell/browser/color_chooser/shell_color_chooser_ios.h"
+ 
++#import <UIKit/UIKit.h>
++
++#include <algorithm>
++
++#include "base/memory/weak_ptr.h"
++#include "content/public/browser/web_contents.h"
++#include "third_party/blink/public/mojom/choosers/color_chooser.mojom.h"
++#include "third_party/skia/include/core/SkColor.h"
++
++namespace {
++
++UIColor* ToUIColor(SkColor color) {
++  return [UIColor colorWithRed:SkColorGetR(color) / 255.0
++                         green:SkColorGetG(color) / 255.0
++                          blue:SkColorGetB(color) / 255.0
++                         alpha:1];
++}
++
++SkColor ToSkColor(UIColor* color) {
++  CGFloat red = 0, green = 0, blue = 0, alpha = 0;
++  [color getRed:&red green:&green blue:&blue alpha:&alpha];
++  // Colors outside of sRGB have parts below 0 or above 1.
++  auto part = [](CGFloat value) {
++    return static_cast<U8CPU>(std::clamp<CGFloat>(value, 0, 1) * 255 + 0.5);
++  };
++  return SkColorSetRGB(part(red), part(green), part(blue));
++}
++
++}  // namespace
++
++@interface SolenColorPickerDelegate
++    : NSObject <UIColorPickerViewControllerDelegate>
++@end
++
++@implementation SolenColorPickerDelegate {
++  base::WeakPtr<content::WebContents> _contents;
++}
++
++- (instancetype)initWithContents:(base::WeakPtr<content::WebContents>)contents {
++  if ((self = [super init])) {
++    _contents = contents;
++  }
++  return self;
++}
++
++- (void)colorPickerViewController:(UIColorPickerViewController*)controller
++                   didSelectColor:(UIColor*)color
++                     continuously:(BOOL)continuously {
++  if (_contents) {
++    _contents->DidChooseColorInColorChooser(ToSkColor(color));
++  }
++}
++
++- (void)colorPickerViewControllerDidFinish:
++    (UIColorPickerViewController*)controller {
++  if (_contents) {
++    // Deletes the chooser.
++    _contents->DidEndColorChooser();
++  }
++}
++
++@end
++
+ namespace content {
+ 
++struct ShellColorChooserIOS::Picker {
++  UIColorPickerViewController* __strong controller;
++  SolenColorPickerDelegate* __strong delegate;
++};
++
+ ShellColorChooserIOS::ShellColorChooserIOS(
+     content::WebContents* web_contents,
+     SkColor initial_color,
+     const std::vector<blink::mojom::ColorSuggestionPtr>& suggestions)
+-    : web_contents_(web_contents) {
+-  // TODO(crbug.com/40276929): Show a color chooser using UI components on iOS.
++    : picker_(std::make_unique<Picker>()) {
++  UIColorPickerViewController* controller =
++      [[UIColorPickerViewController alloc] init];
++  picker_->controller = controller;
++  picker_->delegate = [[SolenColorPickerDelegate alloc]
++      initWithContents:web_contents->GetWeakPtr()];
++  controller.delegate = picker_->delegate;
++  controller.supportsAlpha = NO;
++  controller.selectedColor = ToUIColor(initial_color);
++
++  UIViewController* top = web_contents->GetTopLevelNativeWindow()
++                              .Get()
++                              .rootViewController;
++  while (top.presentedViewController &&
++         !top.presentedViewController.beingDismissed) {
++    top = top.presentedViewController;
++  }
++  controller.modalPresentationStyle = UIModalPresentationPopover;
++  UIPopoverPresentationController* popover =
++      controller.popoverPresentationController;
++  popover.sourceView = top.view;
++  popover.sourceRect = CGRectMake(CGRectGetMidX(top.view.bounds),
++                                  CGRectGetMidY(top.view.bounds), 1, 1);
++  popover.permittedArrowDirections = 0;
++  [top presentViewController:controller animated:YES completion:nil];
+ }
+ 
+-ShellColorChooserIOS::~ShellColorChooserIOS() = default;
++ShellColorChooserIOS::~ShellColorChooserIOS() {
++  End();
++}
+ 
+ // static
+ std::unique_ptr<ColorChooser> ShellColorChooserIOS::OpenColorChooser(
+@@ -26,10 +119,14 @@ std::unique_ptr<ColorChooser> ShellColorChooserIOS::OpenColorChooser(
+ }
+ 
+ void ShellColorChooserIOS::End() {
+-  // TODO(crbug.com/40276929): Close the color chooser.
++  picker_->controller.delegate = nil;
++  if (picker_->controller.presentingViewController) {
++    [picker_->controller dismissViewControllerAnimated:YES completion:nil];
++  }
+ }
+ 
+ void ShellColorChooserIOS::SetSelectedColor(SkColor color) {
+-}  // TODO(crbug.com/40276929): Set the color.
++  picker_->controller.selectedColor = ToUIColor(color);
++}
+ 
+ }  // namespace content

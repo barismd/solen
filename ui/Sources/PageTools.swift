@@ -365,7 +365,7 @@ enum BookmarkFile {
         text.matches(of: #/(?i)<a\s[^>]*?href="([^"]+)"[^>]*>(.*?)</a>/#).compactMap { found -> Page? in
             let address = plain(String(found.1))
             guard address.hasPrefix("http") else { return nil }
-            let title = plain(found.2.replacing(#/<[^>]*>/#, with: ""))
+            let title = plain(String(found.2.replacing(#/<[^>]*>/#, with: "")))
             return Page(title: title.isEmpty ? address : title, address: address)
         }
     }

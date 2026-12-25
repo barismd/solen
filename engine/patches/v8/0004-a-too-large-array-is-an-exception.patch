@@ -1,0 +1,21 @@
+diff --git a/src/heap/heap.cc b/src/heap/heap.cc
+index f60c3f5e..5dbeb31c 100644
+--- a/src/heap/heap.cc
++++ b/src/heap/heap.cc
+@@ -2798,9 +2798,13 @@ void* Heap::AllocateExternalBackingStore(
+   if (result || always_allocate()) {
+     return result;
+   }
+-  std::ignore = allocator()->RetryCustomAllocate(
+-      [&]() { return result = allocate(byte_length); }, AllocationType::kOld,
+-      GarbageCollectionReason::kAllocationFailure);
++  // Not RetryCustomAllocate(): it ends in a last resort, which reports a full
++  // heap, and the embedder then gives up the page. Here a script only asked for
++  // more than there is and gets an exception.
++  for (int i = 0; i < 2 && !result; i++) {
++    CollectGarbage(OLD_SPACE, GarbageCollectionReason::kExternalMemoryPressure);
++    result = allocate(byte_length);
++  }
+   return result;
+ }
+ 

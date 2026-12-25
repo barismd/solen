@@ -67,6 +67,7 @@ final class SolenBrowser: NSObject, SolenUI {
     }
 
     func tabWantsFocus(_ tab: any SolenTab) { model.show(tab) }
+    func holdOrientations(_ orientations: UIInterfaceOrientationMask) { controller.orientations = orientations }
 
     func tab(_ tab: any SolenTab, share items: [Any], completion: @escaping (Bool) -> Void) {
         controller.share(items, completion)

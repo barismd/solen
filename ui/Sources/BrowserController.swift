@@ -220,6 +220,18 @@ final class BrowserController: UIViewController {
         view.layoutIfNeeded()
     }
 
+    /// What a page in full screen asked for.
+    var orientations = UIInterfaceOrientationMask.all {
+        didSet {
+            guard orientations != oldValue else { return }
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+            view.window?.windowScene?.requestGeometryUpdate(.iOS(interfaceOrientations: orientations)) { _ in }
+        }
+    }
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        orientations != .all ? orientations : traitCollection.userInterfaceIdiom == .pad ? .all : .allButUpsideDown
+    }
+
     override var prefersStatusBarHidden: Bool { fullscreen }
     override var prefersHomeIndicatorAutoHidden: Bool { fullscreen }
 

@@ -1,0 +1,543 @@
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+index ff9bdd1..1604be6 100644
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -2825,7 +2825,8 @@ source_set("browser") {
+       "renderer_host/render_widget_host_view_ios.mm",
+       "renderer_host/web_menu_runner_ios.h",
+       "renderer_host/web_menu_runner_ios.mm",
+-      "speech/tts_ios.mm",
++      "speech/tts_mac.h",
++      "speech/tts_mac.mm",
+       "web_contents/web_contents_view_ios.h",
+       "web_contents/web_contents_view_ios.mm",
+     ]
+@@ -2860,7 +2861,10 @@ source_set("browser") {
+       ]
+     }
+ 
+-    frameworks += [ "IOSurface.framework" ]
++    frameworks += [
++      "AVFAudio.framework",
++      "IOSurface.framework",
++    ]
+     deps += [
+       "//build:ios_buildflags",
+       "//components/strings",
+diff --git a/content/browser/speech/tts_mac.mm b/content/browser/speech/tts_mac.mm
+index ce561ad..66d00e4 100644
+--- a/content/browser/speech/tts_mac.mm
++++ b/content/browser/speech/tts_mac.mm
+@@ -5,7 +5,6 @@
+ #import "content/browser/speech/tts_mac.h"
+ 
+ #import <AVFAudio/AVFAudio.h>
+-#import <AppKit/AppKit.h>
+ #include <objc/runtime.h>
+ 
+ #include <algorithm>
+@@ -19,8 +18,15 @@
+ #include "base/task/task_traits.h"
+ #include "base/task/thread_pool.h"
+ #include "base/values.h"
++#include "build/build_config.h"
+ #include "content/public/browser/tts_controller.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#import <AppKit/AppKit.h>
++#else
++#import <UIKit/UIKit.h>
++#endif
++
+ namespace {
+ 
+ constexpr int kNoLength = -1;
+@@ -91,6 +97,7 @@ TtsPlatformImplMacBackgroundWorker::GetSystemDefaultVoice() {
+     voice = [AVSpeechSynthesisVoice voiceWithIdentifier:selected_voice_id];
+   }
+ 
++#if BUILDFLAG(IS_MAC)
+   // Attempt 2: Get the user-selected voice from the deprecated
+   // NSSpeechSynthesizer API.
+   if (!voice) {
+@@ -100,6 +107,7 @@ TtsPlatformImplMacBackgroundWorker::GetSystemDefaultVoice() {
+ #pragma clang diagnostic pop
+   voice = [AVSpeechSynthesisVoice voiceWithIdentifier:default_voice_identifier];
+   }
++#endif
+ 
+   // Fallback to the default voice for the system's language and location if we
+   // are unable to get the user-selected voice. This is the next most-specific
+@@ -469,7 +477,11 @@ TtsPlatformImplMac::TtsPlatformImplMac()
+       delegate_([[ChromeTtsDelegate alloc] initWithPlatformImplMac:this]) {
+   speech_synthesizer_.delegate = delegate_;
+   application_active_observer_ = [NSNotificationCenter.defaultCenter
++#if BUILDFLAG(IS_MAC)
+       addObserverForName:NSApplicationWillBecomeActiveNotification
++#else
++      addObserverForName:UIApplicationWillEnterForegroundNotification
++#endif
+                   object:nil
+                    queue:NSOperationQueue.mainQueue
+               usingBlock:^(NSNotification* notification) {
+diff --git a/content/shell/browser/shell_browser_main_parts.cc b/content/shell/browser/shell_browser_main_parts.cc
+index 2563c32..03657c4 100644
+--- a/content/shell/browser/shell_browser_main_parts.cc
++++ b/content/shell/browser/shell_browser_main_parts.cc
+@@ -33,6 +33,7 @@
+ #include "content/shell/browser/shell_browser_context.h"
+ #include "content/shell/browser/shell_content_browser_client.h"
+ #include "content/shell/browser/shell_devtools_manager_delegate.h"
++#include "content/shell/browser/solen_tabs_ios.h"
+ #include "content/shell/browser/shell_platform_delegate.h"
+ #include "content/shell/common/shell_switches.h"
+ #include "device/bluetooth/bluetooth_adapter_factory.h"
+@@ -224,6 +225,7 @@ int ShellBrowserMainParts::PreMainMessageLoopRun() {
+       base::BindRepeating([](const std::string& error) {
+         LOG(ERROR) << "Dropped message: " << error;
+       }));
++  SupportOrientationLock();
+ #endif
+   InitializeBrowserContexts();
+   Shell::Initialize(CreateShellPlatformDelegate());
+diff --git a/content/shell/browser/solen_tabs_ios.h b/content/shell/browser/solen_tabs_ios.h
+index d5dd21f..e467437 100644
+--- a/content/shell/browser/solen_tabs_ios.h
++++ b/content/shell/browser/solen_tabs_ios.h
+@@ -69,6 +69,8 @@ std::unique_ptr<LoginDelegate> CreateSolenLogin(
+     LoginDelegate::LoginAuthRequiredCallback callback);
+ 
+ void SolenTabWantsFocus(WebContents* contents);
++// Lets pages lock the screen's orientation, on iPhones.
++void SupportOrientationLock();
+ 
+ // Whether the user chose to open the site with this wrong certificate.
+ bool SolenAcceptsCertificate(WebContents* contents,
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index 30654b5..e693a55 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -36,6 +36,7 @@
+ #include "content/public/browser/navigation_handle.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_widget_host_view.h"
++#include "content/public/browser/screen_orientation_delegate.h"
+ #include "content/public/browser/ssl_status.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_observer.h"
+@@ -52,6 +53,7 @@
+ #include "net/cert/x509_certificate.h"
+ #include "net/ssl/ssl_info.h"
+ #include "services/device/public/cpp/geolocation/geolocation_system_permission_manager.h"
++#include "services/device/public/mojom/screen_orientation_lock_types.mojom.h"
+ #include "third_party/blink/public/common/permissions/permission_utils.h"
+ #include "skia/ext/skia_utils_ios.h"
+ #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
+@@ -302,6 +304,57 @@ void PageNeedsTooMuchMemory(blink::LocalFrameToken page) {
+                      page));
+ }
+ 
++namespace {
++
++class OrientationLock : public ScreenOrientationDelegate {
++ public:
++  bool FullScreenRequired(WebContents* contents) override { return true; }
++  bool ScreenOrientationProviderSupported(WebContents* contents) override {
++    // iPads decide this themselves, because apps share the screen there.
++    return UIDevice.currentDevice.userInterfaceIdiom ==
++               UIUserInterfaceIdiomPhone &&
++           [GetUi().ui respondsToSelector:@selector(holdOrientations:)];
++  }
++  void Lock(WebContents* contents,
++            device::mojom::ScreenOrientationLockType type) override {
++    using Type = device::mojom::ScreenOrientationLockType;
++    switch (type) {
++      case Type::PORTRAIT_PRIMARY:
++      case Type::PORTRAIT_SECONDARY:
++      case Type::PORTRAIT:
++      case Type::NATURAL:
++        return Hold(UIInterfaceOrientationMaskPortrait);
++      // The web names the turn of the device, UIKit that of the interface.
++      case Type::LANDSCAPE_PRIMARY:
++        return Hold(UIInterfaceOrientationMaskLandscapeRight);
++      case Type::LANDSCAPE_SECONDARY:
++        return Hold(UIInterfaceOrientationMaskLandscapeLeft);
++      case Type::LANDSCAPE:
++        return Hold(UIInterfaceOrientationMaskLandscape);
++      case Type::DEFAULT:
++      case Type::ANY:
++        return Hold(UIInterfaceOrientationMaskAll);
++    }
++  }
++  void Unlock(WebContents* contents) override {
++    Hold(UIInterfaceOrientationMaskAll);
++  }
++
++ private:
++  void Hold(UIInterfaceOrientationMask orientations) {
++    if ([GetUi().ui respondsToSelector:@selector(holdOrientations:)]) {
++      [GetUi().ui holdOrientations:orientations];
++    }
++  }
++};
++
++}  // namespace
++
++void SupportOrientationLock() {
++  static base::NoDestructor<OrientationLock> lock;
++  WebContents::SetScreenOrientationDelegate(lock.get());
++}
++
+ bool SolenIsDark() {
+   UIWindowScene* scene = GetUi().ui.rootViewController.view.window.windowScene;
+   return scene.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
+diff --git a/content/shell/browser/solen_ui_api.h b/content/shell/browser/solen_ui_api.h
+index c36ea99..0d66f23 100644
+--- a/content/shell/browser/solen_ui_api.h
++++ b/content/shell/browser/solen_ui_api.h
+@@ -159,6 +159,8 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+                              image:(nullable NSString*)image;
+ 
+ @optional
++// A page in full screen wants to be seen this way; all orientations end that.
++- (void)holdOrientations:(UIInterfaceOrientationMask)orientations;
+ // A chrome.* function that the interface implements. `extensionId` is empty for
+ // the Chrome Web Store page (webstorePrivate). `tabId`: the calling tab or -1.
+ // `result`: a JSON array of the callback's arguments; nil without an error
+diff --git a/media/base/media_switches.cc b/media/base/media_switches.cc
+index e6128e4..0fd7dde 100644
+--- a/media/base/media_switches.cc
++++ b/media/base/media_switches.cc
+@@ -901,7 +901,7 @@ BASE_FEATURE(kPictureInPictureMuteControl, base::FEATURE_ENABLED_BY_DEFAULT);
+ 
+ // Allows usage of OS-level (platform) audio encoders.
+ BASE_FEATURE(kPlatformAudioEncoder,
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_ANDROID)
+              base::FEATURE_ENABLED_BY_DEFAULT
+ #else
+              base::FEATURE_DISABLED_BY_DEFAULT
+diff --git a/services/device/generic_sensor/BUILD.gn b/services/device/generic_sensor/BUILD.gn
+index 4368c3a..391f70a 100644
+--- a/services/device/generic_sensor/BUILD.gn
++++ b/services/device/generic_sensor/BUILD.gn
+@@ -70,6 +70,14 @@ source_set("generic_sensor") {
+     deps += [ ":jni_headers" ]
+   }
+ 
++  if (is_ios) {
++    sources += [
++      "platform_sensor_provider_ios.h",
++      "platform_sensor_provider_ios.mm",
++    ]
++    frameworks = [ "CoreMotion.framework" ]
++  }
++
+   if (is_mac) {
+     sources += [
+       "platform_sensor_provider_mac.cc",
+diff --git a/services/device/generic_sensor/platform_sensor_provider.cc b/services/device/generic_sensor/platform_sensor_provider.cc
+index 4a7c4eb..ca04ba6 100644
+--- a/services/device/generic_sensor/platform_sensor_provider.cc
++++ b/services/device/generic_sensor/platform_sensor_provider.cc
+@@ -14,6 +14,8 @@
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "services/device/generic_sensor/platform_sensor_provider_mac.h"
++#elif BUILDFLAG(IS_IOS)
++#include "services/device/generic_sensor/platform_sensor_provider_ios.h"
+ #elif BUILDFLAG(IS_ANDROID)
+ #include "services/device/generic_sensor/platform_sensor_provider_android.h"
+ #elif BUILDFLAG(IS_WIN)
+@@ -61,6 +63,8 @@ PlatformSensorProvider::~PlatformSensorProvider() {
+ std::unique_ptr<PlatformSensorProvider> PlatformSensorProvider::Create() {
+ #if BUILDFLAG(IS_MAC)
+   return std::make_unique<PlatformSensorProviderMac>();
++#elif BUILDFLAG(IS_IOS)
++  return std::make_unique<PlatformSensorProviderIOS>();
+ #elif BUILDFLAG(IS_ANDROID)
+   return std::make_unique<PlatformSensorProviderAndroid>();
+ #elif BUILDFLAG(IS_WIN)
+diff --git a/services/device/generic_sensor/platform_sensor_provider_ios.h b/services/device/generic_sensor/platform_sensor_provider_ios.h
+new file mode 100644
+index 0000000..381e3e9
+--- /dev/null
++++ b/services/device/generic_sensor/platform_sensor_provider_ios.h
+@@ -0,0 +1,35 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef SERVICES_DEVICE_GENERIC_SENSOR_PLATFORM_SENSOR_PROVIDER_IOS_H_
++#define SERVICES_DEVICE_GENERIC_SENSOR_PLATFORM_SENSOR_PROVIDER_IOS_H_
++
++#include "base/memory/weak_ptr.h"
++#include "services/device/generic_sensor/platform_sensor_provider.h"
++
++namespace device {
++
++// Movement and orientation from Core Motion. There is no light sensor for apps,
++// and no absolute orientation without the user's location.
++class PlatformSensorProviderIOS : public PlatformSensorProvider {
++ public:
++  PlatformSensorProviderIOS();
++  PlatformSensorProviderIOS(const PlatformSensorProviderIOS&) = delete;
++  PlatformSensorProviderIOS& operator=(const PlatformSensorProviderIOS&) =
++      delete;
++  ~PlatformSensorProviderIOS() override;
++
++  base::WeakPtr<PlatformSensorProvider> AsWeakPtr() override;
++
++ protected:
++  void CreateSensorInternal(mojom::SensorType type,
++                            CreateSensorCallback callback) override;
++
++ private:
++  base::WeakPtrFactory<PlatformSensorProviderIOS> weak_factory_{this};
++};
++
++}  // namespace device
++
++#endif  // SERVICES_DEVICE_GENERIC_SENSOR_PLATFORM_SENSOR_PROVIDER_IOS_H_
+diff --git a/services/device/generic_sensor/platform_sensor_provider_ios.mm b/services/device/generic_sensor/platform_sensor_provider_ios.mm
+new file mode 100644
+index 0000000..b20497a
+--- /dev/null
++++ b/services/device/generic_sensor/platform_sensor_provider_ios.mm
+@@ -0,0 +1,162 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "services/device/generic_sensor/platform_sensor_provider_ios.h"
++
++#import <CoreMotion/CoreMotion.h>
++
++#include <algorithm>
++#include <memory>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "services/device/generic_sensor/orientation_euler_angles_fusion_algorithm_using_quaternion.h"
++#include "services/device/generic_sensor/platform_sensor.h"
++#include "services/device/generic_sensor/platform_sensor_fusion.h"
++
++namespace device {
++
++namespace {
++
++constexpr double kGravity = 9.80665;
++constexpr double kMaxFrequency = 60;
++
++// Apple wants one of these in an app.
++CMMotionManager* Motion() {
++  static CMMotionManager* motion = [[CMMotionManager alloc] init];
++  return motion;
++}
++int g_running = 0;
++
++class PlatformSensorIOS : public PlatformSensor {
++ public:
++  PlatformSensorIOS(mojom::SensorType type,
++                    SensorReadingSharedBuffer* buffer,
++                    base::WeakPtr<PlatformSensorProvider> provider)
++      : PlatformSensor(type, buffer, std::move(provider)) {}
++
++  mojom::ReportingMode GetReportingMode() override {
++    return mojom::ReportingMode::ON_CHANGE;
++  }
++  PlatformSensorConfiguration GetDefaultConfiguration() override {
++    return PlatformSensorConfiguration(kMaxFrequency);
++  }
++  double GetMaximumSupportedFrequency() override { return kMaxFrequency; }
++  bool CheckSensorConfiguration(
++      const PlatformSensorConfiguration& configuration) override {
++    return configuration.frequency() > 0 &&
++           configuration.frequency() <= kMaxFrequency;
++  }
++
++ protected:
++  ~PlatformSensorIOS() override { StopSensor(); }
++
++  bool StartSensor(const PlatformSensorConfiguration& configuration) override {
++    if (!timer_.IsRunning() && g_running++ == 0) {
++      Motion().deviceMotionUpdateInterval = 1 / kMaxFrequency;
++      [Motion() startDeviceMotionUpdatesUsingReferenceFrame:
++                    CMAttitudeReferenceFrameXArbitraryZVertical];
++    }
++    timer_.Start(FROM_HERE, base::Seconds(1 / configuration.frequency()), this,
++                 &PlatformSensorIOS::Read);
++    return true;
++  }
++
++  void StopSensor() override {
++    if (!timer_.IsRunning()) {
++      return;
++    }
++    timer_.Stop();
++    if (--g_running == 0) {
++      [Motion() stopDeviceMotionUpdates];
++    }
++  }
++
++ private:
++  void Read() {
++    CMDeviceMotion* now = Motion().deviceMotion;
++    if (!now) {
++      return;
++    }
++    SensorReading reading;
++    reading.raw.timestamp =
++        (base::TimeTicks::Now() - base::TimeTicks()).InSecondsF();
++    // The web wants what an accelerometer measures: a device that lies on a
++    // table is pushed upwards. Core Motion turns that around.
++    const auto set = [&reading](double x, double y, double z) {
++      reading.accel.x = -x * kGravity;
++      reading.accel.y = -y * kGravity;
++      reading.accel.z = -z * kGravity;
++    };
++    const CMAcceleration user = now.userAcceleration, down = now.gravity;
++    switch (GetType()) {
++      case mojom::SensorType::ACCELEROMETER:
++        set(user.x + down.x, user.y + down.y, user.z + down.z);
++        break;
++      case mojom::SensorType::LINEAR_ACCELERATION:
++        set(user.x, user.y, user.z);
++        break;
++      case mojom::SensorType::GRAVITY:
++        set(down.x, down.y, down.z);
++        break;
++      case mojom::SensorType::GYROSCOPE:
++        reading.gyro.x = now.rotationRate.x;
++        reading.gyro.y = now.rotationRate.y;
++        reading.gyro.z = now.rotationRate.z;
++        break;
++      default: {
++        const CMQuaternion turn = now.attitude.quaternion;
++        reading.orientation_quat.x = turn.x;
++        reading.orientation_quat.y = turn.y;
++        reading.orientation_quat.z = turn.z;
++        reading.orientation_quat.w = turn.w;
++      }
++    }
++    UpdateSharedBufferAndNotifyClients(reading);
++  }
++
++  base::RepeatingTimer timer_;
++};
++
++}  // namespace
++
++PlatformSensorProviderIOS::PlatformSensorProviderIOS() = default;
++PlatformSensorProviderIOS::~PlatformSensorProviderIOS() = default;
++
++base::WeakPtr<PlatformSensorProvider> PlatformSensorProviderIOS::AsWeakPtr() {
++  return weak_factory_.GetWeakPtr();
++}
++
++void PlatformSensorProviderIOS::CreateSensorInternal(
++    mojom::SensorType type,
++    CreateSensorCallback callback) {
++  if (!Motion().deviceMotionAvailable) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  switch (type) {
++    case mojom::SensorType::ACCELEROMETER:
++    case mojom::SensorType::LINEAR_ACCELERATION:
++    case mojom::SensorType::GRAVITY:
++    case mojom::SensorType::GYROSCOPE:
++    case mojom::SensorType::RELATIVE_ORIENTATION_QUATERNION:
++      std::move(callback).Run(base::MakeRefCounted<PlatformSensorIOS>(
++          type, GetSensorReadingSharedBufferForType(type), AsWeakPtr()));
++      return;
++    case mojom::SensorType::RELATIVE_ORIENTATION_EULER_ANGLES:
++      PlatformSensorFusion::Create(
++          AsWeakPtr(),
++          std::make_unique<OrientationEulerAnglesFusionAlgorithmUsingQuaternion>(
++              /*absolute=*/false),
++          std::move(callback));
++      return;
++    default:
++      std::move(callback).Run(nullptr);
++  }
++}
++
++}  // namespace device
+diff --git a/services/shape_detection/BUILD.gn b/services/shape_detection/BUILD.gn
+index 1b8fd99..7a077af 100644
+--- a/services/shape_detection/BUILD.gn
++++ b/services/shape_detection/BUILD.gn
+@@ -30,7 +30,7 @@ source_set("lib") {
+     "//services/shape_detection/public/mojom",
+   ]
+ 
+-  if (is_mac) {
++  if (is_apple) {
+     sources += [
+       "detection_utils_mac.h",
+       "detection_utils_mac.mm",
+@@ -68,7 +68,7 @@ source_set("lib") {
+     ]
+   }
+ 
+-  if (is_mac) {
++  if (is_apple) {
+     # On macOS there is a barcode detection API available from the platform.
+     sources += [
+       "barcode_detection_impl_mac_vision.h",
+diff --git a/services/shape_detection/shape_detection_service.cc b/services/shape_detection/shape_detection_service.cc
+index 482a00a..96d228b 100644
+--- a/services/shape_detection/shape_detection_service.cc
++++ b/services/shape_detection/shape_detection_service.cc
+@@ -17,7 +17,7 @@
+ #include "services/shape_detection/shape_detection_jni_headers/InterfaceRegistrar_jni.h"
+ #endif
+ 
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_APPLE)
+ #include "services/shape_detection/barcode_detection_provider_mac.h"
+ #elif BUILDFLAG(IS_ANDROID)
+ // No C++ code, barcode detection comes from Java.
+@@ -30,7 +30,7 @@
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include "services/shape_detection/face_detection_provider_win.h"
+-#elif BUILDFLAG(IS_MAC)
++#elif BUILDFLAG(IS_APPLE)
+ #include "services/shape_detection/face_detection_provider_mac.h"
+ #elif BUILDFLAG(IS_ANDROID)
+ // No C++ code, face detection comes from Java.
+@@ -53,7 +53,7 @@ void ShapeDetectionService::BindBarcodeDetectionProvider(
+   Java_InterfaceRegistrar_bindBarcodeDetectionProvider(
+       base::android::AttachCurrentThread(),
+       receiver.PassPipe().release().value());
+-#elif BUILDFLAG(IS_MAC)
++#elif BUILDFLAG(IS_APPLE)
+   BarcodeDetectionProviderMac::Create(std::move(receiver));
+ #elif BUILDFLAG(GOOGLE_CHROME_BRANDING) && \
+     (BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX))
+@@ -69,7 +69,7 @@ void ShapeDetectionService::BindFaceDetectionProvider(
+   Java_InterfaceRegistrar_bindFaceDetectionProvider(
+       base::android::AttachCurrentThread(),
+       receiver.PassPipe().release().value());
+-#elif BUILDFLAG(IS_MAC)
++#elif BUILDFLAG(IS_APPLE)
+   FaceDetectionProviderMac::Create(std::move(receiver));
+ #elif BUILDFLAG(IS_WIN)
+   FaceDetectionProviderWin::Create(std::move(receiver));
+diff --git a/third_party/blink/renderer/platform/runtime_enabled_features.json5 b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+index 7bb8116..c059c9b 100644
+--- a/third_party/blink/renderer/platform/runtime_enabled_features.json5
++++ b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+@@ -1017,6 +1017,7 @@
+         // platforms. See //services/shape_detection.
+         "Android": "stable",
+         "ChromeOS": "stable",
++        "iOS": "stable",
+         "Mac": "stable",
+         "default": "test",
+       },

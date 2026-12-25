@@ -45,6 +45,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { name: d8, path: "${{ runner.temp }}/d8", run-id: "${{ inputs.from_run || github.run_id }}", github-token: "${{ github.token }}" }
       - run: git clone -q --depth 1 https://github.com/WebKit/JetStream.git "$RUNNER_TEMP/JetStream"
+      - run: chmod +x "$RUNNER_TEMP/d8/d8"  # artifacts lose the executable bit
       - run: python3 engine/v8_bench.py "$RUNNER_TEMP/d8/d8" "$RUNNER_TEMP/JetStream" "$RUNNER_TEMP/out"
         env: { CONFIGS: "${{ inputs.configs }}", TESTS: "${{ inputs.tests }}", SECONDS_PER_TEST: "${{ inputs.seconds }}" }
       - uses: actions/upload-artifact@v4

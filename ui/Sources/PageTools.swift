@@ -135,8 +135,8 @@ extension Tab {
     }
 }
 
-/// Speaks Chromium's DevTools protocol with one page.
-@MainActor final class Debugger {
+/// Speaks Chromium's DevTools protocol with one page. For the main thread, like all of the engine's interface.
+final class Debugger {
     private let page: any SolenTab
     private var last = 0
     private var waiting: [Int: CheckedContinuation<[String: Any]?, Never>] = [:]
@@ -145,11 +145,11 @@ extension Tab {
 
     init?(_ page: any SolenTab) {
         self.page = page
-        let attached = page.attachDebugger? { [weak self] text in MainActor.assumeIsolated { self?.receive(text) } }
+        let attached = page.attachDebugger? { [weak self] text in self?.receive(text) }
         guard attached == true else { return nil }
     }
 
-    func send(_ method: String, _ parameters: [String: Any] = [:]) async -> [String: Any]? {
+    @MainActor func send(_ method: String, _ parameters: [String: Any] = [:]) async -> [String: Any]? {
         last += 1
         let id = last
         guard let data = try? JSONSerialization.data(withJSONObject: ["id": id, "method": method, "params": parameters]), let text = String(data: data, encoding: .utf8) else { return nil }

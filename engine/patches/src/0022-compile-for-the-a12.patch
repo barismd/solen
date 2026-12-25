@@ -1,0 +1,18 @@
+diff --git a/build/config/compiler/BUILD.gn b/build/config/compiler/BUILD.gn
+index 21eeb6f0a5..44e5c7ca2e 100644
+--- a/build/config/compiler/BUILD.gn
++++ b/build/config/compiler/BUILD.gn
+@@ -1429,6 +1429,13 @@ config("compiler_codegen") {
+ 
+   asmflags = cflags
+ 
++  if (is_ios && target_environment == "device" && current_cpu == "arm64") {
++    # Solen: the oldest chip that runs iOS 26. Without this the compiler writes
++    # code for the A7, which has no atomic instructions (LSE, RCPC).
++    cflags += [ "-mcpu=apple-a12" ]
++    rustflags += [ "-Ctarget-cpu=apple-a12" ]
++  }
++
+   if (is_desktop_android && current_cpu == "arm64") {
+     # Android Desktop arm64 devices guarantee at least Armv8.2-A with LSE,
+     # LRCPC, DotProd, and FP16. Pass these as Clang -target-feature flags

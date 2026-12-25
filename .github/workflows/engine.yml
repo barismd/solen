@@ -8,6 +8,7 @@ on:
       minutes: { description: "Time limit per round (minutes since job start)", default: "315", type: string }
       resume_run: { description: "Run ID to resume from (empty: start from scratch)", default: "", type: string }
       resume_artifact: { description: "Name of the partial artifact in that run", default: partial-1, type: string }
+      release: { description: "With Google's speed profile; resume only from runs of the same kind", default: true, type: boolean }
 permissions:
   contents: read
   actions: read
@@ -15,6 +16,7 @@ concurrency: { group: "engine-${{ github.ref }}", cancel-in-progress: false }
 env:
   SOLEN_TARGET: ${{ inputs.target }}
   SOLEN_MINUTES: ${{ inputs.minutes }}
+  SOLEN_RELEASE: ${{ inputs.release && '1' || '' }}
 jobs:
   round1:
     runs-on: macos-26

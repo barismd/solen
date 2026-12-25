@@ -21,6 +21,18 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         case .brave: "https://search.brave.com/search?q="
         }
     }
+    func suggestions(for text: String) -> URL? {
+        let start = switch self {
+        case .google: "https://suggestqueries.google.com/complete/search?client=firefox&q="
+        case .duckduckgo: "https://duckduckgo.com/ac/?type=list&q="
+        case .bing: "https://api.bing.com/osjson.aspx?query="
+        case .yandex: "https://suggest.yandex.com/suggest-ff.cgi?part="
+        case .brave: "https://search.brave.com/api/suggest?q="
+        }
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return text.addingPercentEncoding(withAllowedCharacters: allowed).flatMap { URL(string: start + $0) }
+    }
 }
 
 extension Sequence<Page> {
@@ -320,6 +332,13 @@ final class Model: ObservableObject {
         extensions.removed(tab)
     }
 
+    /// Opens the tab that was closed last, or the given one.
+    func reopen(_ page: Page? = nil) {
+        guard let page = page ?? recentlyClosed.first else { return }
+        takeClosed(page)
+        open(page.address, always: true)
+    }
+
     func takeClosed(_ page: Page) { recentlyClosed.removeAll { $0.id == page.id } }
 
     func close(_ tab: Tab) {
@@ -369,6 +388,7 @@ final class Model: ObservableObject {
         if !tab.isPrivate, let icon = tab.icon, !tab.loading { Icons.keep(icon, for: tab.address) }
         if tab === current { onChange() }
         if tab.address != before.address { save() }
+        if tab.host != URL(string: before.address)?.host() { tab.restoreZoom() }
         extensions.updated(tab, from: before)
     }
 
@@ -477,6 +497,52 @@ final class Model: ObservableObject {
         permissions = [:]
         Icons.clear()
         save()
+        Tab.forgetZooms()
         engine.clearBrowsingData(done)
+    }
+
+    var canClearSite: Bool { engine.responds(to: #selector(SolenEngine.clearBrowsingData(since:host:completion:))) }
+
+    /// Only what is newer.
+    func clear(since date: Date, _ done: @escaping () -> Void) {
+        removeHistory { $0.date >= date }
+        recentlyClosed.removeAll { $0.date >= date }
+        engine.clearBrowsingData?(since: date, host: nil, completion: done)
+    }
+
+    func clearSite(_ host: String, _ done: @escaping () -> Void) {
+        engine.clearBrowsingData?(since: nil, host: host, completion: done)
+    }
+
+    // MARK: Search suggestions
+
+    var asksSearchEngine: Bool {
+        get { UserDefaults.standard.object(forKey: "searchSuggestions") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "searchSuggestions") }
+    }
+
+    /// What the search engine would complete. Nothing is sent for private tabs, addresses or without the user's consent.
+    func searches(for typed: String) async -> [String] {
+        let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard asksSearchEngine, current?.isPrivate == false, !text.isEmpty, text.count < 100, !text.contains("://"), !text.contains("@"), let url = searchEngine.suggestions(for: text) else { return [] }
+        var request = URLRequest(url: url, timeoutInterval: 4)
+        request.httpShouldHandleCookies = false
+        guard let (data, _) = try? await URLSession.shared.data(for: request) else { return [] }
+        // Some answer in Latin-1.
+        let answer = (try? JSONSerialization.jsonObject(with: data)) ?? String(data: data, encoding: .isoLatin1).flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) }
+        return Array(((answer as? [Any])?.dropFirst().first as? [String] ?? []).prefix(5))
+    }
+
+    // MARK: Downloads
+
+    @Published private(set) var transfers: [Transfer] = []
+
+    func changed(_ transfer: Transfer) {
+        if transfer.isOver { transfers.removeAll { $0.id == transfer.id } } else if let index = transfers.firstIndex(where: { $0.id == transfer.id }) { transfers[index] = transfer } else { transfers.append(transfer) }
+    }
+
+    func act(_ action: String, on transfer: Transfer) {
+        engine.download?(transfer.id, action: action)
+        if action == "cancel" { transfers.removeAll { $0.id == transfer.id } }
     }
 }

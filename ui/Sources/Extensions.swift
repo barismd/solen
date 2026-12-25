@@ -293,6 +293,8 @@ final class Extensions: ObservableObject {
     var notes: [String: JSON] = [:]
     var downloads: [Download] = []
     var flows: [Flow] = []
+    /// By the number of the tab: who debugs it.
+    var debuggers: [Int: (owner: String, debugger: Debugger)] = [:]
     var hint: Page?
     /// The extension whose keyword starts the address field's text.
     var typing: Extension?
@@ -322,6 +324,7 @@ final class Extensions: ObservableObject {
             keep("version", one.version, for: one.id)
         }
         screen?.closeExtensionPages { find($0)?.enabled != true }
+        for (number, one) in debuggers where find(one.owner)?.enabled != true { one.debugger.end(); debuggers[number] = nil }
         changed()
     }
 
@@ -475,7 +478,7 @@ final class Extensions: ObservableObject {
         let active = tab === model.active, size = screen?.pageSize ?? .zero
         var info: JSON = [
             "id": tab.number, "index": tabs.firstIndex { $0 === tab } ?? -1, "groupId": -1, "windowId": window(of: tab), "active": active, "selected": active, "highlighted": active,
-            "pinned": false, "audible": tab.playing, "mutedInfo": ["muted": false], "frozen": false, "discarded": tab.page == nil, "autoDiscardable": true,
+            "pinned": false, "audible": tab.playing, "mutedInfo": ["muted": tab.page?.muted ?? false], "frozen": false, "discarded": tab.page == nil, "autoDiscardable": true,
             "incognito": false, "status": status(of: tab), "width": Int(size.width), "height": Int(size.height), "lastAccessed": tab.lastAccessed,
         ]
         if canSee(tab, id) {

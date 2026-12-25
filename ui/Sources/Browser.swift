@@ -83,6 +83,12 @@ final class SolenBrowser: NSObject, SolenUI {
         controller.menu(link: link, image: image, isPrivate: tab.isPrivate) + (model.tab(of: tab).map { controller.extensionMenu(link: link, image: image, tab: $0) } ?? [])
     }
 
+    func downloadDidChange(_ download: [String: Any]) {
+        guard let transfer = Transfer(download) else { return }
+        controller.downloaded = true
+        model.changed(transfer)
+    }
+
     func downloadDidFinish(_ path: String) {
         controller.downloaded = true
         if !controller.showDocument(path) { controller.showNote(L("Downloaded") + ": " + (path as NSString).lastPathComponent) }

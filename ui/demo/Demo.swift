@@ -83,6 +83,13 @@ final class DemoScene: UIResponder, UIWindowSceneDelegate {
             // Each page needs to be on screen once to have a picture.
             for (index, tab) in model.tabs.enumerated() { after(Double(index) * 5 + 4) { model.select(tab) } }
             after(20) { controller.showTabs() }
+        case "reader": after(6) { Task { _ = await model.current!.toggleReader() } }
+        case "site":
+            for (name, value) in [("camera", SolenPermission.allowed), ("notifications", .denied)] { model.setPermission(name, "https://en.wikipedia.org", false, value) }
+            after(6) { controller.showSite(model.current!) }
+        case "downloads":
+            for (number, state) in ["running", "paused", "failed"].enumerated() { browser.downloadDidChange(["id": state, "name": "Archive \(number + 1).zip", "state": state, "received": 31_400_000 * (number + 1), "total": 120_000_000]) }
+            after(6) { controller.showPanel(.downloads) }
         case "bookmarks": after(6) { controller.showPanel(.bookmarks) }
         case "settings": after(6) { controller.showPanel(.settings) }
         case "welcome": after(6) { UserDefaults.standard.removeObject(forKey: "SolenWelcomed"); controller.greet() }

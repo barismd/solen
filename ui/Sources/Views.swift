@@ -70,10 +70,19 @@ struct StartPage: View {
 
 struct Suggestions: View {
     var pages: [Page]
+    var searches: [String] = []
     let open: (String) -> Void
+    let search: (String) -> Void
     var body: some View {
-        List(pages) { page in
-            Button { open(page.address) } label: { PageRow(page: page).frame(height: 38) }
+        List {
+            ForEach(searches, id: \.self) { text in
+                Button { search(text) } label: {
+                    HStack(spacing: 12) { Image(systemName: "magnifyingglass").foregroundStyle(.secondary).frame(width: 30); Text(text).lineLimit(1).foregroundStyle(Color.primary) }.frame(height: 30)
+                }
+            }
+            ForEach(pages) { page in
+                Button { open(page.address) } label: { PageRow(page: page).frame(height: 38) }
+            }
         }
         .listStyle(.plain)
         .background(.background)
@@ -160,6 +169,12 @@ struct TabGrid: View {
                 ToolbarItemGroup(placement: .bottomBar) {
                     Button(L("New Private Tab"), systemImage: "hand.raised") { model.open("", isPrivate: true); close() }
                     Spacer()
+                    if !model.recentlyClosed.isEmpty {
+                        Menu(L("Recently Closed"), systemImage: "clock.arrow.circlepath") {
+                            ForEach(model.recentlyClosed.prefix(15)) { page in Button(page.title) { model.reopen(page); close() } }
+                        }
+                        Spacer()
+                    }
                     Button(L("New Tab"), systemImage: "plus") { model.open(""); close() }
                 }
             }
@@ -212,6 +227,7 @@ struct PanelView: View {
     @State private var files: [URL] = []
     @State private var shownFile: URL?
     @State private var confirming = false
+    @State private var importing = false
 
     var body: some View {
         NavigationStack {
@@ -228,7 +244,25 @@ struct PanelView: View {
                 ForEach(model.bookmarks) { row($0) }.onDelete(perform: model.removeBookmarks).onMove(perform: model.moveBookmarks)
             }
             .overlay { if model.bookmarks.isEmpty { ContentUnavailableView(L("No bookmarks yet"), systemImage: "bookmark") } }
-            .toolbar { ToolbarItem(placement: .topBarLeading) { EditButton() } }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) { EditButton() }
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu(L("More"), systemImage: "ellipsis") {
+                        Button(L("Import from a File"), systemImage: "square.and.arrow.down") { importing = true }
+                        if !model.bookmarks.isEmpty, let file = BookmarkFile.write(model.bookmarks) { ShareLink(item: file) { Label(L("Export"), systemImage: "square.and.arrow.up") } }
+                    }
+                }
+            }
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.html]) { result in
+                guard let file = try? result.get() else { return }
+                let allowed = file.startAccessingSecurityScopedResource()
+                defer { if allowed { file.stopAccessingSecurityScopedResource() } }
+                guard let data = try? Data(contentsOf: file) else { return }
+                model.changeBookmarks { pages in
+                    let known = Set(pages.map(\.address))
+                    pages += BookmarkFile.read(String(decoding: data, as: UTF8.self)).filter { !known.contains($0.address) }.distinct(.max) { $0.address }
+                }
+            }
             .navigationTitle(L("Bookmarks"))
         case .history:
             List(found) { page in
@@ -239,6 +273,7 @@ struct PanelView: View {
             .navigationTitle(L("History"))
         case .downloads:
             List {
+                ForEach(model.transfers) { transfer in TransferRow(transfer: transfer) { model.act($0, on: transfer) } }
                 ForEach(files, id: \.self) { file in
                     Button { shownFile = file } label: {
                         HStack(spacing: 12) {
@@ -258,8 +293,9 @@ struct PanelView: View {
                     readFiles()
                 }
             }
-            .overlay { if files.isEmpty { ContentUnavailableView(L("No downloads"), systemImage: "arrow.down.circle") } }
+            .overlay { if files.isEmpty, model.transfers.isEmpty { ContentUnavailableView(L("No downloads"), systemImage: "arrow.down.circle") } }
             .onAppear(perform: readFiles)
+            .onChange(of: model.transfers.map(\.id)) { readFiles() }
             .quickLookPreview($shownFile, in: files)
             .navigationTitle(L("Downloads"))
         case .extensions: ExtensionList(extensions: model.extensions)
@@ -273,10 +309,17 @@ struct PanelView: View {
                 Picker(L("Search Engine"), selection: Binding(get: { model.searchEngine }, set: { model.searchEngine = $0; model.objectWillChange.send() })) {
                     ForEach(SearchEngine.allCases) { Text($0.rawValue).tag($0) }
                 }
+                Toggle(isOn: Binding(get: { model.asksSearchEngine }, set: { model.asksSearchEngine = $0; model.objectWillChange.send() })) {
+                    VStack(alignment: .leading, spacing: 2) { Text(L("Search Suggestions")); Text(L("What you type goes to the search engine, except in private tabs.")).font(.caption).foregroundStyle(.secondary) }
+                }
                 Section {
                     Button(L("Clear History and Website Data"), role: .destructive) { confirming = true }
                         .confirmationDialog(L("This removes history, cookies and stored data, and signs you out of websites."), isPresented: $confirming, titleVisibility: .visible) {
-                            Button(L("Clear"), role: .destructive) { model.clearEverything { dismiss() } }
+                            if model.canClearSite {
+                                Button(L("Last Hour"), role: .destructive) { model.clear(since: Date(timeIntervalSinceNow: -3600)) { dismiss() } }
+                                Button(L("Last 24 Hours"), role: .destructive) { model.clear(since: Date(timeIntervalSinceNow: -86400)) { dismiss() } }
+                            }
+                            Button(L(model.canClearSite ? "Everything" : "Clear"), role: .destructive) { model.clearEverything { dismiss() } }
                         }
                 }
                 FastModeSettings()

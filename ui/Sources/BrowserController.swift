@@ -27,7 +27,10 @@ final class BrowserController: UIViewController {
     private lazy var strip = UIHostingController(rootView: TabStrip(model: model))
     private var failure: UIHostingController<Failure>?
     private lazy var startPage = UIHostingController(rootView: StartPage(model: model, open: { [weak self] in self?.submit($0) }))
-    private lazy var suggestions = UIHostingController(rootView: Suggestions(pages: [], open: { [weak self] in self?.submit($0) }))
+    private lazy var suggestions = UIHostingController(rootView: Suggestions(pages: [], open: { [weak self] in self?.submit($0) }, search: { [weak self] text in self.map { $0.submit($0.model.search(for: text)) } }))
+    private var asking: Task<Void, Never>?
+    let translation = PageTranslation()
+    private lazy var translator = UIHostingController(rootView: TranslationHost(translation: translation))
     private var findBar: FindBar?
     private weak var shownPage: UIView?
     private weak var stoppedTab: Tab?
@@ -57,6 +60,12 @@ final class BrowserController: UIViewController {
             view.addSubview(child.view)
             child.didMove(toParent: self)
         }
+        translation.onProblem = { [weak self] in self?.showNote($0) }
+        addChild(translator)
+        translator.view.isUserInteractionEnabled = false
+        translator.view.backgroundColor = .clear
+        view.insertSubview(translator.view, at: 0)
+        translator.didMove(toParent: self)
         strip.view.backgroundColor = .clear
         strip.safeAreaRegions = []
         suggestions.view.isHidden = true
@@ -260,8 +269,17 @@ final class BrowserController: UIViewController {
     }
 
     private func edited(_ text: String?) {
+        asking?.cancel()
+        suggestions.rootView.searches = []
         if model.extensions.typed(text) { return suggest([]) }
         suggest(text.map(model.suggestions))
+        guard let text, !text.isEmpty else { return }
+        asking = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled, let found = await self?.model.searches(for: text), !Task.isCancelled, let self else { return }
+            suggestions.rootView.searches = found
+            if !found.isEmpty { suggestions.view.isHidden = false; startPage.view.isHidden = true; view.setNeedsLayout() }
+        }
     }
 
     /// Pages below the text in the address field; nil ends it.
@@ -315,6 +333,7 @@ final class BrowserController: UIViewController {
                 item("Find on Page", "magnifyingglass") { [weak self] in self?.beginFind() },
                 item("Desktop Site", "desktopcomputer", on: tab.page?.desktopSite == true) { tab.page?.desktopSite.toggle() },
             ]
+            page += pageTools(tab)
             if !tab.isPrivate { page.append(item("Open with WebKit", "safari", on: tab.webKit) { [model] in model.switchEngine(tab) }) }
             if tab.playing { page.insert(item("Picture in Picture", "pip.enter") { tab.page?.enterPictureInPicture() }, at: 0) }
         }
@@ -332,6 +351,46 @@ final class BrowserController: UIViewController {
                 item("Settings", "gearshape") { [weak self] in self?.showPanel(.settings) },
             ]),
         ]
+    }
+
+    /// What needs more from the engine than showing the page.
+    private func pageTools(_ tab: Tab) -> [UIMenuElement] {
+        func item(_ name: String, _ symbol: String, _ attributes: UIMenuElement.Attributes = [], _ action: @escaping () -> Void) -> UIAction {
+            UIAction(title: L(name), image: UIImage(systemName: symbol), attributes: attributes) { _ in action() }
+        }
+        var tools: [UIMenuElement] = []
+        if tab.canRunScripts {
+            tools.append(item("Reader", "doc.plaintext") { [weak self] in Task { if await !tab.toggleReader() { self?.showNote(L("There is no article on this page.")) } } })
+            let on = translation.isOn(tab)
+            tools.append(item(on ? "Show Original" : "Translate Page", "translate") { [translation] in Task { if on { await translation.stop() } else { await translation.start(tab) } } })
+        }
+        if let zoom = tab.zoom {
+            // Read again whenever the menu opens or one of its buttons was used.
+            let row = UIMenu(title: L("Page Zoom") + " · " + zoom.formatted(.percent.precision(.fractionLength(0))), options: .displayInline, children: [
+                item("Smaller", "textformat.size.smaller", .keepsMenuPresented) { tab.changeZoom(by: -1) },
+                item("Actual Size", "1.magnifyingglass", .keepsMenuPresented) { tab.setZoom(1) },
+                item("Larger", "textformat.size.larger", .keepsMenuPresented) { tab.changeZoom(by: 1) },
+            ])
+            row.preferredElementSize = .medium
+            tools.append(row)
+        }
+        if tab.canPrint { tools.append(item("Print or Save as PDF", "printer") { [weak self] in self?.printPage(tab) }) }
+        if tab.page?.responds(to: #selector(getter: SolenTab.zoom)) == true { tools.append(item("Website Settings", "slider.horizontal.3") { [weak self] in self?.showSite(tab) }) }
+        return tools
+    }
+
+    func showSite(_ tab: Tab) { top.present(UIHostingController(rootView: SiteSettings(model: model, tab: tab)), animated: true) }
+
+    private func printPage(_ tab: Tab) {
+        showNote(L("Preparing the page…"))
+        Task { [weak self] in
+            guard let data = await tab.pdf(with: self?.model.extensions.debuggers[tab.number]?.debugger), let self else { self?.showNote(L("The page could not be printed.")); return }
+            let sheet = UIPrintInteractionController.shared, info = UIPrintInfo.printInfo()
+            info.jobName = tab.name
+            sheet.printInfo = info
+            sheet.printingItem = data
+            if isWide { sheet.present(from: menuButton.bounds, in: menuButton, animated: true) } else { sheet.present(animated: true) }
+        }
     }
 
     private func share(_ address: String? = nil) {
@@ -460,6 +519,11 @@ final class BrowserController: UIViewController {
             key("l", .command, "Search or enter address", #selector(keyAddress)),
             key("r", .command, "Reload", #selector(keyReload)),
             key("f", .command, "Find on Page", #selector(keyFind)),
+            key("t", [.command, .shift], "Reopen Closed Tab", #selector(keyReopen)),
+            key("p", .command, "Print or Save as PDF", #selector(keyPrint)),
+            key("+", .command, "Larger", #selector(keyLarger)),
+            key("-", .command, "Smaller", #selector(keySmaller)),
+            key("0", .command, "Actual Size", #selector(keyActualSize)),
             key("[", .command, "Back", #selector(keyBack)),
             key("]", .command, "Forward", #selector(keyForward)),
             key("\t", .control, "Next Tab", #selector(keyNext)),
@@ -478,6 +542,11 @@ final class BrowserController: UIViewController {
     @objc private func keyAddress() { addressBar.beginEditing() }
     @objc private func keyReload() { model.current?.page?.reload() }
     @objc private func keyFind() { if model.current?.address.isEmpty == false { beginFind() } }
+    @objc private func keyReopen() { model.reopen() }
+    @objc private func keyPrint() { if let tab = model.current, tab.canPrint, !tab.address.isEmpty { printPage(tab) } }
+    @objc private func keyLarger() { model.current?.changeZoom(by: 1) }
+    @objc private func keySmaller() { model.current?.changeZoom(by: -1) }
+    @objc private func keyActualSize() { model.current?.setZoom(1) }
     @objc private func keyBack() { model.current?.page?.goBack() }
     @objc private func keyForward() { model.current?.page?.goForward() }
     @objc private func keyNext() { step(1) }

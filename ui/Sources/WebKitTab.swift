@@ -116,6 +116,15 @@ final class WebKitTab: NSObject, SolenTab, WKNavigationDelegate, WKUIDelegate, W
 
     func leaveFullscreen() { web.closeAllMediaPresentations {} }
 
+    var zoom: Double { get { web.pageZoom } set { web.pageZoom = newValue } }
+
+    func runScript(_ script: String, completion: @escaping (String) -> Void) {
+        web.evaluateJavaScript(script, in: nil, in: .defaultClient) { result in
+            let data = (try? result.get()).flatMap { try? JSONSerialization.data(withJSONObject: $0, options: .fragmentsAllowed) }
+            completion(data.flatMap { String(data: $0, encoding: .utf8) } ?? "null")
+        }
+    }
+
     func snapshot(withWidth width: CGFloat, completion: @escaping (UIImage?) -> Void) {
         let setup = WKSnapshotConfiguration()
         setup.snapshotWidth = width as NSNumber

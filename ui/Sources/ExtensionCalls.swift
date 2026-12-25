@@ -69,6 +69,7 @@ extension Extensions {
         case "identity": identityCall(call)
         case "omnibox": omniboxCall(call, one)
         case "browsingData": browsingDataCall(call)
+        case "debugger": debuggerCall(call, one)
         case "tabGroups": call.name == "query" ? call.answer([Any]()) : call.fail("Solen has no tab groups.")
         default: call.unknown()
         }
@@ -149,7 +150,8 @@ extension Extensions {
                 tab.page?.load(address.isEmpty ? "about:blank" : address)
             }
             if ["active", "selected", "highlighted"].contains(where: { wanted[$0] as? Bool == true }) { model.select(tab) }
-            if wanted["pinned"] as? Bool == true || wanted["muted"] as? Bool == true { return call.fail("Solen cannot pin or mute tabs.") }
+            if let muted = wanted["muted"] as? Bool, tab.page?.muted != nil { (tab.page as? NSObject)?.setValue(muted, forKey: "muted") }
+            if wanted["pinned"] as? Bool == true { return call.fail("Solen cannot pin tabs.") }
             call.answer(describe(tab))
         case "remove":
             guard let found = group(call) else { return }
@@ -197,9 +199,15 @@ extension Extensions {
                 guard let image, let data = png ? image.pngData() : image.jpegData(compressionQuality: quality) else { return call.fail("Failed to capture tab: image readback failed") }
                 call.answer("data:image/\(png ? "png" : "jpeg");base64," + data.base64EncodedString())
             }
-        case "getZoom": if tab(call) != nil { call.answer(1) }
+        case "getZoom": if let tab = tab(call) { call.answer(tab.zoom ?? 1) }
         case "getZoomSettings": if tab(call) != nil { call.answer(["mode": "automatic", "scope": "per-origin", "defaultZoomFactor": 1] as JSON) }
-        case "setZoom": [0, 1].contains(call.value(1) as? Double) ? call.answer() : call.fail("Solen cannot change the zoom of a page.")
+        case "setZoom":
+            guard let tab = tab(call) else { return }
+            let wanted = call.value(1) as? Double ?? 0, old = tab.zoom ?? 1, new = wanted > 0 ? min(max(wanted, 0.25), 5) : 1
+            guard tab.zoom != nil else { return call.fail("This page cannot be zoomed.") }
+            tab.setZoom(new)
+            if old != new { send("tabs.onZoomChange", [["tabId": tab.number, "oldZoomFactor": old, "newZoomFactor": new, "zoomSettings": ["mode": "automatic", "scope": "per-origin", "defaultZoomFactor": 1]] as JSON]) }
+            call.answer()
         case "detectLanguage":
             guard let tab = tab(call) else { return }
             // Only the title is known here.
@@ -869,5 +877,39 @@ extension Extensions {
             screen?.dismiss(animated: true)
             model.add(address)
         } else { screen?.showExtensionPage(address, of: one) }
+    }
+}
+
+// MARK: chrome.debugger
+
+extension Extensions {
+    fileprivate func debuggerCall(_ call: Call, _ one: Extension) {
+        if call.name == "getTargets" {
+            return call.answer(tabs.map { ["id": String($0.number), "tabId": $0.number, "type": "page", "title": $0.name, "url": address(of: $0), "attached": debuggers[$0.number] != nil] as JSON })
+        }
+        guard let number = call.object(0)["tabId"] as? Int, let tab = tabs.first(where: { $0.number == number }) else { return call.fail("No tab with given id.") }
+        let source: JSON = ["tabId": number]
+        switch call.name {
+        case "attach":
+            guard debuggers[number] == nil else { return call.fail("Another debugger is already attached to the tab with id: \(number).") }
+            // As in Chrome, not on other extensions' pages or in the store.
+            guard let url = URL(string: tab.address), ["http", "https"].contains(url.scheme), url.host() != "chromewebstore.google.com", let page = tab.page, let debugger = Debugger(page) else { return call.fail("Cannot attach to this target.") }
+            debuggers[number] = (one.id, debugger)
+            debugger.onEvent = { [weak self] event in
+                if let (name, values) = event { self?.send("debugger.onEvent", [source, name, values], to: one.id) } else {
+                    self?.debuggers[number] = nil
+                    self?.send("debugger.onDetach", [source, "target_closed"], to: one.id)
+                }
+            }
+            call.answer()
+        case "detach", "sendCommand":
+            guard let (owner, debugger) = debuggers[number], owner == one.id else { return call.fail("Debugger is not attached to the tab with id: \(number).") }
+            if call.name == "detach" { debugger.end(); debuggers[number] = nil; return call.answer() }
+            guard let method = call.value(1) as? String else { return call.fail("Invalid command.") }
+            Task {
+                if let result = await debugger.send(method, call.object(2)) { call.answer(result) } else { call.fail("'\(method)' failed.") }
+            }
+        default: call.unknown()
+        }
     }
 }

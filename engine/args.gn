@@ -18,3 +18,6 @@ v8_enable_drumbrake=true
 v8_drumbrake_bounds_checks=true
 # Which branches V8's interpreter takes most, recorded without JIT (v8-profile.yml). Google's profile is one with JIT.
 v8_builtins_profiling_log_file="tools/builtins-pgo/profiles/v8-jitless.profile"
+
+# Desktop Chrome extensions.
+enable_extensions_core=true

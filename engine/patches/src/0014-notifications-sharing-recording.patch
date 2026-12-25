@@ -20,7 +20,7 @@ index 162e0eaf8d..36cf8aa004 100644
    }
  
 diff --git a/content/shell/browser/shell.cc b/content/shell/browser/shell.cc
-index f3bc5db8f2..9bd249b8bd 100644
+index f3bc5db8f2..42cf8e753c 100644
 --- a/content/shell/browser/shell.cc
 +++ b/content/shell/browser/shell.cc
 @@ -24,6 +24,11 @@
@@ -35,7 +35,15 @@ index f3bc5db8f2..9bd249b8bd 100644
  #include "components/custom_handlers/protocol_handler.h"
  #include "components/custom_handlers/protocol_handler_registry.h"
  #include "components/custom_handlers/simple_protocol_handler_registry_factory.h"
-@@ -720,8 +725,31 @@ void Shell::RendererUnresponsive(
+@@ -36,6 +41,7 @@
+ #include "content/public/browser/navigation_entry.h"
+ #include "content/public/browser/page.h"
+ #include "content/public/browser/picture_in_picture_window_controller.h"
++#include "content/public/browser/video_picture_in_picture_window_controller.h"
+ #include "content/public/browser/presentation_receiver_flags.h"
+ #include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/render_view_host.h"
+@@ -720,8 +726,31 @@ void Shell::RendererUnresponsive(
    LOG(WARNING) << "renderer unresponsive";
  }
  
@@ -67,7 +75,7 @@ index f3bc5db8f2..9bd249b8bd 100644
    // TODO(danakj): Move this to ShellPlatformDelegate.
    contents->Focus();
  #else
-@@ -807,6 +835,14 @@ PictureInPictureResult Shell::EnterPictureInPicture(WebContents* web_contents) {
+@@ -807,6 +836,14 @@ PictureInPictureResult Shell::EnterPictureInPicture(WebContents* web_contents) {
    return PictureInPictureResult::kSuccess;
  }
  
@@ -231,10 +239,10 @@ index 0000000000..94a7c98866
 +#endif  // CONTENT_SHELL_BROWSER_SOLEN_SERVICES_IOS_H_
 diff --git a/content/shell/browser/solen_services_ios.mm b/content/shell/browser/solen_services_ios.mm
 new file mode 100644
-index 0000000000..b11150989b
+index 0000000000..9b6d93de54
 --- /dev/null
 +++ b/content/shell/browser/solen_services_ios.mm
-@@ -0,0 +1,512 @@
+@@ -0,0 +1,515 @@
 +// Copyright 2026 The Solen Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -255,6 +263,7 @@ index 0000000000..b11150989b
 +#include "base/functional/callback_helpers.h"
 +#include "base/logging.h"
 +#include "base/memory/raw_ptr.h"
++#include "base/memory/self_deleting.h"
 +#include "base/memory/weak_ptr.h"
 +#include "base/strings/sys_string_conversions.h"
 +#include "content/public/browser/browser_context.h"
@@ -271,6 +280,7 @@ index 0000000000..b11150989b
 +#include "third_party/blink/public/common/notifications/platform_notification_data.h"
 +#include "third_party/blink/public/common/permissions/permission_utils.h"
 +#include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
++#include "third_party/blink/public/mojom/notifications/notification.mojom.h"
 +#include "third_party/skia/include/core/SkBitmap.h"
 +#include "url/gurl.h"
 +
@@ -528,8 +538,9 @@ index 0000000000..b11150989b
 +class ShareSheet : public DocumentService<blink::mojom::ShareService> {
 + public:
 +  ShareSheet(RenderFrameHost& frame,
-+             mojo::PendingReceiver<blink::mojom::ShareService> receiver)
-+      : DocumentService(frame, std::move(receiver)) {}
++             mojo::PendingReceiver<blink::mojom::ShareService> receiver,
++             base::SelfDeletingPassKey key)
++      : DocumentService(frame, std::move(receiver), key) {}
 +
 +  void Show(NSArray* items, ShareCallback callback) {
 +    __block ShareCallback done = std::move(callback);
@@ -725,7 +736,7 @@ index 0000000000..b11150989b
 +    RenderFrameHost* frame,
 +    mojo::PendingReceiver<blink::mojom::ShareService> receiver) {
 +  // Deletes itself with the document.
-+  new ShareSheet(*frame, std::move(receiver));
++  base::MakeSelfDeleting<ShareSheet>(*frame, std::move(receiver));
 +}
 +
 +void RequestSolenMediaAccess(WebContents* contents,

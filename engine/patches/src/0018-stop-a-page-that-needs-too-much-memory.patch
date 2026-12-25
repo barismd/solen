@@ -23,7 +23,7 @@ index eed893864a..77f2fc817b 100644
  BLINK_EXPORT void LogStatsDuringShutdown();
  
 diff --git a/third_party/blink/renderer/bindings/core/v8/v8_initializer.cc b/third_party/blink/renderer/bindings/core/v8/v8_initializer.cc
-index b3cf358067..8de9b48e1a 100644
+index b3cf358067..46887913c3 100644
 --- a/third_party/blink/renderer/bindings/core/v8/v8_initializer.cc
 +++ b/third_party/blink/renderer/bindings/core/v8/v8_initializer.cc
 @@ -26,6 +26,7 @@
@@ -42,7 +42,7 @@ index b3cf358067..8de9b48e1a 100644
  #include "base/time/time.h"
  #include "build/build_config.h"
  #include "components/crash/core/common/crash_key.h"
-@@ -978,6 +980,51 @@ void V8Initializer::InitializeInSandboxAllocator() {
+@@ -978,6 +980,48 @@ void V8Initializer::InitializeInSandboxAllocator() {
  #endif
  }
  
@@ -53,8 +53,7 @@ index b3cf358067..8de9b48e1a 100644
 +// Solen: all pages share one process and one heap. When that is full, the
 +// page whose script runs is stopped; V8 would end the whole browser.
 +size_t StopPageNearHeapLimit(void* data, size_t limit, size_t initial_limit) {
-+  auto* handler = g_script_memory_handler.load();
-+  if (!handler || limit >= initial_limit * 2) {
++  if (!g_script_memory_handler.load() || limit >= initial_limit * 2) {
 +    return limit;
 +  }
 +  v8::Isolate* isolate = static_cast<v8::Isolate*>(data);
@@ -74,13 +73,11 @@ index b3cf358067..8de9b48e1a 100644
 +  isolate->TerminateExecution();
 +  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
 +      FROM_HERE, base::BindOnce(
-+                     [](v8::Isolate* isolate, void (*handler)(LocalFrameToken),
-+                        LocalFrameToken page) {
++                     [](v8::Isolate* isolate, LocalFrameToken page) {
 +                       isolate->CancelTerminateExecution();
-+                       handler(page);
++                       g_script_memory_handler.load()(page);
 +                     },
-+                     base::Unretained(isolate), handler,
-+                     page->GetLocalFrameToken()));
++                     base::Unretained(isolate), page->GetLocalFrameToken()));
 +  // Room for unwinding and for the page's end.
 +  return limit + initial_limit / 4;
 +}
@@ -94,7 +91,7 @@ index b3cf358067..8de9b48e1a 100644
  v8::Isolate* V8Initializer::InitializeMainThread() {
    DCHECK(IsMainThread());
    ThreadScheduler* scheduler = ThreadScheduler::Current();
-@@ -1021,6 +1068,9 @@ v8::Isolate* V8Initializer::InitializeMainThread() {
+@@ -1021,6 +1065,9 @@ v8::Isolate* V8Initializer::InitializeMainThread() {
          isolate, std::make_unique<V8IdleTaskRunner>(scheduler));
    }
  

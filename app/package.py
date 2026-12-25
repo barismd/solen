@@ -15,6 +15,9 @@ DROP = {"content_shell", "Extensions", "net", "Ahem.ttf", "ChromiumAATTest.ttf"}
 # A bonus where the installer can get it; the engine has to start without it.
 ENTITLEMENTS = {"com.apple.developer.kernel.increased-memory-limit": True, "get-task-allow": True}
 LANGUAGES = ["en", "tr"]
+# iOS ends an app that touches one of these without a sentence for its question.
+USAGE = dict(NSLocalNetworkUsageDescription="Websites you allow can reach devices on your network.", NSPhotoLibraryAddUsageDescription="Pictures you save from websites go to your photos.",
+             NSPhotoLibraryUsageDescription="You can upload your photos to websites.", NSFaceIDUsageDescription="Protects your saved data.")
 START_PAGE = "about:blank"  # The interface shows its own start page.
 SYSTEM = {
     "/usr/lib/libSystem.B.dylib": "getenv setenv pthread_mutex_lock pthread_mutex_unlock snprintf dprintf rename open dup2 close usleep lseek ftruncate read sysctlbyname os_proc_available_memory clock_gettime_nsec_np pthread_create strstr strlen strncmp dlsym mach_task_self_ mach_vm_region memset bzero memcpy __stack_chk_fail __stack_chk_guard _dyld_image_count _dyld_get_image_header _dyld_get_image_name __error fcntl free malloc mkdir mmap munmap unlink write",
@@ -55,7 +58,7 @@ def main(source, ipa, ui=None):
         base |= dict(CFBundleShortVersionString=VERSION, CFBundleVersion=ENGINE.split(".", 2)[2])
         usage = {k: v.replace("content_shell", "Solen") for k, v in p.items() if k.endswith("UsageDescription") and not k.startswith("NFC")}
         orientations = {k: v for k, v in p.items() if k.startswith(("UISupportedInterfaceOrientations", "CADisable", "NSAppTransport"))}
-        info = base | usage | orientations | icon | dict(CFBundleExecutable="Solen", CFBundleName="Solen", CFBundleDisplayName="Solen", CFBundleIdentifier=BID, CFBundlePackageType="APPL",
+        info = base | USAGE | usage | orientations | icon | dict(CFBundleExecutable="Solen", CFBundleName="Solen", CFBundleDisplayName="Solen", CFBundleIdentifier=BID, CFBundlePackageType="APPL",
             LSRequiresIPhoneOS=True, UILaunchScreen={}, UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True, UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False),
             UIBackgroundModes=["audio"], CFBundleLocalizations=LANGUAGES, CFBundleAllowMixedLocalizations=True, CFBundleURLTypes=[dict(CFBundleURLName=BID, CFBundleURLSchemes=["solen"])])
         assert not info["CFBundleExecutable"].endswith("Runner")  # PartitionAlloc treats that name as a test and takes V8's address range.

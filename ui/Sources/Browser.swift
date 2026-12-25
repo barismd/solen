@@ -26,7 +26,7 @@ final class SolenBrowser: NSObject, SolenUI {
         model.extensions.refresh()
         // The window has to be on screen before anything can appear over it.
         DispatchQueue.main.async { [controller] in
-            if let certificate { controller.receive(certificate) } else { controller.offerFastMode() }
+            if let certificate { controller.receive(certificate) } else { controller.greet() }
         }
     }
 
@@ -54,6 +54,8 @@ final class SolenBrowser: NSObject, SolenUI {
         let questions = [
             "geolocation": "wants to use your location", "clipboard": "wants to read the clipboard", "notifications": "wants to send you notifications",
             "microphone": "wants to use the microphone", "camera": "wants to use the camera",
+            "midi": "wants to use your MIDI instruments", "idle-detection": "wants to know when you are not using the device", "window-management": "wants to know your screens",
+            "local-fonts": "wants to see the installed fonts", "storage-access": "wants to use its data inside another website", "local-network": "wants to find and use devices on your local network",
         ]
         guard let question = questions[name].map(L) else { return completion(false) }
         controller.ask(host, question, accept: L("Allow")) { [model] allowed, _ in

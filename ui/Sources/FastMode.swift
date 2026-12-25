@@ -262,10 +262,20 @@ extension FastMode {
 }
 
 extension BrowserController {
-    /// At the first start the question, later only what went wrong, once.
-    func offerFastMode() {
+    /// The first start; later only what went wrong with fast mode, once.
+    func greet() {
+        if !UserDefaults.standard.bool(forKey: "SolenWelcomed") {
+            let welcome = UIHostingController(rootView: Welcome { [weak self] in
+                UserDefaults.standard.set(true, forKey: "SolenWelcomed")
+                self?.dismiss(animated: true)
+            })
+            welcome.modalPresentationStyle = .overFullScreen
+            present(welcome, animated: false)
+            return
+        }
         guard let state = FastMode.state else { return }
         FastMode.watch()
+        // An update brought an engine that can do it.
         if FastMode.choice == nil { return showFastMode(first: true) }
         guard let why = FastMode.trouble else { return UserDefaults.standard.removeObject(forKey: "SolenFastModeTold") }
         guard UserDefaults.standard.string(forKey: "SolenFastModeTold") != why else { return }

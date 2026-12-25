@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Turns the engine build into Solen.ipa, on Linux or a Mac.   usage: app/package.py path/to/content_shell.app Solen.ipa [path/to/SolenUI.framework]"""
+"""Turns the engine build into Solen.ipa, on Linux or a Mac.   usage: app/package.py path/to/content_shell.app Solen.ipa [path/to/SolenUI.framework]
+The icon comes from the folder Icon beside SolenUI.framework (ui/build.sh)."""
 import pathlib, plistlib, shutil, subprocess, sys, tempfile, zipfile
 HERE = pathlib.Path(__file__).resolve().parent; ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "tools"))
@@ -44,13 +45,17 @@ def main(source, ipa, ui=None):
         assert f"(from {UNUSED})" not in run(LLVM / "llvm-nm", "-m", "-u", engine), f"{UNUSED} is needed after all"
         shutil.rmtree(app / f"Frameworks/{UNUSED}.framework"); macho.make_optional(engine, UNUSED)
         run(LLVM / "llvm-strip", "-x", "-S", "-D", engine)
-        p = plistlib.loads((app / "Info.plist").read_bytes())
+        p = plistlib.loads((app / "Info.plist").read_bytes()); icon = {}; pictures = pathlib.Path(ui).parent / "Icon" if ui else None
+        if pictures and pictures.exists():
+            icon = plistlib.loads((pictures / "Icon.plist").read_bytes())
+            for f in pictures.iterdir():
+                if f.suffix in (".car", ".png"): shutil.copyfile(f, app / f.name)
         launcher(tmp, engine, app / "Solen", p["DTPlatformVersion"])
         base = {k: p[k] for k in p if k.startswith("DT") or k in ("MinimumOSVersion", "UIDeviceFamily", "CFBundleSupportedPlatforms", "BuildMachineOSBuild", "CFBundleInfoDictionaryVersion", "CFBundleDevelopmentRegion")}
         base |= dict(CFBundleShortVersionString=VERSION, CFBundleVersion=ENGINE.split(".", 2)[2])
         usage = {k: v.replace("content_shell", "Solen") for k, v in p.items() if k.endswith("UsageDescription") and not k.startswith("NFC")}
         orientations = {k: v for k, v in p.items() if k.startswith(("UISupportedInterfaceOrientations", "CADisable", "NSAppTransport"))}
-        info = base | usage | orientations | dict(CFBundleExecutable="Solen", CFBundleName="Solen", CFBundleDisplayName="Solen", CFBundleIdentifier=BID, CFBundlePackageType="APPL",
+        info = base | usage | orientations | icon | dict(CFBundleExecutable="Solen", CFBundleName="Solen", CFBundleDisplayName="Solen", CFBundleIdentifier=BID, CFBundlePackageType="APPL",
             LSRequiresIPhoneOS=True, UILaunchScreen={}, UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True, UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False),
             UIBackgroundModes=["audio"], CFBundleLocalizations=LANGUAGES, CFBundleAllowMixedLocalizations=True, CFBundleURLTypes=[dict(CFBundleURLName=BID, CFBundleURLSchemes=["solen"])])
         assert not info["CFBundleExecutable"].endswith("Runner")  # PartitionAlloc treats that name as a test and takes V8's address range.

@@ -141,3 +141,11 @@
 "iOS did not accept the signature. The app may have been signed with another certificate since." = "iOS imzayı kabul etmedi. Uygulama bu arada başka bir sertifikayla imzalanmış olabilir.";
 "Use this certificate for fast mode?" = "Bu sertifika hızlı mod için kullanılsın mı?";
 "Another app sent it to Solen. Accept it only if you just asked for it." = "Solen'e başka bir uygulama gönderdi. Yalnızca az önce sen istediysen kabul et.";
+"The real Chromium, on your device." = "Gerçek Chromium, senin cihazında.";
+"Start" = "Başla";
+"wants to use your MIDI instruments" = "MIDI çalgılarını kullanmak istiyor";
+"wants to know when you are not using the device" = "Cihazı kullanmadığın zamanları bilmek istiyor";
+"wants to know your screens" = "Ekranlarını bilmek istiyor";
+"wants to see the installed fonts" = "Yüklü yazı tiplerini görmek istiyor";
+"wants to use its data inside another website" = "Başka bir sitenin içinde kendi verilerini kullanmak istiyor";
+"wants to find and use devices on your local network" = "Yerel ağındaki cihazları bulup kullanmak istiyor";

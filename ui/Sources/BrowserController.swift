@@ -100,6 +100,7 @@ final class BrowserController: UIViewController {
     // The scene, unlike this view, always has the system's style: private tabs make the view dark.
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        view.window?.tintColor = .solen
         guard appearance == nil else { return }
         appearance = view.window?.windowScene?.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { [model] (_: UIWindowScene, _) in model.engine.appearanceDidChange?() }
         model.engine.appearanceDidChange?()

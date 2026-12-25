@@ -84,6 +84,7 @@ final class DemoScene: UIResponder, UIWindowSceneDelegate {
             after(20) { controller.showTabs() }
         case "bookmarks": after(6) { controller.showPanel(.bookmarks) }
         case "settings": after(6) { controller.showPanel(.settings) }
+        case "welcome": after(6) { UserDefaults.standard.removeObject(forKey: "SolenWelcomed"); controller.greet() }
         case "fast": after(6) { controller.showFastMode(first: true) }
         case "extensions", "popup", "install":
             let extensions = model.extensions

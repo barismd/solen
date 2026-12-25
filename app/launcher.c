@@ -13,7 +13,7 @@ int rename(const char *, const char *); int open(const char *, int, ...); int du
 int sysctlbyname(const char *, void *, size_t *, void *, size_t); size_t os_proc_available_memory(void); uint64_t clock_gettime_nsec_np(int);
 int pthread_create(void **, const void *, void *(*)(void *), void *); int pthread_detach(void *); size_t strlen(const char *); char *strstr(const char *, const char *); int strncmp(const char *, const char *, size_t);
 uint32_t _dyld_image_count(void); const Header *_dyld_get_image_header(uint32_t); const char *_dyld_get_image_name(uint32_t);
-void NSSetUncaughtExceptionHandler(void (*)(void *)); void *objc_msgSend(void *, void *, ...); void *sel_registerName(const char *);
+void NSSetUncaughtExceptionHandler(void (*)(void *)); void *objc_msgSend(void *, void *, ...); void *sel_registerName(const char *); void *objc_getClass(const char *);
 void *MTLCreateSystemDefaultDevice(void); void *dlsym(void *, const char *);
 extern unsigned mach_task_self_; int mach_vm_region(unsigned, uint64_t *, uint64_t *, int, void *, unsigned *, unsigned *);
 bool solen_signing_works(void); bool solen_sign_code(void *const *, const void *, size_t, size_t); void solen_forget_signer(uint64_t); void solen_forget_code(void); extern bool solen_probing;
@@ -58,6 +58,19 @@ static void codecs(void) {
 }
 // Compiled JavaScript needs a signer (signed_code.c). A file counts the starts with signed code that ended within half a minute;
 // after three in a row Solen starts without it, so that a fault there can never keep the browser from opening.
+// The engine cannot find out the name of the time zone here, and websites ask for it.
+static void time_zone(void *a, void *b, void *c, const void *d, void *e) {
+  void *class = objc_getClass("NSTimeZone"); if (a) objc_msgSend(class, sel_registerName("resetSystemTimeZone"));
+  void *name = objc_msgSend(objc_msgSend(class, sel_registerName("systemTimeZone")), sel_registerName("name"));
+  const char *text = name ? (const char *)objc_msgSend(name, sel_registerName("UTF8String")) : 0;
+  if (text) { setenv("TZ", text, 1); LOG("time zone %s\n", text); }
+}
+typedef void (*Heard)(void *, void *, void *, const void *, void *);
+static void hear(const char *constant, Heard heard) {  // `constant` names a notification of iOS.
+  void *(*center)(void) = (void *(*)(void))dlsym((void *)-2, "CFNotificationCenterGetLocalCenter"); void **name = dlsym((void *)-2, constant);
+  void (*observe)(void *, const void *, Heard, void *, void *, long) = (void (*)(void *, const void *, Heard, void *, void *, long))dlsym((void *)-2, "CFNotificationCenterAddObserver");
+  if (center && observe && name) observe(center(), heard, heard, *name, 0, 4);  // 4: DeliverImmediately
+}
 static char signing_trial[1100];
 static void *forget_signer(void *unused) { solen_forget_signer(0); return unused; }
 // iOS may stop the app soon after. Not on this thread: it would wait while code is being signed.
@@ -76,9 +89,7 @@ static void offer_signed_code(bool probe) {
   setenv("SOLEN_FAST_MODE", works ? "on" : "failed", 1);
   if (works && set_signer) {
     set_signer(solen_sign_code);
-    void *(*center)(void) = (void *(*)(void))dlsym((void *)-2, "CFNotificationCenterGetLocalCenter"); void **name = dlsym((void *)-2, "UIApplicationDidEnterBackgroundNotification");
-    void (*observe)(void *, const void *, void (*)(void *, void *, void *, const void *, void *), void *, void *, long) = (void (*)(void *, const void *, void (*)(void *, void *, void *, const void *, void *), void *, void *, long))dlsym((void *)-2, "CFNotificationCenterAddObserver");
-    if (center && observe && name) observe(center(), signing_trial, left, *name, 0, 4);  // 4: DeliverImmediately
+    hear("UIApplicationDidEnterBackgroundNotification", left);
   } else { unlink(signing_trial); signing_trial[0] = 0; }
 }
 // iOS ends an app that uses too much memory without any message, so the log has to show how much was left.
@@ -178,6 +189,7 @@ int main(int argc, char **argv) {
   if (dlsym((void *)-2, "SolenSetCodeSigner")) setenv("SOLEN_FAST_MODE", "off", 1);
   if (team) setenv("SOLEN_TEAM", team, 1);
   solen_forget_code();
+  time_zone(0, 0, 0, 0, 0); hear("NSSystemTimeZoneDidChangeNotification", time_zone);
   if (sign || probe) offer_signed_code(probe);
   return ContentAppMain(n, args);
 }

@@ -9,7 +9,7 @@ typedef struct { uint32_t magic, cpu, sub, type, ncmds, size, flags, pad; } Head
 typedef struct { uint32_t cmd, size; } Command;
 extern int ContentAppMain(int argc, const char **argv);
 char *getenv(const char *); int snprintf(char *, size_t, const char *, ...); int dprintf(int, const char *, ...);
-int rename(const char *, const char *); int open(const char *, int, ...); int dup2(int, int); int close(int); int usleep(unsigned); long read(int, void *, size_t);
+int rename(const char *, const char *); int open(const char *, int, ...); int dup2(int, int); int close(int); int usleep(unsigned); long lseek(int, long, int); int ftruncate(int, long); long read(int, void *, size_t);
 int sysctlbyname(const char *, void *, size_t *, void *, size_t); size_t os_proc_available_memory(void); uint64_t clock_gettime_nsec_np(int);
 int pthread_create(void **, const void *, void *(*)(void *), void *); size_t strlen(const char *); char *strstr(const char *, const char *); int strncmp(const char *, const char *, size_t);
 uint32_t _dyld_image_count(void); const Header *_dyld_get_image_header(uint32_t); const char *_dyld_get_image_name(uint32_t);
@@ -62,6 +62,7 @@ static void *watch(void *unused) {
     if (i == 100) codecs();
     if (i == 100 || mapped - mb >= 256) { map(); mapped = mb; }
     if (mb > mapped) mapped = mb;
+    if (lseek(2, 0, 2) > 16 << 20) { ftruncate(2, 0); LOG("The log was full and starts again here\n"); }  // 2: SEEK_END
     usleep(i < 100 ? 100000 : 1000000);
   }
   return unused;
@@ -118,7 +119,7 @@ int main(int argc, char **argv) {
   snprintf(home, sizeof home, "%s/Documents", getenv("HOME") ? getenv("HOME") : "");
   snprintf(path, sizeof path, "%s/solen-log.txt", home); snprintf(old, sizeof old, "%s/solen-log-previous.txt", home);
   rename(path, old);
-  int fd = open(path, 0x601, 0644);  // O_WRONLY | O_CREAT | O_TRUNC
+  int fd = open(path, 0x609, 0644);  // O_WRONLY | O_APPEND | O_CREAT | O_TRUNC
   if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
   describe();
   NSSetUncaughtExceptionHandler(on_exception);

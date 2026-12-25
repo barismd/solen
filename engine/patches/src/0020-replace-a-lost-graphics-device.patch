@@ -1,0 +1,136 @@
+diff --git a/components/viz/service/gl/gpu_service_impl.cc b/components/viz/service/gl/gpu_service_impl.cc
+index d792638bca..fe6169a42d 100644
+--- a/components/viz/service/gl/gpu_service_impl.cc
++++ b/components/viz/service/gl/gpu_service_impl.cc
+@@ -109,6 +109,10 @@
+ #include "ui/base/cocoa/quartz_util.h"
+ #endif
+ 
++#if BUILDFLAG(IS_IOS)
++#include "base/power_monitor/power_monitor_device_source.h"
++#endif
++
+ #if BUILDFLAG(SKIA_USE_DAWN)
+ #include "gpu/command_buffer/service/dawn_context_provider.h"
+ #include "gpu/command_buffer/service/gpu_persistent_cache.h"
+@@ -950,6 +954,20 @@ void GpuServiceImpl::EstablishGpuChannel(
+     return;
+   }
+ 
++#if BUILDFLAG(IS_IOS) && BUILDFLAG(SKIA_USE_DAWN)
++  // Solen: the browser asks again as soon as it hears no. Nothing can change
++  // before the app is back, so let it wait a little each time.
++  if (base::IsAppInBackground() && dawn_context_provider_ &&
++      dawn_context_provider_->GetResetStatus()) {
++    main_runner_->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(std::move(callback), /*success=*/false, gpu::GPUInfo(),
++                       gpu::GpuFeatureInfo(), gpu::SharedImageCapabilities()),
++        base::Milliseconds(500));
++    return;
++  }
++#endif
++
+   auto channel_token = base::UnguessableToken::Create();
+   gpu::GpuChannel* gpu_channel = gpu_channel_manager_->EstablishChannel(
+       channel_token, client_id, client_tracing_id, client_type, gpu_info_,
+diff --git a/gpu/command_buffer/service/dawn_context_provider.cc b/gpu/command_buffer/service/dawn_context_provider.cc
+index 2740505965..0fcc6d34b1 100644
+--- a/gpu/command_buffer/service/dawn_context_provider.cc
++++ b/gpu/command_buffer/service/dawn_context_provider.cc
+@@ -573,6 +573,13 @@ class DawnSharedContext : public base::RefCountedThreadSafe<DawnSharedContext>,
+       std::unique_ptr<webgpu::DawnInMemoryCache> dawn_caching_interface);
+   void SetCachingInterface(scoped_refptr<GpuPersistentCache> persistent_cache);
+ 
++#if BUILDFLAG(IS_IOS)
++  scoped_refptr<GpuPersistentCache> persistent_cache() const {
++    const auto* cache = std::get_if<scoped_refptr<GpuPersistentCache>>(&cache_);
++    return cache ? *cache : nullptr;
++  }
++#endif
++
+   wgpu::Device GetDevice() const { return device_; }
+   wgpu::BackendType backend_type() const { return backend_type_; }
+   bool is_vulkan_swiftshader_adapter() const {
+@@ -1486,6 +1493,29 @@ std::optional<error::ContextLostReason> DawnContextProvider::GetResetStatus()
+   return dawn_shared_context_->GetResetStatus();
+ }
+ 
++#if BUILDFLAG(IS_IOS)
++bool DawnContextProvider::ReplaceLostDevice(
++    const GpuPreferences& gpu_preferences,
++    const GpuFeatureInfo& gpu_feature_info) {
++  std::unique_ptr<DawnContextProvider> fresh =
++      Create(gpu_preferences, gpu_feature_info, /*progress_reporter=*/nullptr,
++             &DefaultValidateAdapterFn);
++  if (!fresh) {
++    return false;
++  }
++  if (auto cache = dawn_shared_context_->persistent_cache()) {
++    fresh->SetCachingInterface(std::move(cache));
++  }
++  graphite_shared_context_.reset();
++  // Textures of pages may still point to the dead device and report to its
++  // owner. It is small and losses are rare, so it stays.
++  dawn_shared_context_->AddRef();
++  dawn_shared_context_ = std::move(fresh->dawn_shared_context_);
++  LOG(ERROR) << "Lost the graphics device, made a new one";
++  return true;
++}
++#endif
++
+ void DawnContextProvider::SetErrorExitCallback(
+     base::RepeatingCallback<void(std::string_view)> callback) {
+   dawn_shared_context_->SetErrorExitCallback(std::move(callback));
+diff --git a/gpu/command_buffer/service/dawn_context_provider.h b/gpu/command_buffer/service/dawn_context_provider.h
+index 099af92c3b..ec53e92b24 100644
+--- a/gpu/command_buffer/service/dawn_context_provider.h
++++ b/gpu/command_buffer/service/dawn_context_provider.h
+@@ -114,6 +114,14 @@ class GPU_GLES2_EXPORT DawnContextProvider {
+ 
+   std::optional<error::ContextLostReason> GetResetStatus() const;
+ 
++#if BUILDFLAG(IS_IOS)
++  // Solen: a GPU process that lost its device is replaced, but here everything
++  // is one process. Gives this provider a new device in place, so that the
++  // pointers to it stay valid. False if there is none.
++  bool ReplaceLostDevice(const GpuPreferences& gpu_preferences,
++                         const GpuFeatureInfo& gpu_feature_info);
++#endif
++
+   // Registers a callback invoked synchronously in MarkContextLost() to
+   // terminate the GPU process immediately rather than continuing in a corrupted
+   // state.
+diff --git a/gpu/ipc/service/gpu_channel_manager.cc b/gpu/ipc/service/gpu_channel_manager.cc
+index 1377b8e870..08a2873272 100644
+--- a/gpu/ipc/service/gpu_channel_manager.cc
++++ b/gpu/ipc/service/gpu_channel_manager.cc
+@@ -70,6 +70,10 @@
+ #include "gpu/command_buffer/service/dawn_context_provider.h"
+ #endif
+ 
++#if BUILDFLAG(IS_IOS)
++#include "base/power_monitor/power_monitor_device_source.h"
++#endif
++
+ #if BUILDFLAG(IS_WIN)
+ #include <dxgi1_3.h>
+ 
+@@ -930,6 +934,17 @@ scoped_refptr<SharedContextState> GpuChannelManager::GetSharedContextState(
+   SharedContextState::ClearForCurrentThread();
+   shared_context_state_.reset();
+ 
++#if BUILDFLAG(IS_IOS) && BUILDFLAG(SKIA_USE_DAWN)
++  // Solen: iOS takes the device away if work reaches it in the background.
++  if (dawn_context_provider_ && dawn_context_provider_->GetResetStatus() &&
++      (base::IsAppInBackground() ||
++       !dawn_context_provider_->ReplaceLostDevice(gpu_preferences_,
++                                                  gpu_feature_info_))) {
++    *result = ContextResult::kTransientFailure;
++    return nullptr;
++  }
++#endif
++
+   scoped_refptr<gl::GLSurface> surface = default_offscreen_surface();
+   bool use_virtualized_gl_contexts = false;
+ #if BUILDFLAG(IS_MAC)

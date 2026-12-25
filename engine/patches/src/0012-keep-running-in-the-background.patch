@@ -1,16 +1,46 @@
+diff --git a/base/power_monitor/power_monitor_device_source.h b/base/power_monitor/power_monitor_device_source.h
+index c791858e98..e247d5ddc3 100644
+--- a/base/power_monitor/power_monitor_device_source.h
++++ b/base/power_monitor/power_monitor_device_source.h
+@@ -36,6 +36,12 @@
+ 
+ namespace base {
+ 
++#if BUILDFLAG(IS_IOS)
++// Whether the app is in the background, where iOS refuses all work of the
++// graphics processor. Any thread may ask.
++BASE_EXPORT bool IsAppInBackground();
++#endif
++
+ // A class used to monitor the power state change and notify the observers about
+ // the change event.
+ class BASE_EXPORT PowerMonitorDeviceSource : public PowerMonitorSource {
 diff --git a/base/power_monitor/power_monitor_device_source_ios.mm b/base/power_monitor/power_monitor_device_source_ios.mm
-index eb23611f26..3744b1faef 100644
+index eb23611f26..9e6fe2e7f6 100644
 --- a/base/power_monitor/power_monitor_device_source_ios.mm
 +++ b/base/power_monitor/power_monitor_device_source_ios.mm
-@@ -5,6 +5,7 @@
+@@ -5,9 +5,20 @@
  #include "base/power_monitor/power_monitor_device_source.h"
  
  #import <UIKit/UIKit.h>
 +#include <time.h>
++
++#include <atomic>
  
  namespace base {
  
-@@ -27,19 +28,52 @@ PowerMonitorDeviceSource::GetBatteryPowerStatus() const {
++namespace {
++std::atomic<bool> g_in_background{false};
++}  // namespace
++
++bool IsAppInBackground() {
++  return g_in_background;
++}
++
+ PowerStateObserver::BatteryPowerStatus
+ PowerMonitorDeviceSource::GetBatteryPowerStatus() const {
+ #if TARGET_OS_SIMULATOR
+@@ -27,19 +38,54 @@ PowerMonitorDeviceSource::GetBatteryPowerStatus() const {
  
  void PowerMonitorDeviceSource::PlatformInit() {
    NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
@@ -36,6 +66,7 @@ index eb23611f26..3744b1faef 100644
                         queue:nil
                    usingBlock:^(NSNotification* notification) {
 -                    ProcessPowerEvent(RESUME_EVENT);
++                    g_in_background = false;
 +                    beat();
 +                    last_beat = 0;
 +                    if (timer) {
@@ -49,6 +80,7 @@ index eb23611f26..3744b1faef 100644
                         queue:nil
                    usingBlock:^(NSNotification* notification) {
 -                    ProcessPowerEvent(SUSPEND_EVENT);
++                    g_in_background = true;
 +                    last_beat = 0;
 +                    beat();
 +                    if (timer) {

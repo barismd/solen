@@ -140,7 +140,7 @@ final class BrowserController: UIViewController {
             }
             endFind()
         }
-        startPage.view.isHidden = !tab.address.isEmpty
+        startPage.view.isHidden = !tab.address.isEmpty || !suggestions.view.isHidden
         backButton.isEnabled = tab.canGoBack
         forwardButton.isEnabled = tab.canGoForward
         addressBar.show(tab)
@@ -188,6 +188,7 @@ final class BrowserController: UIViewController {
     private func edited(_ text: String?) {
         suggestions.view.isHidden = text == nil || (isWide && text == "")
         suggestions.rootView.pages = model.suggestions(for: text ?? "")
+        startPage.view.isHidden = model.current?.address.isEmpty == false || !suggestions.view.isHidden
         view.setNeedsLayout()
         UIView.animate(withDuration: 0.2) { self.view.layoutIfNeeded() }
     }

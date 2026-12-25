@@ -127,9 +127,9 @@ static void describe(void) {
 }
 // The engine keeps only the last copy of a repeated switch, so these lists are joined with ours instead.
 static bool join(const char **args, const char *line) {
-  static char joined[2][4096];
-  static const char *const names[] = {"--disable-features=", "--js-flags="};
-  for (int k = 0; k < 2; k++) {
+  static char joined[3][4096];
+  static const char *const names[] = {"--disable-features=", "--enable-features=", "--js-flags="};
+  for (int k = 0; k < 3; k++) {
     size_t length = strlen(names[k]);
     if (strncmp(line, names[k], length)) continue;
     for (int i = 1; args[i]; i++) {
@@ -147,7 +147,7 @@ int main(int argc, char **argv) {
   static char script[80], tiles[48];
   static const char *args[64] = {
     "Solen", "--single-process", "--enable-logging=stderr", "--vmodule=gpu_init=1",
-    script, tiles, "--disable-features=BackForwardCache", "--enable-blink-features=WebShare",
+    script, tiles, "--disable-features=BackForwardCache", "--enable-features=PlatformAudioEncoder", "--enable-blink-features=WebShare",
     // Dates are chosen with the system's picker; Blink's own does not exist on iOS and ends the process.
     // NFC needs a permission that Apple gives only to paid accounts; pages see at once that it is missing.
     "--disable-blink-features=InputMultipleFieldsUI,InputMultipleFieldsUIWithPointerChecks,WebNFC",

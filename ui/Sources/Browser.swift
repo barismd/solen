@@ -85,7 +85,7 @@ final class SolenBrowser: NSObject, SolenUI {
 
     func downloadDidFinish(_ path: String) {
         controller.downloaded = true
-        controller.showNote(L("Downloaded") + ": " + (path as NSString).lastPathComponent)
+        if !controller.showDocument(path) { controller.showNote(L("Downloaded") + ": " + (path as NSString).lastPathComponent) }
         model.extensions.downloaded(path)
     }
 

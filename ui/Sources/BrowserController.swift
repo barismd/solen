@@ -1,3 +1,4 @@
+import QuickLook
 import SwiftUI
 import UIKit
 
@@ -10,6 +11,7 @@ final class BrowserController: UIViewController {
     var extensionLooks: [Extensions.Look] = []
     var extensionsInside = false
     /// Something was downloaded since the start, so the bar has a button for it.
+    fileprivate var document: URL?
     var downloaded = false { didSet { view.setNeedsLayout() } }
     var extensionPages: [ExtensionPage] = []
     var sidePanel: UINavigationController?
@@ -206,6 +208,18 @@ final class BrowserController: UIViewController {
     }
 
     func placeExtensionBar() { row.insertArrangedSubview(extensionBar, at: (row.arrangedSubviews.firstIndex(of: addressBar) ?? 0) + 1) }
+
+    // MARK: Documents
+
+    /// The engine cannot draw PDF files, so they are downloaded and the system shows them, with search and sharing.
+    func showDocument(_ path: String) -> Bool {
+        guard path.lowercased().hasSuffix(".pdf"), presentedViewController == nil, UIApplication.shared.applicationState == .active else { return false }
+        let preview = QLPreviewController()
+        document = URL(filePath: path)
+        preview.dataSource = self
+        present(preview, animated: true)
+        return true
+    }
 
     // MARK: Full screen
 
@@ -510,4 +524,9 @@ final class FindBar: UIView, UITextFieldDelegate {
     override var canBecomeFirstResponder: Bool { true }
     override func becomeFirstResponder() -> Bool { field.becomeFirstResponder() }
     func textFieldShouldReturn(_ textField: UITextField) -> Bool { run(forward: true, next: true); return false }
+}
+
+extension BrowserController: QLPreviewControllerDataSource {
+    func numberOfPreviewItems(in controller: QLPreviewController) -> Int { document == nil ? 0 : 1 }
+    func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem { (document ?? URL.documentsDirectory) as NSURL }
 }

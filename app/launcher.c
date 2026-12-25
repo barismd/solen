@@ -16,9 +16,10 @@ uint32_t _dyld_image_count(void); const Header *_dyld_get_image_header(uint32_t)
 void NSSetUncaughtExceptionHandler(void (*)(void *)); void *objc_msgSend(void *, void *, ...); void *sel_registerName(const char *);
 void *MTLCreateSystemDefaultDevice(void); void *dlsym(void *, const char *);
 extern unsigned mach_task_self_; int mach_vm_region(unsigned, uint64_t *, uint64_t *, int, void *, unsigned *, unsigned *);
-void solen_signed_code_probe(void);
+bool solen_signing_works(void); bool solen_sign_code(void *const *, const void *, size_t, size_t); void solen_forget_signer(uint64_t);
+int unlink(const char *); long write(int, const void *, size_t);
 int setenv(const char *, const char *, int);
-bool solen_entitled(const char *);
+bool solen_entitled(const char *); bool solen_setting(const char *);
 #define LOG(...) dprintf(2, "[launcher] " __VA_ARGS__)
 
 static uint64_t now_ms(void) { return clock_gettime_nsec_np(8) / 1000000; }
@@ -55,6 +56,21 @@ static void codecs(void) {
   if (add) add('vp09');
   LOG("hardware video: H.264 %d, HEVC %d, AV1 %d, VP9 %d, after registering (%s) %d\n", supported('avc1'), supported('hvc1'), supported('av01'), before, add ? "available" : "missing", supported('vp09'));
 }
+// Compiled JavaScript needs a signer (signed_code.c). A file counts the starts with signed code that ended within half a minute;
+// after three in a row Solen starts without it, so that a fault there can never keep the browser from opening.
+static char signing_trial[1100];
+static void offer_signed_code(bool probe) {
+  void (*set_signer)(bool (*)(void *const *, const void *, size_t, size_t)) = (void (*)(bool (*)(void *const *, const void *, size_t, size_t)))dlsym((void *)-2, "SolenSetCodeSigner");
+  if (!set_signer) { LOG("this engine does not run signed code\n"); if (!probe) return; }
+  snprintf(signing_trial, sizeof signing_trial, "%s/Library/Caches/solen-signing-trial", getenv("HOME") ? getenv("HOME") : "");
+  int fd = open(signing_trial, 0x20a, 0600);  // O_RDWR | O_APPEND | O_CREAT
+  long starts = fd < 0 ? 0 : lseek(fd, 0, 2);
+  if (fd >= 0) { if (starts < 3) write(fd, "x", 1); close(fd); }
+  if (starts >= 3) { LOG("signed code is off: the last starts with it ended early\n"); unlink(signing_trial); signing_trial[0] = 0; return; }
+  const bool works = solen_signing_works();
+  LOG("signed code %s\n", works ? "works" : "is not possible here");
+  if (works && set_signer) { set_signer(solen_sign_code); setenv("SOLEN_SIGNED_CODE", "1", 1); } else { unlink(signing_trial); signing_trial[0] = 0; }
+}
 // iOS ends an app that uses too much memory without any message, so the log has to show how much was left.
 static void *watch(void *unused) {
   const uint64_t start = now_ms();
@@ -66,6 +82,8 @@ static void *watch(void *unused) {
     if (i == 100 || mapped - mb >= 256) { map(); mapped = mb; }
     if (mb > mapped) mapped = mb;
     if (lseek(2, 0, 2) > 16 << 20) { ftruncate(2, 0); LOG("The log was full and starts again here\n"); }  // 2: SEEK_END
+    if (i == 120 && signing_trial[0]) unlink(signing_trial);  // Half a minute without an end: the signed code is fine.
+    if (i > 100 && i % 10 == 0) solen_forget_signer(20000000000ull);
     usleep(i < 100 ? 100000 : 1000000);
   }
   return unused;
@@ -142,6 +160,10 @@ int main(int argc, char **argv) {
     if (i > start && extra[start] != '#' && !join(args, extra + start)) { args[n++] = extra + start; address |= extra[start] != '-'; }
   }
   if (!address) args[n++] = START_PAGE;
-  for (int i = 1; i < n; i++) { LOG("switch %s\n", args[i]); if (strstr(args[i], "--solen-sign-probe")) solen_signed_code_probe(); }
+  bool sign = !solen_setting("SolenNoSignedCode"), probe = false;
+  for (int i = 1; i < n; i++) { LOG("switch %s\n", args[i]); if (!strncmp(args[i], "--solen-no-signed-code", 22)) sign = false; probe |= !strncmp(args[i], "--solen-sign-probe", 19); }
+  // The interface shows its switch only where there is an engine for it.
+  if (dlsym((void *)-2, "SolenSetCodeSigner")) setenv("SOLEN_SIGNED_CODE", "0", 1);
+  if (sign) offer_signed_code(probe);
   return ContentAppMain(n, args);
 }

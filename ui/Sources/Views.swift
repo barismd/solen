@@ -274,6 +274,13 @@ struct PanelView: View {
                             Button(L("Clear"), role: .destructive) { model.clearEverything { dismiss() } }
                         }
                 }
+                if let state = ProcessInfo.processInfo.environment["SOLEN_SIGNED_CODE"] {  // Set by the launcher when the certificate can sign.
+                    Section {
+                        Toggle(L("Fast JavaScript"), isOn: Binding(get: { !UserDefaults.standard.bool(forKey: "SolenNoSignedCode") }, set: { UserDefaults.standard.set(!$0, forKey: "SolenNoSignedCode"); model.objectWillChange.send() }))
+                    } footer: {
+                        Text((state == "1") == UserDefaults.standard.bool(forKey: "SolenNoSignedCode") ? L("The change applies the next time Solen starts.") : L("Solen compiles scripts and signs the result with your certificate, only on this device."))
+                    }
+                }
                 Section {
                     LabeledContent("Chromium", value: model.engine.engineVersion)
                     LabeledContent(L("Memory Available"), value: Int64(os_proc_available_memory()).formatted(.byteCount(style: .memory)))

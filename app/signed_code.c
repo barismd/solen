@@ -9,6 +9,7 @@ typedef const void *Ref;
 int dprintf(int, const char *, ...); int snprintf(char *, size_t, const char *, ...); char *getenv(const char *); void *memcpy(void *, const void *, size_t);
 int open(const char *, int, ...); int close(int); int mkdir(const char *, int); int unlink(const char *); long write(int, const void *, size_t); int fcntl(int, int, ...);
 void *mmap(void *, size_t, int, int, int, long); int munmap(void *, size_t); int *__error(void); uint64_t clock_gettime_nsec_np(int); void *malloc(size_t); void free(void *);
+int pthread_mutex_lock(void *); int pthread_mutex_unlock(void *); void *objc_autoreleasePoolPush(void); void objc_autoreleasePoolPop(void *); void *objc_retain(void *); void objc_release(void *);
 void *dlsym(void *, const char *); void *objc_msgSend(void *, void *, ...); void *sel_registerName(const char *); void *objc_getClass(const char *);
 #define LOG(...) dprintf(2, "[signed code] " __VA_ARGS__)
 #define FUNCTION(result, name, ...) result (*name)(__VA_ARGS__) = (result (*)(__VA_ARGS__))dlsym((void *)-2, #name)
@@ -28,6 +29,8 @@ static void *entitlement(const char *name) {
   return (void *)SecTaskCopyValueForEntitlement(SecTaskCreateFromSelf(0), string(name), 0);
 }
 bool solen_entitled(const char *name) { return ((bool (*)(void *, void *))objc_msgSend)(entitlement(name), sel_registerName("boolValue")); }
+// A switch the interface saved.
+bool solen_setting(const char *name) { return ((bool (*)(void *, void *, void *))objc_msgSend)(send(objc_getClass("NSUserDefaults"), "standardUserDefaults"), sel_registerName("boolForKey:"), string(name)); }
 // iOS accepts the code only under the name of the app that runs, without the team in front ("TEAM.name").
 static void *app_name(void) {
   const char *name = send(entitlement("application-identifier"), "UTF8String");
@@ -97,37 +100,66 @@ static bool sign(Ref signer, const char *path) {
   if (code) CFRelease(code);
   return !status;
 }
-// Maps the code of a signed library to `address` (null: anywhere).
-static void *map_library(const char *path, void *address, size_t size) {
-  int fd = open(path, 0); if (fd < 0) return 0;
+// Opens a signed library and hands its signature to iOS, so that its pages may be mapped as code. Returns the file or -1.
+static int attach(const char *path, bool talk) {
+  int fd = open(path, 0); if (fd < 0) return -1;
   uint32_t *head = mmap(0, PAGE, 1, 2, fd, 0), *c = head + 8, offset = 0, bytes = 0;
+  if (head == (void *)-1) { close(fd); return -1; }
   for (uint32_t i = 0; i < head[4]; i++, c += c[1] / 4) if (c[0] == 0x1d) { offset = c[2]; bytes = c[3]; }
   munmap(head, PAGE);
   struct { long start; void *blob; size_t size, struct_size; char hash[20]; int type; } signature = {0, (void *)(uintptr_t)offset, bytes, 0, {0}, 0};
   int added = fcntl(fd, 97, &signature), why = added ? *__error() : 0;  // F_ADDFILESIGS_RETURN
   char message[512] = ""; struct { long start; size_t size; void *text; } check = {0, sizeof message, message};
   int valid = fcntl(fd, 98, &check);  // F_CHECK_LV: may this app load the file?
-  void *p = mmap(address, size, 5, address ? 0x12 : 2, fd, PAGE);  // PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED
-  LOG("signature %u bytes, added %d (%d), covers %ld, library check %d %s, mapped %p (%d)\n", bytes, added, why, signature.start, valid, message, p, p == (void *)-1 ? *__error() : 0);
-  close(fd); return p == (void *)-1 ? 0 : p;
+  if (talk || added || valid) LOG("signature %u bytes, added %d (%d), covers %ld, library check %d %s\n", bytes, added, why, signature.start, valid, message);
+  if (added || valid) { close(fd); return -1; }
+  return fd;
 }
-void solen_signed_code_probe(void) {
-  uint64_t t[6]; t[0] = clock_gettime_nsec_np(8);
-  Ref signer = make_signer(); if (!signer) return;
-  char path[1024]; snprintf(path, sizeof path, "%s/Library/Caches/solen-code", getenv("HOME")); mkdir(path, 0700);
-  snprintf(path, sizeof path, "%s/Library/Caches/solen-code/probe.dylib", getenv("HOME"));
-  for (int round = 0; round < 4; round++) {
-    size_t size = round < 2 ? 64 : round == 2 ? 4 << 20 : 32 << 20;
-    uint32_t *code = malloc(size); for (size_t i = 0; i < size / 4; i++) code[i] = 0xd503201f + (round > 1 ? ((uint32_t)i & 0xffff) << 5 & 0 : 0);
-    code[size / 4 - 2] = 0x52800540 + (uint32_t)round * 32; code[size / 4 - 1] = 0xd65f03c0;  // mov w0, 42 + round; ret
-    unlink(path); t[1] = clock_gettime_nsec_np(8);
-    if (!write_library(path, code, size)) { LOG("cannot write %d\n", *__error()); return; }
-    t[2] = clock_gettime_nsec_np(8); bool ok = sign(signer, path); t[3] = clock_gettime_nsec_np(8); if (!ok) return;
-    void *place = mmap(0, size + PAGE, 3, 0x1002, -1, 0);  // Ordinary memory first, as the engine would have it.
-    int (*run)(void) = (int (*)(void))map_library(path, place, size); t[4] = clock_gettime_nsec_np(8);
-    if (!run) return;
-    LOG("calling\n"); run = (int (*)(void))((char *)run + size - 8); int result = run(); t[5] = clock_gettime_nsec_np(8);
-    LOG("RESULT %d for %zu bytes: write %llu us, sign %llu us, map %llu us, run %llu us, signer %llu us\n", result, size, (t[2] - t[1]) / 1000, (t[3] - t[2]) / 1000, (t[4] - t[3]) / 1000, (t[5] - t[4]) / 1000, (t[1] - t[0]) / 1000);
-    free(code);
+
+// The certificate is opened when code has to be signed and forgotten when none came for a while.
+static uint64_t lock[8] = {0x32AAABA7};  // PTHREAD_MUTEX_INITIALIZER
+static Ref signer; static uint64_t signer_used; static unsigned batches, code_pages; static uint64_t signing_ns;
+void solen_forget_signer(uint64_t unused_ns) {
+  pthread_mutex_lock(lock);
+  if (signer && clock_gettime_nsec_np(8) - signer_used >= unused_ns) {
+    objc_release((void *)signer); signer = 0;
+    LOG("%u batches, %u pages so far, %llu ms; the certificate is closed\n", batches, code_pages, signing_ns / 1000000);
   }
+  pthread_mutex_unlock(lock);
+}
+// The only entry for the engine: puts `count` pages of code, one after another in `data`, to `places` as signed memory.
+bool solen_sign_code(void *const *places, const void *data, size_t page_size, size_t count) {
+  if (!count || page_size % PAGE || count > (1u << 30) / page_size) return false;
+  void *pool = objc_autoreleasePoolPush(); pthread_mutex_lock(lock);
+  const uint64_t start = clock_gettime_nsec_np(8); static unsigned number; int fd = -1;
+  if (!signer) signer = objc_retain((void *)make_signer());
+  if (signer) {
+    char path[1024]; snprintf(path, sizeof path, "%s/Library/Caches/solen-code", getenv("HOME")); mkdir(path, 0700);
+    snprintf(path, sizeof path, "%s/Library/Caches/solen-code/%u.dylib", getenv("HOME"), number++ & 7);
+    unlink(path);
+    if (!write_library(path, data, page_size * count)) LOG("cannot write the code: %d\n", *__error());
+    else if (sign(signer, path)) fd = attach(path, batches == 0);
+    unlink(path);  // The mapped pages keep the content alive.
+  }
+  bool ok = fd >= 0;
+  for (size_t i = 0, run; ok && i < count; i += run) {  // Neighbours together.
+    for (run = 1; i + run < count && (char *)places[i + run] == (char *)places[i] + run * page_size; run++) {}
+    ok = mmap(places[i], run * page_size, 5, 0x12, fd, (long)(PAGE + i * page_size)) == places[i];  // PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED
+    if (!ok) LOG("cannot map code: %d\n", *__error());
+  }
+  if (fd >= 0) close(fd);
+  signer_used = clock_gettime_nsec_np(8); batches++; code_pages += (unsigned)count; signing_ns += signer_used - start;
+  if (batches <= 5 || !ok) LOG("batch %u: %zu pages in %llu us, %s\n", batches, count, (signer_used - start) / 1000, ok ? "mapped" : "FAILED");
+  pthread_mutex_unlock(lock); objc_autoreleasePoolPop(pool);
+  return ok;
+}
+// Signs and runs a function that returns 42, before the engine relies on it. iOS ends the app if it runs code that it does not
+// accept, so a file remembers that a trial (or the engine's first seconds) did not end well: see launcher.c.
+bool solen_signing_works(void) {
+  void *place = mmap(0, PAGE, 3, 0x1002, -1, 0); static uint32_t code[PAGE / 4];
+  if (place == (void *)-1) return false;
+  code[0] = 0x52800540; code[1] = 0xd65f03c0;  // mov w0, 42; ret
+  bool ok = solen_sign_code(&place, code, PAGE, 1) && ((int (*)(void))place)() == 42;
+  munmap(place, PAGE);
+  return ok;
 }

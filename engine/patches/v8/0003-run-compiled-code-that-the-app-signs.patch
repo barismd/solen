@@ -980,6 +980,28 @@ index de0158e4..f4d00afd 100644
  }
  
  Float32 RegisterValues::GetFloatRegister(unsigned n) const {
+diff --git a/src/diagnostics/objects-debug.cc b/src/diagnostics/objects-debug.cc
+index 97232be5..edc78476 100644
+--- a/src/diagnostics/objects-debug.cc
++++ b/src/diagnostics/objects-debug.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "src/base/logging.h"
+ #include "src/codegen/assembler-inl.h"
++#include "src/codegen/signed-code.h"
+ #include "src/common/globals.h"
+ #include "src/date/date.h"
+ #include "src/diagnostics/disasm.h"
+@@ -2867,7 +2868,8 @@ void IrRegExpData::IrRegExpDataVerify(Isolate* isolate) {
+         // However FlagScopes in unittests can modify the flag and verification
+         // on Isolate deinitialization will fail.
+         CHECK_GE(ticks_until_tier_up(), JSRegExp::kUninitializedValue);
+-        CHECK_LE(ticks_until_tier_up(), v8_flags.regexp_tier_up_ticks);
++        CHECK(ticks_until_tier_up() <= v8_flags.regexp_tier_up_ticks ||
++              SignedCode::IsEnabled());
+       } else {
+         CHECK_EQ(ticks_until_tier_up(), JSRegExp::kUninitializedValue);
+       }
 diff --git a/src/execution/frames.cc b/src/execution/frames.cc
 index c98ed35c..27fa9a9f 100644
 --- a/src/execution/frames.cc

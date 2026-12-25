@@ -1,0 +1,62 @@
+diff --git a/media/gpu/gpu_video_encode_accelerator_factory.cc b/media/gpu/gpu_video_encode_accelerator_factory.cc
+--- a/media/gpu/gpu_video_encode_accelerator_factory.cc
++++ b/media/gpu/gpu_video_encode_accelerator_factory.cc
+@@ -35,7 +35,7 @@
+ #if BUILDFLAG(IS_ANDROID)
+ #include "media/gpu/android/ndk_video_encode_accelerator.h"
+ #endif
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_APPLE)
+ #include "media/gpu/mac/vt_video_encode_accelerator_mac.h"
+ #endif
+ #if BUILDFLAG(IS_WIN)
+@@ -102,7 +102,7 @@
+ }
+ #endif
+ 
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_APPLE)
+ std::unique_ptr<VideoEncodeAccelerator> CreateVTVEA(
+     const gpu::GpuPreferences&,
+     const gpu::GpuDriverBugWorkarounds&,
+@@ -223,7 +223,7 @@
+ #elif BUILDFLAG(IS_ANDROID)
+   static constexpr VEAFactoryFunction kFactories[] = {&CreateAndroidVEA};
+   return kFactories;
+-#elif BUILDFLAG(IS_MAC)
++#elif BUILDFLAG(IS_APPLE)
+   static constexpr VEAFactoryFunction kFactories[] = {&CreateVTVEA};
+   return kFactories;
+ #elif BUILDFLAG(IS_WIN)
+diff --git a/content/browser/web_contents/web_contents_view_ios.mm b/content/browser/web_contents/web_contents_view_ios.mm
+--- a/content/browser/web_contents/web_contents_view_ios.mm
++++ b/content/browser/web_contents/web_contents_view_ios.mm
+@@ -225,7 +225,13 @@
+   popup_menu_helper_.reset();
+ }
+ 
+-void WebContentsViewIOS::CreateView(gfx::NativeView context) {}
++void WebContentsViewIOS::CreateView(gfx::NativeView context) {
++  // Solen: a window that a page opens starts with the size of that page, not
++  // with a width of 0, until the interface lays it out.
++  if (context) {
++    ui_view_->view_.frame = context.Get().bounds;
++  }
++}
+ 
+ RenderWidgetHostViewBase* WebContentsViewIOS::CreateViewForWidget(
+     RenderWidgetHost* render_widget_host) {
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -621,6 +621,10 @@
+   if ((self = [super init])) {
+     _shell = shell;
+     _view = shell->web_contents()->GetNativeView().Get();
++    // A tab that opens in the background is laid out before it is ever shown.
++    if (CGRectIsEmpty(_view.frame)) {
++      _view.frame = content::SolenWindow().bounds;
++    }
+     _observer =
+         std::make_unique<content::TabObserver>(shell->web_contents(), self);
+   }

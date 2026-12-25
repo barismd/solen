@@ -102,7 +102,7 @@ struct TabStrip: View {
             ScrollViewReader { reader in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(model.tabs) { tab in StripItem(model: model, tab: tab).id(tab.id) }
+                        ForEach(model.tabs) { tab in StripItem(model: model, tab: tab, selected: model.current === tab).id(tab.id) }
                     }
                     .padding(.horizontal, 12)
                 }
@@ -117,8 +117,9 @@ struct TabStrip: View {
 private struct StripItem: View {
     let model: Model
     @ObservedObject var tab: Tab
+    // A value, so that SwiftUI sees the change; it does not follow `model` in here.
+    let selected: Bool
     var body: some View {
-        let selected = model.current === tab
         HStack(spacing: 8) {
             if tab.isPrivate { Image(systemName: "hand.raised.fill").font(.caption2) } else { Icon(image: tab.icon, name: tab.name, size: 18) }
             Text(tab.name).font(.footnote.weight(selected ? .medium : .regular)).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
@@ -144,7 +145,7 @@ struct TabGrid: View {
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: width == .regular ? 230 : 158, maximum: 320), spacing: 16)], spacing: 16) {
                     ForEach(model.tabs) { tab in
-                        TabCard(model: model, tab: tab) { model.select(tab); close() }
+                        TabCard(model: model, tab: tab, selected: model.current === tab) { model.select(tab); close() }
                     }
                 }
                 .padding(16)
@@ -169,6 +170,7 @@ struct TabGrid: View {
 private struct TabCard: View {
     let model: Model
     @ObservedObject var tab: Tab
+    let selected: Bool
     let select: () -> Void
     var body: some View {
         VStack(spacing: 0) {
@@ -190,7 +192,7 @@ private struct TabCard: View {
         }
         .background(.background.secondary)
         .clipShape(.rect(cornerRadius: 16))
-        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(model.current === tab ? AnyShapeStyle(.tint) : AnyShapeStyle(.separator), lineWidth: model.current === tab ? 3 : 1) }
+        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(selected ? AnyShapeStyle(.tint) : AnyShapeStyle(.separator), lineWidth: selected ? 3 : 1) }
         .contentShape(.rect(cornerRadius: 16))
         .onTapGesture(perform: select)
         .accessibilityElement(children: .contain)

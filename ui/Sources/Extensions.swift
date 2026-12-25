@@ -282,7 +282,7 @@ final class Extensions: ObservableObject {
     @Published private(set) var list: [Extension] = []
     /// Newer versions that want more than the installed ones may.
     @Published var waiting: [String: URL] = [:]
-    /// Kept between starts: for each extension "action", "menus", "panel", "hidden", "version".
+    /// Kept between starts: for each extension "action", "menus", "panel", "pinned", "version".
     private(set) var saved: [String: JSON] = [:]
     private var saving = false
     /// What an extension set for one tab only.
@@ -533,8 +533,11 @@ final class Extensions: ObservableObject {
 
     /// Extensions with a button. The user can keep some of them out of the bar.
     var buttons: [Extension] { list.filter { $0.enabled && $0.actionKey != nil } }
-    func isHidden(_ one: Extension) -> Bool { saved[one.id]?["hidden"] as? Bool == true }
-    func setHidden(_ one: Extension, _ hidden: Bool) { objectWillChange.send(); keep("hidden", hidden ? true : nil, for: one.id); changed() }
+    /// Pinned extensions have their own button; the time of pinning is their order.
+    var pinned: [Extension] { buttons.filter(isPinned).sorted { pinTime($0) < pinTime($1) } }
+    func isPinned(_ one: Extension) -> Bool { pinTime(one) > 0 }
+    private func pinTime(_ one: Extension) -> Double { saved[one.id]?["pinned"] as? Double ?? 0 }
+    func setPinned(_ one: Extension, _ pinned: Bool) { objectWillChange.send(); keep("pinned", pinned ? Date.now.timeIntervalSince1970 : nil, for: one.id); changed() }
 
     /// A tap on the button of an extension, or its keyboard shortcut.
     func click(_ one: Extension) {

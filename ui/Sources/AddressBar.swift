@@ -14,6 +14,15 @@ final class AddressBar: UIView, UITextFieldDelegate {
     private let progress = UIView()
     private var address = ""
     private var fraction = 0.0
+    /// Buttons at the left end of the capsule.
+    var leading: UIView? {
+        didSet {
+            guard leading !== oldValue else { return }
+            if oldValue?.superview === self { oldValue?.removeFromSuperview() }
+            if let leading { addSubview(leading) }
+            setNeedsLayout()
+        }
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -71,8 +80,13 @@ final class AddressBar: UIView, UITextFieldDelegate {
         super.layoutSubviews()
         let box = bounds.insetBy(dx: 16, dy: 0)
         field.frame = box
-        let width = min(label.intrinsicContentSize.width, bounds.width - (address.isEmpty ? 32 : 92))
-        label.frame = CGRect(x: bounds.midX - width / 2, y: 0, width: width, height: bounds.height)
+        let buttons = leading.map { $0.isHidden || field.isEditing ? 0 : $0.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width } ?? 0
+        leading?.frame = CGRect(x: 6, y: 0, width: buttons, height: bounds.height)
+        leading?.alpha = field.isEditing ? 0 : 1
+        // In the middle if there is room, otherwise between the buttons.
+        let left = max(16, buttons + 8) + (lock.image == nil ? 0 : 20), right = bounds.width - (address.isEmpty ? 16 : 46)
+        let width = max(0, min(label.intrinsicContentSize.width, right - left))
+        label.frame = CGRect(x: min(max(bounds.midX - width / 2, left), right - width), y: 0, width: width, height: bounds.height)
         lock.frame = CGRect(x: label.frame.minX - 20, y: 0, width: 16, height: bounds.height)
         reload.frame = CGRect(x: bounds.maxX - 46, y: 0, width: 44, height: bounds.height)
         progress.frame = CGRect(x: 20, y: bounds.height - 4, width: max(0, bounds.width - 40) * fraction, height: 2.5)
@@ -100,6 +114,7 @@ final class AddressBar: UIView, UITextFieldDelegate {
         lock.isHidden = editing
         progress.isHidden = editing || fraction == 0
         reload.isHidden = editing || address.isEmpty
+        setNeedsLayout()
     }
 
     @objc func beginEditing() {

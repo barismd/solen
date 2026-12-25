@@ -19,7 +19,7 @@ extern unsigned mach_task_self_; int mach_vm_region(unsigned, uint64_t *, uint64
 bool solen_signing_works(void); bool solen_sign_code(void *const *, const void *, size_t, size_t); void solen_forget_signer(uint64_t);
 int unlink(const char *); long write(int, const void *, size_t);
 int setenv(const char *, const char *, int);
-bool solen_entitled(const char *); bool solen_setting(const char *);
+bool solen_entitled(const char *); const char *solen_setting(const char *); const char *solen_team(void);
 #define LOG(...) dprintf(2, "[launcher] " __VA_ARGS__)
 
 static uint64_t now_ms(void) { return clock_gettime_nsec_np(8) / 1000000; }
@@ -66,10 +66,11 @@ static void offer_signed_code(bool probe) {
   int fd = open(signing_trial, 0x20a, 0600);  // O_RDWR | O_APPEND | O_CREAT
   long starts = fd < 0 ? 0 : lseek(fd, 0, 2);
   if (fd >= 0) { if (starts < 3) write(fd, "x", 1); close(fd); }
-  if (starts >= 3) { LOG("signed code is off: the last starts with it ended early\n"); unlink(signing_trial); signing_trial[0] = 0; return; }
+  if (starts >= 3) { setenv("SOLEN_FAST_MODE", "early", 1); LOG("signed code is off: the last starts with it ended early\n"); unlink(signing_trial); signing_trial[0] = 0; return; }
   const bool works = solen_signing_works();
   LOG("signed code %s\n", works ? "works" : "is not possible here");
-  if (works && set_signer) { set_signer(solen_sign_code); setenv("SOLEN_SIGNED_CODE", "1", 1); } else { unlink(signing_trial); signing_trial[0] = 0; }
+  setenv("SOLEN_FAST_MODE", works ? "on" : "failed", 1);
+  if (works && set_signer) set_signer(solen_sign_code); else { unlink(signing_trial); signing_trial[0] = 0; }
 }
 // iOS ends an app that uses too much memory without any message, so the log has to show how much was left.
 static void *watch(void *unused) {
@@ -160,10 +161,12 @@ int main(int argc, char **argv) {
     if (i > start && extra[start] != '#' && !join(args, extra + start)) { args[n++] = extra + start; address |= extra[start] != '-'; }
   }
   if (!address) args[n++] = START_PAGE;
-  bool sign = !solen_setting("SolenNoSignedCode"), probe = false;
+  const char *mode = solen_setting("SolenFastMode"), *team = solen_team();
+  bool sign = mode && strncmp(mode, "none", 5), probe = false;
   for (int i = 1; i < n; i++) { LOG("switch %s\n", args[i]); if (!strncmp(args[i], "--solen-no-signed-code", 22)) sign = false; probe |= !strncmp(args[i], "--solen-sign-probe", 19); }
-  // The interface shows its switch only where there is an engine for it.
-  if (dlsym((void *)-2, "SolenSetCodeSigner")) setenv("SOLEN_SIGNED_CODE", "0", 1);
-  if (sign) offer_signed_code(probe);
+  // For the interface, which offers to set it up only where there is an engine for it.
+  if (dlsym((void *)-2, "SolenSetCodeSigner")) setenv("SOLEN_FAST_MODE", "off", 1);
+  if (team) setenv("SOLEN_TEAM", team, 1);
+  if (sign || probe) offer_signed_code(probe);
   return ContentAppMain(n, args);
 }

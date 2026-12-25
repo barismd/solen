@@ -1,6 +1,7 @@
 // Runs machine code that Solen makes on the device, without JIT: the code becomes a library file, is signed with the user's own
-// certificate (the one LiveContainer signs apps with) and is mapped from that file, as iOS does with every library.
-// The certificate is only read when code has to be signed, stays in memory and never leaves the device.
+// certificate and is mapped from that file, as iOS does with every library. The user chooses the certificate in the interface:
+// the one LiveContainer signs apps with, which is read where LiveContainer keeps it, or an own one, which is in the Keychain.
+// It is only read when code has to be signed, stays in memory and never leaves the device.
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -29,22 +30,42 @@ static void *entitlement(const char *name) {
   return (void *)SecTaskCopyValueForEntitlement(SecTaskCreateFromSelf(0), string(name), 0);
 }
 bool solen_entitled(const char *name) { return ((bool (*)(void *, void *))objc_msgSend)(entitlement(name), sel_registerName("boolValue")); }
-// A switch the interface saved.
-bool solen_setting(const char *name) { return ((bool (*)(void *, void *, void *))objc_msgSend)(send(objc_getClass("NSUserDefaults"), "standardUserDefaults"), sel_registerName("boolForKey:"), string(name)); }
+const char *solen_team(void) { return send(entitlement("com.apple.developer.team-identifier"), "UTF8String"); }
+// A choice the interface saved, or null.
+const char *solen_setting(const char *name) { return send(send1(send(objc_getClass("NSUserDefaults"), "standardUserDefaults"), "stringForKey:", string(name)), "UTF8String"); }
 // iOS accepts the code only under the name of the app that runs, without the team in front ("TEAM.name").
 static void *app_name(void) {
   const char *name = send(entitlement("application-identifier"), "UTF8String");
   while (name && *name && *name != '.') name++;
   return name && *name ? string(name + 1) : 0;
 }
+static void set(void *dictionary, const char *key, const void *value) {  // `key` names a constant of iOS.
+  Ref *name = dlsym((void *)-2, key);
+  if (name && value) ((void (*)(void *, void *, Ref, Ref))objc_msgSend)(dictionary, sel_registerName("setObject:forKey:"), value, *name);
+}
+// What the interface put into the Keychain (ui/Sources/FastMode.swift): "certificate" or "password".
+static void *own(const char *part) {
+  FUNCTION(int, SecItemCopyMatching, Ref, Ref *);
+  void *query = send(objc_getClass("NSMutableDictionary"), "dictionary"); Ref found = 0;
+  set(query, "kSecClass", CONSTANT(kSecClassGenericPassword)); set(query, "kSecAttrService", string("solen.fast-mode"));
+  set(query, "kSecAttrAccount", string(part)); set(query, "kSecReturnData", CONSTANT(kCFBooleanTrue));
+  int status = SecItemCopyMatching ? SecItemCopyMatching(query, &found) : -1;
+  if (status) LOG("no %s in the Keychain: %d\n", part, status);
+  return send((void *)found, "autorelease");
+}
 // The signer for this start of the app, or null.
 static Ref make_signer(void) {
-  void *shared = objc_getClass("LCSharedUtils");
-  if (!shared) { LOG("not inside LiveContainer\n"); return 0; }
-  void *defaults = send1(send(objc_getClass("NSUserDefaults"), "alloc"), "initWithSuiteName:", send(shared, "appGroupID"));
-  void *data = send1(defaults, "objectForKey:", string("LCCertificateData"));
-  if (!data) data = send1(send(objc_getClass("NSUserDefaults"), "standardUserDefaults"), "objectForKey:", string("LCCertificateData"));
-  void *password = send(shared, "certificatePassword");
+  const char *mode = solen_setting("SolenFastMode"); void *shared = objc_getClass("LCSharedUtils"), *data, *password;
+  if (mode && *mode == 'o') {  // "own", see the interface
+    void *text = own("password"); data = own("certificate");
+    password = text ? ((void *(*)(void *, void *, void *, uint64_t))objc_msgSend)(send(send(objc_getClass("NSString"), "alloc"), "autorelease"), sel_registerName("initWithData:encoding:"), text, 4) : 0;
+  } else {
+    if (!shared) { LOG("not inside LiveContainer\n"); return 0; }
+    void *defaults = send(send1(send(objc_getClass("NSUserDefaults"), "alloc"), "initWithSuiteName:", send(shared, "appGroupID")), "autorelease");
+    data = send1(defaults, "objectForKey:", string("LCCertificateData"));
+    if (!data) data = send1(send(objc_getClass("NSUserDefaults"), "standardUserDefaults"), "objectForKey:", string("LCCertificateData"));
+    password = send(shared, "certificatePassword");
+  }
   LOG("certificate %s, password %s\n", data ? "found" : "missing", password ? "found" : "missing");
   if (!data) return 0;
   FUNCTION(int, SecPKCS12Import, Ref, Ref, Ref *);
@@ -53,17 +74,15 @@ static Ref make_signer(void) {
   Ref items = 0; int status = -1;
   for (int i = 0; i < 2 && status; i++) {
     void *options = send(objc_getClass("NSMutableDictionary"), "dictionary");
-    ((void (*)(void *, void *, Ref, Ref))objc_msgSend)(options, sel_registerName("setObject:forKey:"), i || !password ? string("") : password, CONSTANT(kSecImportExportPassphrase));
-    Ref *memory = dlsym((void *)-2, "kSecImportToMemoryOnly");
-    if (memory) ((void (*)(void *, void *, Ref, Ref))objc_msgSend)(options, sel_registerName("setObject:forKey:"), CONSTANT(kCFBooleanTrue), *memory);
-    status = SecPKCS12Import(data, options, &items);
+    set(options, "kSecImportExportPassphrase", i || !password ? string("") : password);
+    set(options, "kSecImportToMemoryOnly", CONSTANT(kCFBooleanTrue));
+    status = SecPKCS12Import(data, options, &items); send((void *)items, "autorelease");
   }
   void *identity = send1(send((void *)items, "firstObject"), "objectForKey:", status ? 0 : CONSTANT(kSecImportItemIdentity));
   if (!identity) { LOG("cannot open the certificate: %d\n", status); return 0; }
   void *name = app_name(); if (!name) { LOG("the app has no name\n"); return 0; }
   void *parameters = send(objc_getClass("NSMutableDictionary"), "dictionary");
-  ((void (*)(void *, void *, Ref, Ref))objc_msgSend)(parameters, sel_registerName("setObject:forKey:"), identity, CONSTANT(kSecCodeSignerIdentity));
-  ((void (*)(void *, void *, Ref, Ref))objc_msgSend)(parameters, sel_registerName("setObject:forKey:"), name, CONSTANT(kSecCodeSignerIdentifier));
+  set(parameters, "kSecCodeSignerIdentity", identity); set(parameters, "kSecCodeSignerIdentifier", name);
   Ref signer = 0; status = SecCodeSignerCreate(parameters, 0, &signer);
   if (status) LOG("no signer: %d\n", status);
   return signer;

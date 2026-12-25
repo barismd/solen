@@ -8,12 +8,16 @@ final class BrowserController: UIViewController {
     private let bar = UIView()
     let extensionBar = UIStackView()
     var extensionLooks: [Extensions.Look] = []
+    var extensionsInside = false
+    /// Something was downloaded since the start, so the bar has a button for it.
+    var downloaded = false { didSet { view.setNeedsLayout() } }
     var extensionPages: [ExtensionPage] = []
     var sidePanel: UINavigationController?
     var banners: [BannerView] = []
     let addressBar = AddressBar()
     private let backButton = UIButton(configuration: .glass())
     private let forwardButton = UIButton(configuration: .glass())
+    private let downloadsButton = UIButton(configuration: .glass())
     private let tabsButton = UIButton(configuration: .glass())
     let menuButton = UIButton(configuration: .glass())
     private let row = UIStackView()
@@ -58,7 +62,7 @@ final class BrowserController: UIViewController {
         row.alignment = .center
         extensionBar.spacing = 8
         extensionBar.isHidden = true
-        for item in [backButton, forwardButton, addressBar, extensionBar, tabsButton, menuButton] { row.addArrangedSubview(item) }
+        for item in [backButton, forwardButton, addressBar, extensionBar, downloadsButton, tabsButton, menuButton] { row.addArrangedSubview(item) }
 
         func set(_ button: UIButton, _ symbol: String, _ name: String, _ action: @escaping () -> Void) {
             button.configuration?.image = UIImage(systemName: symbol)
@@ -72,6 +76,7 @@ final class BrowserController: UIViewController {
         }
         set(backButton, "chevron.backward", "Back") { [weak self] in self?.model.current?.page?.goBack() }
         set(forwardButton, "chevron.forward", "Forward") { [weak self] in self?.model.current?.page?.goForward() }
+        set(downloadsButton, "arrow.down.circle", "Downloads") { [weak self] in self?.showPanel(.downloads) }
         set(tabsButton, "square.on.square", "Tabs") { [weak self] in self?.showTabs() }
         set(menuButton, "ellipsis", "Menu") {}
         menuButton.showsMenuAsPrimaryAction = true
@@ -116,6 +121,7 @@ final class BrowserController: UIViewController {
         backButton.isHidden = !isWide && !isLow && (editing || !backButton.isEnabled)
         forwardButton.isHidden = !(isWide || isLow)
         tabsButton.isHidden = findBar != nil
+        downloadsButton.isHidden = !downloaded || (!isWide && editing)
         strip.view.isHidden = !isWide || fullscreen
         bar.isHidden = fullscreen
         if fullscreen {
@@ -178,6 +184,8 @@ final class BrowserController: UIViewController {
         alert.addAction(UIAlertAction(title: L("Cancel"), style: .cancel))
         present(alert, animated: true)
     }
+
+    func placeExtensionBar() { row.insertArrangedSubview(extensionBar, at: (row.arrangedSubviews.firstIndex(of: addressBar) ?? 0) + 1) }
 
     // MARK: Full screen
 
@@ -263,7 +271,7 @@ final class BrowserController: UIViewController {
             if !tab.isPrivate { page.append(item("Open with WebKit", "safari", on: tab.webKit) { [model] in model.switchEngine(tab) }) }
             if tab.playing { page.insert(item("Picture in Picture", "pip.enter") { tab.page?.enterPictureInPicture() }, at: 0) }
         }
-        return extensionStrip() + [
+        return [
             UIMenu(options: .displayInline, children: [
                 item("New Tab", "plus") { [model] in model.open("") },
                 item("New Private Tab", "hand.raised") { [model] in model.open("", isPrivate: true) },

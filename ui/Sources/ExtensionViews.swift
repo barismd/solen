@@ -38,34 +38,77 @@ extension BrowserController {
         }
     }
 
-    /// iPad: buttons next to the address, as many as fit. The others and those of an iPhone are in the menu.
+    /// How many pinned extensions the screen has room for: a small iPhone 1, a wide one or a narrow window 3, an iPad up to 6.
+    var pinLimit: Int { view.bounds.width >= 1000 ? 6 : view.bounds.width >= 600 ? 3 : downloaded ? 0 : 1 }
+
+    /// Pinned extensions and the button for all of them: beside the address, or inside its capsule where space is short.
     func updateExtensions() {
         let extensions = model.extensions
-        guard isViewLoaded, !extensions.isEmpty || !extensionLooks.isEmpty else { return }
-        let room = min(max(Int(view.bounds.width - 560) / 56, 0), 8)
-        let shown = isWide && model.current?.isPrivate == false ? extensions.buttons.filter { !extensions.isHidden($0) }.prefix(room) : []
-        let looks = shown.map(extensions.look)
-        guard looks != extensionLooks else { return }
-        if looks.map(\.id) != extensionLooks.map(\.id) {
+        guard isViewLoaded, !extensions.isEmpty || !extensionLooks.isEmpty || !extensionBar.isHidden else { return }
+        let inside = view.bounds.width < 600, usable = !extensions.isEmpty && model.current?.isPrivate == false
+        let looks = usable ? extensions.pinned.prefix(pinLimit).map(extensions.look) : []
+        extensionBar.isHidden = !usable
+        if inside != extensionsInside {
+            extensionsInside = inside
             extensionBar.arrangedSubviews.forEach { $0.removeFromSuperview() }
-            for look in looks { extensionBar.addArrangedSubview(button(look.id)) }
-            extensionBar.isHidden = looks.isEmpty
+            extensionLooks = []
+            extensionBar.spacing = inside ? 0 : 8
+            if inside { addressBar.leading = extensionBar } else { addressBar.leading = nil; placeExtensionBar() }
         }
+        // The last button stays: its menu may be open while extensions are pinned.
+        if extensionBar.arrangedSubviews.isEmpty { extensionBar.addArrangedSubview(allExtensionsButton()) }
+        if looks.map(\.id) != extensionLooks.map(\.id) {
+            extensionBar.arrangedSubviews.dropLast().forEach { $0.removeFromSuperview() }
+            for (index, look) in looks.enumerated() { extensionBar.insertArrangedSubview(button(look.id), at: index) }
+            extensionLooks = []
+        }
+        if inside { addressBar.setNeedsLayout() }
+        guard looks != extensionLooks else { return }
         extensionLooks = looks
         for case let (look, button as UIButton) in zip(looks, extensionBar.arrangedSubviews) {
-            button.configuration?.image = extensions.picture(look, size: 28)
+            button.configuration?.image = extensions.picture(look, size: inside ? 24 : 28)
             button.accessibilityLabel = look.title
             button.accessibilityValue = look.badge
             button.isEnabled = look.enabled
         }
     }
 
-    private func button(_ id: String) -> UIButton {
-        let button = UIButton(configuration: .glass(), primaryAction: UIAction { [model] _ in if let one = model.extensions.find(id) { model.extensions.click(one) } })
+    private func plainButton(_ action: UIAction?) -> UIButton {
+        let button = UIButton(configuration: extensionsInside ? .plain() : .glass(), primaryAction: action)
         button.configuration?.cornerStyle = .capsule
         button.configuration?.contentInsets = .zero
-        button.widthAnchor.constraint(equalToConstant: 48).isActive = true
+        button.widthAnchor.constraint(equalToConstant: extensionsInside ? 36 : 48).isActive = true
         button.heightAnchor.constraint(equalToConstant: 48).isActive = true
+        return button
+    }
+
+    private func allExtensionsButton() -> UIButton {
+        let button = plainButton(nil)
+        button.configuration?.image = UIImage(systemName: "puzzlepiece.extension", withConfiguration: UIImage.SymbolConfiguration(scale: extensionsInside ? .medium : .large))
+        button.configuration?.baseForegroundColor = extensionsInside ? .secondaryLabel : .label
+        button.accessibilityLabel = L("Extensions")
+        button.showsMenuAsPrimaryAction = true
+        button.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in done(self?.extensionItems() ?? []) }])
+        return button
+    }
+
+    /// Every extension with what it does here, and the way to pin and manage them.
+    private func extensionItems() -> [UIMenuElement] {
+        let extensions = model.extensions, limit = pinLimit
+        let pins = extensions.buttons.map { one in
+            UIAction(title: one.name, image: extensions.picture(extensions.look(of: one), size: 24), attributes: .keepsMenuPresented, state: extensions.isPinned(one) ? .on : .off) { action in
+                extensions.setPinned(one, !extensions.isPinned(one))
+                action.state = extensions.isPinned(one) ? .on : .off
+            }
+        }
+        let title = limit == 0 ? L("Pin to the Address Bar") : L("Pin to the Address Bar") + " (" + String(format: L("%d fit here"), limit) + ")"
+        return extensionStrip() + [UIMenu(options: .displayInline, children: (pins.isEmpty ? [] : [UIMenu(title: title, image: UIImage(systemName: "pin"), children: pins)]) + [
+            UIAction(title: L("Manage Extensions"), image: UIImage(systemName: "puzzlepiece.extension")) { [weak self] _ in self?.showPanel(.extensions) },
+        ])]
+    }
+
+    private func button(_ id: String) -> UIButton {
+        let button = plainButton(UIAction { [model] _ in if let one = model.extensions.find(id) { model.extensions.click(one) } })
         button.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in
             guard let self, let one = model.extensions.find(id), let tab = model.current else { return done([]) }
             done(entries(one, contexts: ["action", "browser_action", "page_action", "page"], tab: tab) + [UIMenu(options: .displayInline, children: manage(one))])
@@ -77,13 +120,13 @@ extension BrowserController {
         let extensions = model.extensions
         var items: [UIMenuElement] = []
         if one.options != nil { items.append(UIAction(title: L("Options"), image: UIImage(systemName: "slider.horizontal.3")) { _ in extensions.openOptions(one) }) }
-        items.append(UIAction(title: L("Hide Button"), image: UIImage(systemName: "eye.slash")) { _ in extensions.setHidden(one, true) })
+        items.append(UIAction(title: L("Unpin"), image: UIImage(systemName: "pin.slash")) { _ in extensions.setPinned(one, false) })
         items.append(UIAction(title: L("Manage Extensions"), image: UIImage(systemName: "puzzlepiece.extension")) { [weak self] _ in self?.showPanel(.extensions) })
         return items
     }
 
-    /// In the menu: a row of icons for extensions that have no button on screen, and what they add for this page.
-    func extensionStrip() -> [UIMenuElement] {
+    /// A row of icons for extensions that have no button on screen, and what they add for this page.
+    private func extensionStrip() -> [UIMenuElement] {
         let extensions = model.extensions
         guard !extensions.isEmpty, let tab = model.current, !tab.isPrivate else { return [] }
         let hidden = extensions.buttons.filter { one in !extensionLooks.contains { $0.id == one.id } }
@@ -141,7 +184,7 @@ extension BrowserController {
         guard let page = model.engine.openExtensionPage?(address, popup: true) else { return }
         let popup = ExtensionPage(page, of: one, popup: true, controller: self)
         popup.modalPresentationStyle = .popover
-        let source = extensionLooks.firstIndex { $0.id == one.id }.map { extensionBar.arrangedSubviews[$0] } ?? menuButton
+        let source = extensionLooks.firstIndex { $0.id == one.id }.map { extensionBar.arrangedSubviews[$0] } ?? extensionBar.arrangedSubviews.last ?? menuButton
         popup.popoverPresentationController?.sourceView = source
         popup.popoverPresentationController?.sourceRect = source.bounds
         let sheet = popup.popoverPresentationController?.adaptiveSheetPresentationController
@@ -515,7 +558,7 @@ private struct ExtensionDetails: View {
                 }
                 Section {
                     Toggle(L("On"), isOn: Binding(get: { one.enabled }, set: { extensions.setEnabled(one, $0) }))
-                    if one.actionKey != nil { Toggle(L("Show Next to the Address"), isOn: Binding(get: { !extensions.isHidden(one) }, set: { extensions.setHidden(one, !$0) })) }
+                    if one.actionKey != nil { Toggle(L("Pin to the Address Bar"), isOn: Binding(get: { extensions.isPinned(one) }, set: { extensions.setPinned(one, $0) })) }
                     if one.options != nil, one.enabled { Button(L("Options"), systemImage: "slider.horizontal.3") { extensions.openOptions(one) } }
                     if extensions.waiting[id] != nil { Button(L("Review the New Version"), systemImage: "arrow.down.app") { extensions.review(one) } }
                 }

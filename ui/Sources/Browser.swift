@@ -21,11 +21,18 @@ final class SolenBrowser: NSObject, SolenUI {
 
     func start(withAddress address: String?) {
         model.restore()
-        if let address { model.open(address) } else if model.tabs.isEmpty { model.open("") }
+        let certificate = address.flatMap(FastMode.certificate)
+        if let address, certificate == nil { model.open(address) } else if model.tabs.isEmpty { model.open("") }
         model.extensions.refresh()
+        // The window has to be on screen before anything can appear over it.
+        DispatchQueue.main.async { [controller] in
+            if let certificate { controller.receive(certificate) } else { controller.offerFastMode() }
+        }
     }
 
-    func openAddress(_ address: String) { model.open(address) }
+    func openAddress(_ address: String) {
+        if let certificate = FastMode.certificate(in: address) { controller.receive(certificate) } else if !address.hasPrefix("solen:") { model.open(address) }
+    }
 
     func tab(_ opener: any SolenTab, didOpen tab: any SolenTab) {
         model.adopt(tab, after: opener)
@@ -72,6 +79,7 @@ final class SolenBrowser: NSObject, SolenUI {
     }
 
     func downloadDidFinish(_ path: String) {
+        controller.downloaded = true
         controller.showNote(L("Downloaded") + ": " + (path as NSString).lastPathComponent)
         model.extensions.downloaded(path)
     }

@@ -320,7 +320,7 @@ extension Extensions {
         case "enable", "show": set("enabled", true)
         case "disable", "hide": set("enabled", false)
         case "isEnabled": call.answer(isEnabled(one, number))
-        case "getUserSettings": call.answer(["isOnToolbar": !isHidden(one)])
+        case "getUserSettings": call.answer(["isOnToolbar": isPinned(one)])
         case "openPopup":
             let popup = popup(one, model.current?.number)
             guard !popup.isEmpty, model.current?.isPrivate == false else { return call.fail("Extension does not have a popup on the active tab.") }

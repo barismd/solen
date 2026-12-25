@@ -5,5 +5,5 @@ is_official_build=true
 use_thin_lto=false
 enable_dsyms=false
 enable_stripping=false
-# V8 only picks its profile by itself when its sandbox is on, which does not fit into an iPhone's address space.
-v8_builtins_profiling_log_file="tools/builtins-pgo/profiles/x64.profile"
+# Only decides about table sizes that do not fit into an iPhone's address space; the profile in args.gn is used without it.
+v8_enable_builtins_optimization=false

@@ -26,6 +26,9 @@ jobs:
       - run: |
           cd "$RUNNER_TEMP/w/v8"
           for p in "$GITHUB_WORKSPACE"/engine/patches/v8/*.patch; do git apply --whitespace=nowarn "$p"; done
+          # The table sizes of iOS are numbers in the recorded code too. A build with other numbers ignores the profile.
+          sed -i -E 's/^#if defined\(V8_TARGET_OS_IOS\)( \&\& !defined\(V8_ENABLE_BUILTINS_OPTIMIZATION\))?$/#if 1/; s/^#ifdef V8_TARGET_OS_IOS$/#if 1/' include/v8-internal.h src/common/globals.h
+          grep -n -A8 '^#if 1$' include/v8-internal.h src/common/globals.h
           mkdir -p out/p
           # The same choices as engine/args.gn: they decide what the interpreter's code looks like.
           cat > out/p/args.gn <<'A'

@@ -11,12 +11,12 @@ extern int ContentAppMain(int argc, const char **argv);
 char *getenv(const char *); int snprintf(char *, size_t, const char *, ...); int dprintf(int, const char *, ...);
 int rename(const char *, const char *); int open(const char *, int, ...); int dup2(int, int); int close(int); int usleep(unsigned); long lseek(int, long, int); int ftruncate(int, long); long read(int, void *, size_t);
 int sysctlbyname(const char *, void *, size_t *, void *, size_t); size_t os_proc_available_memory(void); uint64_t clock_gettime_nsec_np(int);
-int pthread_create(void **, const void *, void *(*)(void *), void *); size_t strlen(const char *); char *strstr(const char *, const char *); int strncmp(const char *, const char *, size_t);
+int pthread_create(void **, const void *, void *(*)(void *), void *); int pthread_detach(void *); size_t strlen(const char *); char *strstr(const char *, const char *); int strncmp(const char *, const char *, size_t);
 uint32_t _dyld_image_count(void); const Header *_dyld_get_image_header(uint32_t); const char *_dyld_get_image_name(uint32_t);
 void NSSetUncaughtExceptionHandler(void (*)(void *)); void *objc_msgSend(void *, void *, ...); void *sel_registerName(const char *);
 void *MTLCreateSystemDefaultDevice(void); void *dlsym(void *, const char *);
 extern unsigned mach_task_self_; int mach_vm_region(unsigned, uint64_t *, uint64_t *, int, void *, unsigned *, unsigned *);
-bool solen_signing_works(void); bool solen_sign_code(void *const *, const void *, size_t, size_t); void solen_forget_signer(uint64_t);
+bool solen_signing_works(void); bool solen_sign_code(void *const *, const void *, size_t, size_t); void solen_forget_signer(uint64_t); void solen_forget_code(void); extern bool solen_probing;
 int unlink(const char *); long write(int, const void *, size_t);
 int setenv(const char *, const char *, int);
 bool solen_entitled(const char *); const char *solen_setting(const char *); const char *solen_team(void);
@@ -59,7 +59,11 @@ static void codecs(void) {
 // Compiled JavaScript needs a signer (signed_code.c). A file counts the starts with signed code that ended within half a minute;
 // after three in a row Solen starts without it, so that a fault there can never keep the browser from opening.
 static char signing_trial[1100];
+static void *forget_signer(void *unused) { solen_forget_signer(0); return unused; }
+// iOS may stop the app soon after. Not on this thread: it would wait while code is being signed.
+static void left(void *a, void *b, void *c, const void *d, void *e) { void *thread; if (!pthread_create(&thread, 0, forget_signer, 0)) pthread_detach(thread); }
 static void offer_signed_code(bool probe) {
+  solen_probing = probe;
   void (*set_signer)(bool (*)(void *const *, const void *, size_t, size_t)) = (void (*)(bool (*)(void *const *, const void *, size_t, size_t)))dlsym((void *)-2, "SolenSetCodeSigner");
   if (!set_signer) { LOG("this engine does not run signed code\n"); if (!probe) return; }
   snprintf(signing_trial, sizeof signing_trial, "%s/Library/Caches/solen-signing-trial", getenv("HOME") ? getenv("HOME") : "");
@@ -70,7 +74,12 @@ static void offer_signed_code(bool probe) {
   const bool works = solen_signing_works();
   LOG("signed code %s\n", works ? "works" : "is not possible here");
   setenv("SOLEN_FAST_MODE", works ? "on" : "failed", 1);
-  if (works && set_signer) set_signer(solen_sign_code); else { unlink(signing_trial); signing_trial[0] = 0; }
+  if (works && set_signer) {
+    set_signer(solen_sign_code);
+    void *(*center)(void) = (void *(*)(void))dlsym((void *)-2, "CFNotificationCenterGetLocalCenter"); void **name = dlsym((void *)-2, "UIApplicationDidEnterBackgroundNotification");
+    void (*observe)(void *, const void *, void (*)(void *, void *, void *, const void *, void *), void *, void *, long) = (void (*)(void *, const void *, void (*)(void *, void *, void *, const void *, void *), void *, void *, long))dlsym((void *)-2, "CFNotificationCenterAddObserver");
+    if (center && observe && name) observe(center(), signing_trial, left, *name, 0, 4);  // 4: DeliverImmediately
+  } else { unlink(signing_trial); signing_trial[0] = 0; }
 }
 // iOS ends an app that uses too much memory without any message, so the log has to show how much was left.
 static void *watch(void *unused) {
@@ -168,6 +177,7 @@ int main(int argc, char **argv) {
   // For the interface, which offers to set it up only where there is an engine for it.
   if (dlsym((void *)-2, "SolenSetCodeSigner")) setenv("SOLEN_FAST_MODE", "off", 1);
   if (team) setenv("SOLEN_TEAM", team, 1);
+  solen_forget_code();
   if (sign || probe) offer_signed_code(probe);
   return ContentAppMain(n, args);
 }

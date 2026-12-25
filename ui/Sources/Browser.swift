@@ -22,16 +22,18 @@ final class SolenBrowser: NSObject, SolenUI {
     func start(withAddress address: String?) {
         model.restore()
         let certificate = address.flatMap(FastMode.certificate)
-        if let address, certificate == nil { model.open(address) } else if model.tabs.isEmpty { model.open("") }
+        // Such a link never becomes a page: it would be saved, with whatever it carries.
+        let ours = address?.hasPrefix("solen:") == true
+        if let address, !ours { model.open(address) } else if model.tabs.isEmpty { model.open("") }
         model.extensions.refresh()
         // The window has to be on screen before anything can appear over it.
         DispatchQueue.main.async { [controller] in
-            if let certificate { controller.receive(certificate) } else { controller.greet() }
+            if let certificate { controller.receive(certificate) } else { controller.greet(); if ours { controller.showNote(FastMode.Problem.unreadable.text) } }
         }
     }
 
     func openAddress(_ address: String) {
-        if let certificate = FastMode.certificate(in: address) { controller.receive(certificate) } else if !address.hasPrefix("solen:") { model.open(address) }
+        if let certificate = FastMode.certificate(in: address) { controller.receive(certificate) } else if address.hasPrefix("solen:") { controller.showNote(FastMode.Problem.unreadable.text) } else { model.open(address) }
     }
 
     func tab(_ opener: any SolenTab, didOpen tab: any SolenTab) {

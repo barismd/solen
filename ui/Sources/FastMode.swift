@@ -39,7 +39,8 @@ enum FastMode {
         choice = .own
     }
 
-    static func forget() { SecItemDelete(item(nil) as CFDictionary) }
+    /// Also deletes the own certificate and its password.
+    static func choose(_ other: Choice) { SecItemDelete(item(nil) as CFDictionary); choice = other }
 
     private static func check(_ file: Data, _ password: String) throws(Problem) {
         var found: CFArray?
@@ -106,8 +107,11 @@ enum FastMode {
 
     /// solen://certificate?cert=(base64)&password=(text), as SideStore and BariStore send it to LiveContainer.
     static func certificate(in address: String) -> (file: Data, password: String)? {
-        guard address.hasPrefix("solen://certificate?"), let items = URLComponents(string: address)?.queryItems,
-              let text = items.first(where: { $0.name == "cert" })?.value, let file = Data(base64Encoded: text.replacingOccurrences(of: " ", with: "+")) else { return nil }
+        guard address.hasPrefix("solen://certificate?"), let items = URLComponents(string: address)?.queryItems, var text = items.first(where: { $0.name == "cert" })?.value else { return nil }
+        // Senders differ: “+” arrives as a space, lines may be broken, the end may lack its “=”.
+        text = text.replacingOccurrences(of: " ", with: "+").filter { $0.isLetter || $0.isNumber || $0 == "+" || $0 == "/" }
+        text += String(repeating: "=", count: (4 - text.count % 4) % 4)
+        guard let file = Data(base64Encoded: text), !file.isEmpty else { return nil }
         return (file, items.first { $0.name == "password" }?.value ?? "")
     }
 
@@ -190,14 +194,14 @@ struct FastModeSetup: View {
 
     @ViewBuilder private var choices: some View {
         if FastMode.liveContainerHasCertificate {
-            wide(L("Use LiveContainer’s Certificate"), prominent: true) { FastMode.choice = .liveContainer; withAnimation { ready = true } }
+            wide(L("Use LiveContainer’s Certificate"), prominent: true) { FastMode.choose(.liveContainer); withAnimation { ready = true } }
             wide(L("Choose Another Certificate")) { choosing = true }
         } else {
             wide(L("Choose Certificate (.p12)"), prominent: true) { choosing = true }
             // SideStore answers the app that owns the link, which inside LiveContainer is not Solen.
             if !FastMode.insideLiveContainer { wide(L("Get It from SideStore")) { openURL(FastMode.sideStore) } }
         }
-        if first { Button(L("Continue Without Fast Mode")) { FastMode.choice = FastMode.Choice.none; done() }.buttonStyle(.plain).foregroundStyle(.secondary).frame(height: 44) }
+        if first { Button(L("Continue Without Fast Mode")) { FastMode.choose(.none); done() }.buttonStyle(.plain).foregroundStyle(.secondary).frame(height: 44) }
     }
 
     @ViewBuilder private var finished: some View {
@@ -233,7 +237,7 @@ struct FastModeSettings: View {
                 } else {
                     LabeledContent { Text(FastMode.needsRestart ? L("After a restart") : state == .on ? L("On") : L("Not working")) } label: { Label(L("Fast Mode"), systemImage: "bolt.fill") }
                     Button(L("Change Certificate")) { settingUp = true }
-                    Button(L("Turn Off Fast Mode"), role: .destructive) { FastMode.forget(); FastMode.choice = FastMode.Choice.none; choice = FastMode.choice }
+                    Button(L("Turn Off Fast Mode"), role: .destructive) { FastMode.choose(.none); choice = FastMode.choice }
                 }
             } footer: {
                 if FastMode.needsRestart { Text(L("The change applies the next time Solen starts.")) } else if let why = FastMode.trouble { Text(why) } else {

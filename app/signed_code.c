@@ -10,7 +10,7 @@ typedef const void *Ref;
 int dprintf(int, const char *, ...); int snprintf(char *, size_t, const char *, ...); char *getenv(const char *); void *memcpy(void *, const void *, size_t);
 int open(const char *, int, ...); int close(int); int mkdir(const char *, int); int unlink(const char *); long write(int, const void *, size_t); int fcntl(int, int, ...);
 void *mmap(void *, size_t, int, int, int, long); int munmap(void *, size_t); int *__error(void); uint64_t clock_gettime_nsec_np(int); void *malloc(size_t); void free(void *);
-int pthread_mutex_lock(void *); int pthread_mutex_unlock(void *); void *objc_autoreleasePoolPush(void); void objc_autoreleasePoolPop(void *); void *objc_retain(void *); void objc_release(void *);
+int pthread_mutex_lock(void *); int pthread_mutex_unlock(void *); void *objc_autoreleasePoolPush(void); void objc_autoreleasePoolPop(void *); void objc_release(void *);
 void *dlsym(void *, const char *); void *objc_msgSend(void *, void *, ...); void *sel_registerName(const char *); void *objc_getClass(const char *);
 #define LOG(...) dprintf(2, "[signed code] " __VA_ARGS__)
 #define FUNCTION(result, name, ...) result (*name)(__VA_ARGS__) = (result (*)(__VA_ARGS__))dlsym((void *)-2, #name)
@@ -53,12 +53,15 @@ static void *own(const char *part) {
   if (status) LOG("no %s in the Keychain: %d\n", part, status);
   return send((void *)found, "autorelease");
 }
-// The signer for this start of the app, or null.
+bool solen_probing;  // For tests: signs with LiveContainer's certificate although nobody chose it.
+// A signer with the certificate that is chosen now, or null. The user may have switched fast mode off since the start.
 static Ref make_signer(void) {
   const char *mode = solen_setting("SolenFastMode"); void *shared = objc_getClass("LCSharedUtils"), *data, *password;
   if (mode && *mode == 'o') {  // "own", see the interface
     void *text = own("password"); data = own("certificate");
     password = text ? ((void *(*)(void *, void *, void *, uint64_t))objc_msgSend)(send(send(objc_getClass("NSString"), "alloc"), "autorelease"), sel_registerName("initWithData:encoding:"), text, 4) : 0;
+  } else if (!solen_probing && (!mode || *mode != 'l')) {  // "livecontainer"
+    LOG("no certificate is chosen\n"); return 0;
   } else {
     if (!shared) { LOG("not inside LiveContainer\n"); return 0; }
     void *defaults = send(send1(send(objc_getClass("NSUserDefaults"), "alloc"), "initWithSuiteName:", send(shared, "appGroupID")), "autorelease");
@@ -146,12 +149,17 @@ void solen_forget_signer(uint64_t unused_ns) {
   }
   pthread_mutex_unlock(lock);
 }
+// iOS may have ended the app before a batch was mapped and its file deleted.
+void solen_forget_code(void) {
+  char path[1024]; snprintf(path, sizeof path, "%s/Library/Caches/solen-code", getenv("HOME"));
+  ((bool (*)(void *, void *, void *, void *))objc_msgSend)(send(objc_getClass("NSFileManager"), "defaultManager"), sel_registerName("removeItemAtPath:error:"), string(path), 0);
+}
 // The only entry for the engine: puts `count` pages of code, one after another in `data`, to `places` as signed memory.
 bool solen_sign_code(void *const *places, const void *data, size_t page_size, size_t count) {
   if (!count || page_size % PAGE || count > (1u << 30) / page_size) return false;
   void *pool = objc_autoreleasePoolPush(); pthread_mutex_lock(lock);
   const uint64_t start = clock_gettime_nsec_np(8); static unsigned number; int fd = -1;
-  if (!signer) signer = objc_retain((void *)make_signer());
+  if (!signer) signer = make_signer();
   if (signer) {
     char path[1024]; snprintf(path, sizeof path, "%s/Library/Caches/solen-code", getenv("HOME")); mkdir(path, 0700);
     snprintf(path, sizeof path, "%s/Library/Caches/solen-code/%u.dylib", getenv("HOME"), number++ & 7);

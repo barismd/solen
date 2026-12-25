@@ -181,7 +181,7 @@ final class Model: ObservableObject {
         saving = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [self] in
             saving = false
-            let open = tabs.filter { !$0.isPrivate && !$0.address.isEmpty }
+            let open = tabs.filter { !$0.isPrivate && !$0.address.isEmpty && !$0.address.hasPrefix("solen:") }
             let session = open.map { Page(title: $0.title, address: $0.address, webKit: $0.webKit ? true : nil) }
             UserDefaults.standard.set(open.firstIndex { $0 === current } ?? 0, forKey: "currentTab")
             let files = [("bookmarks", bookmarks), ("history", history), ("session", session)]
@@ -457,6 +457,7 @@ final class Model: ObservableObject {
     }
 
     private func record(_ tab: Tab) {
+        guard !tab.address.hasPrefix("solen:") else { return }
         if history.first?.address == tab.address {
             history[0].title = tab.name
             save()

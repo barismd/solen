@@ -274,7 +274,13 @@ struct PanelView: View {
                             Button(L("Clear"), role: .destructive) { model.clearEverything { dismiss() } }
                         }
                 }
-                Section { LabeledContent("Chromium", value: model.engine.engineVersion) }
+                Section {
+                    LabeledContent("Chromium", value: model.engine.engineVersion)
+                    LabeledContent(L("Memory Available"), value: Int64(os_proc_available_memory()).formatted(.byteCount(style: .memory)))
+                    if let more = ProcessInfo.processInfo.environment["SOLEN_INCREASED_MEMORY"] { LabeledContent(L("Increased Memory Limit"), value: more == "1" ? L("On") : L("Off")) }
+                } footer: {
+                    if ProcessInfo.processInfo.environment["SOLEN_INCREASED_MEMORY"] == "0" { Text(L("Sign the app with the “Increased Memory Limit” permission to open heavier pages. Inside LiveContainer, LiveContainer needs it.")) }
+                }
             }
             .navigationTitle(L("Settings"))
         }

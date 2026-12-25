@@ -98,3 +98,7 @@
 "Know where you are" = "Konumunu bilme";
 "Change privacy settings" = "Gizlilik ayarlarını değiştirme";
 "Run scripts that you add" = "Eklediğin betikleri çalıştırma";
+"Off" = "Kapalı";
+"Memory Available" = "Kullanılabilir bellek";
+"Increased Memory Limit" = "Artırılmış bellek sınırı";
+"Sign the app with the “Increased Memory Limit” permission to open heavier pages. Inside LiveContainer, LiveContainer needs it." = "Daha ağır sayfalar için uygulamayı “Increased Memory Limit” izniyle imzala. LiveContainer içindeyken bu izin LiveContainer'da olmalı.";

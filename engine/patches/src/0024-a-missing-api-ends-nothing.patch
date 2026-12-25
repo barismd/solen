@@ -1,0 +1,141 @@
+diff --git a/base/check.cc b/base/check.cc
+index 368ec84050..a14d4cce1d 100644
+--- a/base/check.cc
++++ b/base/check.cc
+@@ -77,10 +77,15 @@ LogSeverity GetNotFatalUntilSeverity(base::NotFatalUntil fatal_milestone) {
+   if (severity_override && severity_override->milestone == fatal_milestone) {
+     return severity_override->severity;
+   }
++#if !BUILDFLAG(IS_IOS)
++  // Solen: thousands of checks became fatal only because their version number
++  // came. The code after them copes, and one process holds every tab here, so
++  // they stay reports.
+   if (fatal_milestone != base::NotFatalUntil::NoSpecifiedMilestoneInternal &&
+       std::to_underlying(fatal_milestone) <= BASE_CHECK_VERSION_INTERNAL) {
+     return LOGGING_FATAL;
+   }
++#endif
+   return GetDumpSeverity();
+ }
+ 
+diff --git a/content/browser/browser_interface_broker_impl.h b/content/browser/browser_interface_broker_impl.h
+index c8fcfbadc5..dcd41a4009 100644
+--- a/content/browser/browser_interface_broker_impl.h
++++ b/content/browser/browser_interface_broker_impl.h
+@@ -5,6 +5,7 @@
+ #ifndef CONTENT_BROWSER_BROWSER_INTERFACE_BROKER_IMPL_H_
+ #define CONTENT_BROWSER_BROWSER_INTERFACE_BROKER_IMPL_H_
+ 
++#include "base/logging.h"
+ #include "base/memory/raw_ptr.h"
+ #include "content/browser/browser_interface_binders.h"
+ #include "content/browser/mojo_binder_policy_applier.h"
+@@ -99,8 +100,9 @@ class BrowserInterfaceBrokerImpl : public blink::mojom::BrowserInterfaceBroker {
+     if (!binder_map_.TryBind(&receiver)) {
+       if (!binder_map_with_context_.TryBind(internal::GetContextForHost(host_),
+                                             &receiver)) {
+-        host_->ReportNoBinderForInterface("No binder found for interface " +
+-                                          *receiver.interface_name());
++        // Solen: only this request fails. Reporting it as a bad message would
++        // close the broker, and with it every later API of the page.
++        LOG(ERROR) << "Missing interface " << *receiver.interface_name();
+       }
+     }
+   }
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+index ed4246f304..a0446fdaac 100644
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -3354,9 +3354,10 @@ void RenderProcessHostImpl::ShutdownForBadMessage(
+     return;
+ 
+   if (run_renderer_in_process()) {
+-    // In single process mode it is better if we don't suicide but just
+-    // crash.
+-    NOTREACHED();
++    // Solen: the renderer is the browser, so ending it would end every tab
++    // because one page asked for something this build lacks. The message is
++    // dropped; the caller has logged the reason.
++    return;
+   }
+ 
+   // We kill the renderer but don't include a NOTREACHED, because we want the
+diff --git a/content/shell/browser/shell_browser_main_parts.cc b/content/shell/browser/shell_browser_main_parts.cc
+index 1a4b72f9ea..2563c32c1d 100644
+--- a/content/shell/browser/shell_browser_main_parts.cc
++++ b/content/shell/browser/shell_browser_main_parts.cc
+@@ -37,6 +37,7 @@
+ #include "content/shell/common/shell_switches.h"
+ #include "device/bluetooth/bluetooth_adapter_factory.h"
+ #include "extensions/buildflags/buildflags.h"
++#include "mojo/public/cpp/system/functions.h"
+ #include "net/base/filename_util.h"
+ #include "net/base/module/net_module.h"
+ #include "net/grit/net_resources.h"
+@@ -217,6 +218,13 @@ int ShellBrowserMainParts::PreMainMessageLoopRun() {
+   fuchsia_view_presenter_ = std::make_unique<FuchsiaViewPresenter>();
+ #endif
+ 
++#if BUILDFLAG(IS_IOS)
++  // Solen: say what a page asked for in vain; nothing ends because of it.
++  mojo::SetDefaultProcessErrorHandler(
++      base::BindRepeating([](const std::string& error) {
++        LOG(ERROR) << "Dropped message: " << error;
++      }));
++#endif
+   InitializeBrowserContexts();
+   Shell::Initialize(CreateShellPlatformDelegate());
+   net::NetModule::SetResourceProvider(PlatformResourceProvider);
+diff --git a/extensions/renderer/bindings/api_bindings_system.cc b/extensions/renderer/bindings/api_bindings_system.cc
+index 7276c7d4cf..a64b8b4f69 100644
+--- a/extensions/renderer/bindings/api_bindings_system.cc
++++ b/extensions/renderer/bindings/api_bindings_system.cc
+@@ -8,6 +8,7 @@
+ 
+ #include "base/containers/map_util.h"
+ #include "base/functional/bind.h"
++#include "base/logging.h"
+ #include "base/values.h"
+ #include "extensions/common/mojom/event_dispatcher.mojom.h"
+ #include "extensions/renderer/bindings/api_binding_hooks.h"
+@@ -180,7 +181,11 @@ v8::Local<v8::Object> APIBindingsSystem::CreateCustomType(
+     const std::string& property_name,
+     const base::ListValue* property_values) {
+   auto iter = custom_types_.find(type_name);
+-  CHECK(iter != custom_types_.end()) << "Custom type not found: " << type_name;
++  if (iter == custom_types_.end()) {
++    // Solen: a type this build does not know is an empty object.
++    LOG(ERROR) << "Custom type not found: " << type_name;
++    return v8::Object::New(isolate);
++  }
+   return iter->second.Run(isolate, property_name, property_values,
+                           &request_handler_, &event_handler_,
+                           &type_reference_map_, &access_checker_);
+diff --git a/extensions/renderer/native_extension_bindings_system.cc b/extensions/renderer/native_extension_bindings_system.cc
+index aefcfda573..ad07056777 100644
+--- a/extensions/renderer/native_extension_bindings_system.cc
++++ b/extensions/renderer/native_extension_bindings_system.cc
+@@ -1121,15 +1121,16 @@ void NativeExtensionBindingsSystem::GetInternalAPI(
+   std::string api_name = gin::V8ToString(isolate, info[0]);
+   const Feature* feature = FeatureProvider::GetAPIFeature(api_name);
+   ScriptContext* script_context = GetScriptContextFromV8ContextChecked(context);
+-  if (!feature) {
+-    NOTREACHED() << "Feature not valid: " << api_name;
+-  } else if (!script_context->IsAnyFeatureAvailableToContext(
+-                 *feature, CheckAliasStatus::NOT_ALLOWED)) {
+-    NOTREACHED() << "Feature not available: " << api_name;
++  // Solen: an error for the calling script, not the end of the browser.
++  if (!feature || !feature->IsInternal() || !HasAPISchema(api_name) ||
++      !script_context->IsAnyFeatureAvailableToContext(
++          *feature, CheckAliasStatus::NOT_ALLOWED)) {
++    LOG(ERROR) << "Internal API not available: " << api_name;
++    isolate->ThrowException(v8::Exception::Error(gin::StringToV8(
++        isolate, "Internal API not available: " + api_name)));
++    return;
+   }
+ 
+-  CHECK(feature->IsInternal());
+-
+   // We don't need to go through CreateFullBinding here because internal APIs
+   // are always acquired through getInternalBinding and specified by full name,
+   // rather than through access on the chrome object. So we can just instantiate

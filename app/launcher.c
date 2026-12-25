@@ -17,6 +17,8 @@ void NSSetUncaughtExceptionHandler(void (*)(void *)); void *objc_msgSend(void *,
 void *MTLCreateSystemDefaultDevice(void); void *dlsym(void *, const char *);
 extern unsigned mach_task_self_; int mach_vm_region(unsigned, uint64_t *, uint64_t *, int, void *, unsigned *, unsigned *);
 void solen_signed_code_probe(void);
+int setenv(const char *, const char *, int);
+bool solen_entitled(const char *);
 #define LOG(...) dprintf(2, "[launcher] " __VA_ARGS__)
 
 static uint64_t now_ms(void) { return clock_gettime_nsec_np(8) / 1000000; }
@@ -81,6 +83,7 @@ static void describe(void) {
     for (int k = 0; u && k < 16; k++) dprintf(2, "%02x", u[k]);
     dprintf(2, "\n");
   }
+  LOG("increased memory limit %s, extended addresses %s\n", solen_entitled("com.apple.developer.kernel.increased-memory-limit") ? "yes" : "no", solen_entitled("com.apple.developer.kernel.extended-virtual-addressing") ? "yes" : "no");
   LOG("Metal device: %s\n", MTLCreateSystemDefaultDevice() ? "yes" : "NO");
 }
 // The engine keeps only the last copy of a repeated switch, so these lists are joined with ours instead.
@@ -112,7 +115,10 @@ int main(int argc, char **argv) {
   static char home[1024], path[1100], old[1100], extra[4096];
   int n = 0;
   // One process holds everything: V8 and the tiles each get a fifth of what iOS allows it (2 GB on an iPhone 13, 4 GB on an iPad A16).
-  long fifth = (long)(os_proc_available_memory() >> 20) / 5, share = fifth < 256 ? 256 : fifth > 768 ? 768 : fifth;
+  // With the "increased memory limit" iOS allows more, so the shares may grow further there.
+  const bool more = solen_entitled("com.apple.developer.kernel.increased-memory-limit");
+  setenv("SOLEN_INCREASED_MEMORY", more ? "1" : "0", 1);  // For the interface.
+  long fifth = (long)(os_proc_available_memory() >> 20) / 5, most = more ? 1536 : 768, share = fifth < 256 ? 256 : fifth > most ? most : fifth;
   snprintf(script, sizeof script, "--js-flags=--max-old-space-size=%ld,--max-semi-space-size=16", share);
   snprintf(tiles, sizeof tiles, "--force-gpu-mem-available-mb=%ld", share);
   if (argc > 0) args[0] = argv[0];

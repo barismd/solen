@@ -19,12 +19,18 @@ static void *send(void *object, const char *name) { return object ? objc_msgSend
 static void *send1(void *object, const char *name, const void *a) { return object ? ((void *(*)(void *, void *, const void *))objc_msgSend)(object, sel_registerName(name), a) : 0; }
 static void *string(const char *s) { return send1(objc_getClass("NSString"), "stringWithUTF8String:", s); }
 
-// iOS accepts the code only under the name of the app that runs, without the team in front ("TEAM.name").
-static void *app_name(void) {
+// A permission this app was signed with. Sideloading tools drop those that the account or the app's name does not have, and
+// inside LiveContainer it is LiveContainer's that count, so only the running app can tell.
+static void *entitlement(const char *name) {
   FUNCTION(Ref, SecTaskCreateFromSelf, Ref);
   FUNCTION(Ref, SecTaskCopyValueForEntitlement, Ref, Ref, Ref *);
   if (!SecTaskCreateFromSelf || !SecTaskCopyValueForEntitlement) return 0;
-  const char *name = send((void *)SecTaskCopyValueForEntitlement(SecTaskCreateFromSelf(0), string("application-identifier"), 0), "UTF8String");
+  return (void *)SecTaskCopyValueForEntitlement(SecTaskCreateFromSelf(0), string(name), 0);
+}
+bool solen_entitled(const char *name) { return ((bool (*)(void *, void *))objc_msgSend)(entitlement(name), sel_registerName("boolValue")); }
+// iOS accepts the code only under the name of the app that runs, without the team in front ("TEAM.name").
+static void *app_name(void) {
+  const char *name = send(entitlement("application-identifier"), "UTF8String");
   while (name && *name && *name != '.') name++;
   return name && *name ? string(name + 1) : 0;
 }

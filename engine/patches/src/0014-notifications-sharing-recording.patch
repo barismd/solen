@@ -239,10 +239,10 @@ index 0000000000..94a7c98866
 +#endif  // CONTENT_SHELL_BROWSER_SOLEN_SERVICES_IOS_H_
 diff --git a/content/shell/browser/solen_services_ios.mm b/content/shell/browser/solen_services_ios.mm
 new file mode 100644
-index 0000000000..9b6d93de54
+index 0000000000..8696128487
 --- /dev/null
 +++ b/content/shell/browser/solen_services_ios.mm
-@@ -0,0 +1,515 @@
+@@ -0,0 +1,518 @@
 +// Copyright 2026 The Solen Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -577,6 +577,9 @@ index 0000000000..9b6d93de54
 +    }
 +    Show(items, std::move(callback));
 +  }
++
++ private:
++  ~ShareSheet() override = default;
 +};
 +
 +// Recording needs another kind of audio session, which can lower the sound

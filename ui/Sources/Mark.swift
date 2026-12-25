@@ -1,9 +1,13 @@
 import SwiftUI
 
 extension UIColor {
-    /// Bronze by day, brass by night: the colours of the mark (brand/make.py).
-    static let solen = UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0.863, green: 0.722, blue: 0.498, alpha: 1) : UIColor(red: 0.529, green: 0.314, blue: 0.184, alpha: 1) }
-    static let solenGround = UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0.137, green: 0.153, blue: 0.2, alpha: 1) : UIColor(red: 0.945, green: 0.91, blue: 0.851, alpha: 1) }
+    private convenience init(hex: Int) { self.init(red: CGFloat(hex >> 16) / 255, green: CGFloat(hex >> 8 & 255) / 255, blue: CGFloat(hex & 255) / 255, alpha: 1) }
+    private static func pair(_ light: Int, _ dark: Int) -> UIColor { UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: dark) : UIColor(hex: light) } }
+    /// The colours of the mark (brand/make.py): fjord on white by day, cream on fjord by night.
+    static let solenLine = pair(0x33505f, 0xf0e3cb)
+    static let solenGround = pair(0xffffff, 0x33505f)
+    /// For buttons and marked things; white text stays readable on it.
+    static let solen = pair(0x33505f, 0x5f8ba1)
 }
 
 /// Solen's mark, a double spiral in one line. At `bend` 0 it is the straight address bar, as wide as the frame.
@@ -64,7 +68,7 @@ struct Welcome: View {
                 FastModeSetup(first: true, done: done).transition(.move(edge: .trailing).combined(with: .opacity))
             } else {
                 VStack(spacing: 8) {
-                    Mark(bend: bend).fill(Color(.solen)).frame(height: 230).accessibilityHidden(true)
+                    Mark(bend: bend).fill(Color(.solenLine)).frame(height: 230).accessibilityHidden(true)
                     Text(verbatim: "Solen").font(.system(size: 44, weight: .semibold, design: .rounded)).opacity(named ? 1 : 0)
                     Text(L("The real Chromium, on your device.")).foregroundStyle(.secondary).multilineTextAlignment(.center).opacity(named ? 1 : 0)
                 }

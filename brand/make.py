@@ -4,7 +4,7 @@ The same line is in ui/Sources/Mark.swift, where the address bar bends into it."
 import json, math, pathlib
 from PIL import Image, ImageDraw
 HERE = pathlib.Path(__file__).resolve().parent
-LIGHT, DARK = ("#f1e8d9", "#87502f"), ("#232733", "#dcb87f")  # ground, line
+LIGHT, DARK = ("#ffffff", "#33505f"), ("#33505f", "#f0e3cb")  # ground, line
 WIDTH = 11  # of the line; the spiral is 140 high, an icon shows 184 around it
 
 def points():

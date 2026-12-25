@@ -1,0 +1,4169 @@
+diff --git a/components/BUILD.gn b/components/BUILD.gn
+index 5bb8e756a3..8c3988eccf 100644
+--- a/components/BUILD.gn
++++ b/components/BUILD.gn
+@@ -95,6 +95,10 @@ disallowed_extension_deps_ = [
+   "//extensions/components/*",
+   "//extensions/strings/*",
+ ]
++if (is_ios) {
++  # Solen: content_shell carries the extension system.
++  disallowed_extension_deps_ = []
++}
+ 
+ # To add a unit test to this target, make a "unit_tests" source_set in your
+ # component(it's important to use a source_set instead of a static library or
+diff --git a/components/crx_file/id_util.cc b/components/crx_file/id_util.cc
+index 057537b8b5..99a0c449eb 100644
+--- a/components/crx_file/id_util.cc
++++ b/components/crx_file/id_util.cc
+@@ -65,6 +65,15 @@ std::string GenerateIdFromHex(std::string_view input) {
+ 
+ std::string GenerateIdForPath(const base::FilePath& path) {
+   base::FilePath new_path = MaybeNormalizePath(path);
++#if BUILDFLAG(IS_IOS)
++  // Solen: the path of the app's container is a new one after each
++  // installation, but an extension has to keep its id and with it its data.
++  static constexpr std::string_view kDocuments = "/Documents/";
++  const size_t documents = new_path.value().rfind(kDocuments);
++  if (documents != std::string::npos) {
++    return GenerateId(std::string_view(new_path.value()).substr(documents));
++  }
++#endif
+   return GenerateId(base::as_byte_span(new_path.value()));
+ }
+ 
+diff --git a/components/sessions/BUILD.gn b/components/sessions/BUILD.gn
+index 1cb1bb3d42..4cfbc22715 100644
+--- a/components/sessions/BUILD.gn
++++ b/components/sessions/BUILD.gn
+@@ -13,7 +13,7 @@ config("implementation") {
+   defines = [ "SESSIONS_IMPLEMENTATION" ]
+ }
+ 
+-if (use_blink && !(is_ios && target_platform == "iphoneos")) {
++if (use_blink) {
+   component("sessions") {
+     sources = [
+       "content/content_live_tab.cc",
+@@ -185,7 +185,7 @@ static_library("test_support") {
+     "//url",
+   ]
+ 
+-  if (use_blink && !(is_ios && target_platform == "iphoneos")) {
++  if (use_blink) {
+     sources += [
+       "content/content_test_helper.cc",
+       "content/content_test_helper.h",
+@@ -209,7 +209,7 @@ source_set("unit_tests") {
+     "core/tab_restore_service_helper_unittest.cc",
+   ]
+ 
+-  if (use_blink && !(is_ios && target_platform == "iphoneos")) {
++  if (use_blink) {
+     sources += [
+       "content/content_serialized_navigation_builder_unittest.cc",
+       "content/content_serialized_navigation_driver_unittest.cc",
+@@ -236,7 +236,7 @@ source_set("unit_tests") {
+     "//url",
+   ]
+ 
+-  if (use_blink && !(is_ios && target_platform == "iphoneos")) {
++  if (use_blink) {
+     deps += [
+       "//content/public/common",
+       "//content/test:test_support",
+diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
+index 28e7eae9f0..08ba4dd2b4 100644
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -16,6 +16,7 @@ import("//media/media_options.gni")
+ import("//mojo/public/tools/bindings/mojom.gni")
+ import("//third_party/inspector_protocol/inspector_protocol.gni")
+ import("//tools/grit/grit_rule.gni")
++import("//extensions/buildflags/buildflags.gni")
+ import("//tools/grit/repack.gni")
+ import("//tools/v8_context_snapshot/v8_context_snapshot.gni")
+ if (is_android) {
+@@ -377,6 +378,7 @@ static_library("content_shell_lib") {
+     "//content/test:content_test_mojo_bindings",
+     "//content/test:test_support",
+     "//device/bluetooth",
++    "//extensions/buildflags",
+     "//media",
+     "//media/mojo:buildflags",
+     "//media/mojo/services",
+@@ -402,6 +404,15 @@ static_library("content_shell_lib") {
+     "//v8",
+   ]
+ 
++  if (enable_extensions_core) {
++    deps += [
++      "//extensions/renderer",
++      "//solen/extensions:browser",
++      "//solen/extensions:common",
++      "//solen/extensions:renderer",
++    ]
++  }
++
+   if (is_fuchsia) {
+     sources += [
+       "browser/fuchsia_view_presenter.cc",
+@@ -613,6 +624,20 @@ repack("pak") {
+     ]
+   }
+ 
++  if (enable_extensions_core) {
++    sources += [
++      "$root_gen_dir/extensions/extensions_browser_resources_100_percent.pak",
++      "$root_gen_dir/extensions/extensions_renderer_generated_resources.pak",
++      "$root_gen_dir/extensions/extensions_renderer_resources.pak",
++      "$root_gen_dir/extensions/extensions_resources.pak",
++      "$root_gen_dir/extensions/strings/extensions_strings_en-US.pak",
++    ]
++    deps += [
++      "//extensions:extensions_resources",
++      "//extensions/strings",
++    ]
++  }
++
+   if (is_ios) {
+     sources += [
+       "$root_gen_dir/device/bluetooth/strings/bluetooth_strings_en-US.pak",
+diff --git a/content/shell/DEPS b/content/shell/DEPS
+index 331f5b6e2d..ec0d60f011 100644
+--- a/content/shell/DEPS
++++ b/content/shell/DEPS
+@@ -45,6 +45,9 @@ include_rules = [
+   "+components/url_formatter",
+   "+components/viz/common/resources",
+   "+components/viz/common/switches.h",
++  "+extensions/buildflags",
++  "+extensions/renderer",
++  "+solen/extensions",
+   "+services/test/echo",
+ 
+   # Separating content shell and web test code. Only narrow parts of content
+diff --git a/content/shell/browser/shell.cc b/content/shell/browser/shell.cc
+index 9bd249b8bd..35aed5677a 100644
+--- a/content/shell/browser/shell.cc
++++ b/content/shell/browser/shell.cc
+@@ -53,6 +53,7 @@
+ #include "content/shell/browser/shell_devtools_frontend.h"
+ #include "content/shell/browser/shell_javascript_dialog_manager.h"
+ #include "content/shell/common/shell_switches.h"
++#include "extensions/buildflags/buildflags.h"
+ #include "media/media_buildflags.h"
+ #include "third_party/blink/public/common/peerconnection/webrtc_ip_handling_policy.h"
+ #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
+@@ -61,6 +62,11 @@
+ #include "third_party/blink/public/mojom/window_features/window_features.mojom.h"
+ #include "ui/base/mojom/window_open_disposition.mojom-shared.h"
+ 
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++#include "solen/extensions/extensions_switch.h"
++#include "solen/extensions/solen_extensions.h"
++#endif
++
+ namespace content {
+ 
+ namespace {
+@@ -112,6 +118,12 @@ Shell::Shell(std::unique_ptr<WebContents> web_contents,
+       GetShellLanguage();
+ #endif
+ 
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  if (solen::ExtensionsEnabled()) {
++    solen::AttachTab(web_contents_.get());
++  }
++#endif
++
+   if (!g_windows) {
+     g_windows = new std::vector<raw_ptr<Shell>>();
+   }
+diff --git a/content/shell/browser/shell_browser_main_parts.cc b/content/shell/browser/shell_browser_main_parts.cc
+index bbe8b9b1cd..1a4b72f9ea 100644
+--- a/content/shell/browser/shell_browser_main_parts.cc
++++ b/content/shell/browser/shell_browser_main_parts.cc
+@@ -31,10 +31,12 @@
+ #include "content/shell/android/shell_descriptors.h"
+ #include "content/shell/browser/shell.h"
+ #include "content/shell/browser/shell_browser_context.h"
++#include "content/shell/browser/shell_content_browser_client.h"
+ #include "content/shell/browser/shell_devtools_manager_delegate.h"
+ #include "content/shell/browser/shell_platform_delegate.h"
+ #include "content/shell/common/shell_switches.h"
+ #include "device/bluetooth/bluetooth_adapter_factory.h"
++#include "extensions/buildflags/buildflags.h"
+ #include "net/base/filename_util.h"
+ #include "net/base/module/net_module.h"
+ #include "net/grit/net_resources.h"
+@@ -42,6 +44,11 @@
+ #include "ui/base/resource/resource_bundle.h"
+ #include "url/gurl.h"
+ 
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++#include "solen/extensions/extensions_switch.h"
++#include "solen/extensions/solen_extensions.h"
++#endif
++
+ #if BUILDFLAG(IS_ANDROID)
+ #include "components/crash/content/browser/child_exit_observer_android.h"
+ #include "components/crash/content/browser/child_process_crash_observer_android.h"
+@@ -127,6 +134,11 @@ void ShellBrowserMainParts::PostCreateMainMessageLoop() {
+ }
+ 
+ int ShellBrowserMainParts::PreEarlyInitialization() {
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  if (solen::ExtensionsEnabled()) {
++    solen::ExtensionsPreEarlyInitialization();
++  }
++#endif
+ #if BUILDFLAG(IS_LINUX) && defined(USE_AURA)
+   ui::InitializeInputMethodForTesting();
+ #elif BUILDFLAG(IS_ANDROID)
+@@ -137,8 +149,23 @@ int ShellBrowserMainParts::PreEarlyInitialization() {
+ }
+ 
+ void ShellBrowserMainParts::InitializeBrowserContexts() {
+-  set_browser_context(new ShellBrowserContext(false));
+-  set_off_the_record_browser_context(new ShellBrowserContext(true));
++  bool delay_services_creation = false;
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  // The services of extensions need a PrefService, which the context has to
++  // exist for. The off-the-record context gets none of them.
++  delay_services_creation = solen::ExtensionsEnabled();
++  if (delay_services_creation) {
++    solen::ExtensionsPreCreateContexts();
++  }
++#endif
++  set_browser_context(new ShellBrowserContext(false, delay_services_creation));
++  set_off_the_record_browser_context(
++      new ShellBrowserContext(true, delay_services_creation));
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  if (delay_services_creation) {
++    solen::ExtensionsStart(browser_context_.get(), GetShellLanguage());
++  }
++#endif
+   // Persistent Origin Trials needs to be instantiated as soon as possible
+   // during browser startup, to ensure data is available prior to the first
+   // request.
+@@ -161,6 +188,11 @@ void ShellBrowserMainParts::ToolkitInitialized() {
+ }
+ 
+ int ShellBrowserMainParts::PreCreateThreads() {
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  if (solen::ExtensionsEnabled()) {
++    solen::ExtensionsPreCreateThreads();
++  }
++#endif
+ #if BUILDFLAG(IS_ANDROID)
+   const base::CommandLine* command_line =
+       base::CommandLine::ForCurrentProcess();
+@@ -209,8 +241,18 @@ void ShellBrowserMainParts::WillRunMainMessageLoop(
+ void ShellBrowserMainParts::PostMainMessageLoopRun() {
+   DCHECK_EQ(Shell::windows().size(), 0u);
+   ShellDevToolsManagerDelegate::StopHttpHandler();
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  if (solen::ExtensionsEnabled()) {
++    solen::ExtensionsPreDestroyContexts();
++  }
++#endif
+   browser_context_.reset();
+   off_the_record_browser_context_.reset();
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  if (solen::ExtensionsEnabled()) {
++    solen::ExtensionsPostDestroyContexts();
++  }
++#endif
+ #if BUILDFLAG(IS_LINUX)
+   ui::LinuxUi::SetInstance(nullptr);
+ #endif
+diff --git a/content/shell/browser/shell_content_browser_client.cc b/content/shell/browser/shell_content_browser_client.cc
+index e224017429..80a5660642 100644
+--- a/content/shell/browser/shell_content_browser_client.cc
++++ b/content/shell/browser/shell_content_browser_client.cc
+@@ -83,6 +83,7 @@
+ #include "content/shell/common/shell_controller.test-mojom.h"
+ #include "content/shell/common/shell_paths.h"
+ #include "content/shell/common/shell_switches.h"
++#include "extensions/buildflags/buildflags.h"
+ #include "media/mojo/buildflags.h"
+ #include "media/mojo/mojom/media_service.mojom.h"
+ #include "mojo/public/cpp/bindings/binder_map.h"
+@@ -160,6 +161,11 @@
+ #include "media/mojo/services/media_foundation_preferences.h"
+ #endif  // BUILDFLAG(IS_WIN)
+ 
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++#include "solen/extensions/extensions_switch.h"
++#include "solen/extensions/solen_extensions.h"
++#endif
++
+ namespace content {
+ 
+ namespace {
+@@ -453,6 +459,13 @@ bool ShellContentBrowserClient::IsHandledURL(const GURL& url) {
+   if (!url.is_valid()) {
+     return false;
+   }
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  if (solen::ExtensionsEnabled()) {
++    if (solen::IsExtensionURL(url)) {
++      return true;
++    }
++  }
++#endif
+   constexpr auto kProtocolList = base::MakeFixedFlatSet<std::string_view>({
+       url::kHttpScheme,
+       url::kHttpsScheme,
+@@ -652,6 +665,12 @@ void ShellContentBrowserClient::ExposeInterfacesToRenderer(
+   PerformanceManagerRegistry::GetInstance()
+       ->GetBinders()
+       .ExposeInterfacesToRendererProcess(registry, render_process_host);
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  if (solen::ExtensionsEnabled()) {
++    solen::ExposeInterfacesToRenderer(associated_registry,
++                                      render_process_host);
++  }
++#endif
+ }
+ 
+ void ShellContentBrowserClient::ExposeInterfacesToChild(
+@@ -680,6 +699,11 @@ void ShellContentBrowserClient::RegisterBrowserInterfaceBindersForFrame(
+       ->GetBinders()
+       .ExposeInterfacesToRenderFrame(map);
+   map->Add<network_hints::mojom::NetworkHintsHandler>(&BindNetworkHintsHandler);
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  if (solen::ExtensionsEnabled()) {
++    solen::RegisterFrameBinders(render_frame_host, map);
++  }
++#endif
+   map->Add<content::rust_test::mojom::RustTestService>(
+       base::BindRepeating(&BindRustTestServiceReceiver));
+ #if BUILDFLAG(IS_IOS)
+@@ -693,8 +717,14 @@ void ShellContentBrowserClient::RegisterBrowserInterfaceBindersForFrame(
+ 
+ void ShellContentBrowserClient::
+     RegisterAssociatedInterfaceBindersForRenderFrameHost(
+-        RenderFrameHost&,
++        RenderFrameHost& render_frame_host,
+         blink::AssociatedInterfaceRegistry& associated_registry) {
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  if (solen::ExtensionsEnabled()) {
++    solen::RegisterAssociatedFrameBinders(render_frame_host,
++                                          associated_registry);
++  }
++#endif
+   associated_registry.AddInterface<surface_embed::mojom::SurfaceEmbedHost>(
+       base::BindRepeating(
+           [](mojo::PendingAssociatedReceiver<
+@@ -724,6 +754,11 @@ void ShellContentBrowserClient::CreateThrottlesForNavigation(
+   if (create_throttles_for_navigation_callback_) {
+     create_throttles_for_navigation_callback_.Run(registry);
+   }
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  if (solen::ExtensionsEnabled()) {
++    solen::CreateThrottlesForNavigation(registry);
++  }
++#endif
+ #if BUILDFLAG(IS_IOS)
+   AddUniversalLinkThrottle(registry);
+ #endif
+@@ -856,6 +891,13 @@ void ShellContentBrowserClient::OverrideURLLoaderFactoryParams(
+     url_loader_factory_params_callback_.Run(
+         factory_params, origin, is_for_isolated_world, is_for_service_worker);
+   }
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  if (solen::ExtensionsEnabled()) {
++    solen::OverrideURLLoaderFactoryParams(
++        browser_context, origin, is_for_isolated_world, is_for_service_worker,
++        factory_params);
++  }
++#endif
+ }
+ 
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
+@@ -1026,8 +1068,131 @@ void ShellContentBrowserClient::OnWebContentsCreated(
+     WebContents* web_contents) {
+   PerformanceManagerRegistry::GetInstance()->MaybeCreatePageNodeForWebContents(
+       web_contents);
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  if (solen::ExtensionsEnabled()) {
++    solen::WebContentsCreated(web_contents);
++  }
++#endif
++}
++
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++void ShellContentBrowserClient::SiteInstanceGotProcessAndSite(
++    SiteInstance* site_instance) {
++  if (solen::ExtensionsEnabled()) {
++    solen::SiteInstanceGotProcessAndSite(site_instance);
++  }
++}
++
++bool ShellContentBrowserClient::DoesSiteRequireDedicatedProcess(
++    BrowserContext* browser_context,
++    const GURL& effective_site_url) {
++  // Without this an extension page can share the SiteInstance of web pages, and
++  // SiteInstanceGotProcessAndSite() does not learn whose page it is.
++  return solen::ExtensionsEnabled() &&
++         solen::IsExtensionURL(effective_site_url);
++}
++
++void ShellContentBrowserClient::
++    RegisterAssociatedInterfaceBindersForServiceWorker(
++        const ServiceWorkerVersionBaseInfo& service_worker_version_info,
++        blink::AssociatedInterfaceRegistry& associated_registry) {
++  if (solen::ExtensionsEnabled()) {
++    solen::RegisterAssociatedServiceWorkerBinders(service_worker_version_info,
++                                                  associated_registry);
++  }
++}
++
++mojo::PendingRemote<network::mojom::URLLoaderFactory>
++ShellContentBrowserClient::CreateNonNetworkNavigationURLLoaderFactory(
++    const std::string& scheme,
++    FrameTreeNodeId frame_tree_node_id) {
++  if (solen::ExtensionsEnabled()) {
++    return solen::CreateNavigationURLLoaderFactory(scheme, frame_tree_node_id);
++  }
++  return ContentBrowserClient::CreateNonNetworkNavigationURLLoaderFactory(
++      scheme, frame_tree_node_id);
++}
++
++void ShellContentBrowserClient::
++    RegisterNonNetworkWorkerMainResourceURLLoaderFactories(
++        BrowserContext* browser_context,
++        const std::optional<url::Origin>& request_initiator,
++        network::mojom::RequestDestination request_destination,
++        NonNetworkURLLoaderFactoryMap* factories) {
++  if (solen::ExtensionsEnabled()) {
++    solen::RegisterWorkerMainResourceFactories(browser_context,
++                                               request_initiator, factories);
++  }
+ }
+ 
++void ShellContentBrowserClient::
++    RegisterNonNetworkServiceWorkerUpdateURLLoaderFactories(
++        BrowserContext* browser_context,
++        NonNetworkURLLoaderFactoryMap* factories) {
++  if (solen::ExtensionsEnabled()) {
++    solen::RegisterServiceWorkerUpdateFactories(browser_context, factories);
++  }
++}
++
++void ShellContentBrowserClient::RegisterNonNetworkSubresourceURLLoaderFactories(
++    int render_process_id,
++    int render_frame_id,
++    const std::optional<url::Origin>& request_initiator_origin,
++    NonNetworkURLLoaderFactoryMap* factories) {
++  if (solen::ExtensionsEnabled()) {
++    solen::RegisterSubresourceFactories(render_process_id, render_frame_id,
++                                        factories);
++  }
++}
++
++void ShellContentBrowserClient::WillCreateURLLoaderFactory(
++    BrowserContext* browser_context,
++    RenderFrameHost* frame,
++    int render_process_id,
++    URLLoaderFactoryType type,
++    const url::Origin& request_initiator,
++    const net::IsolationInfo& isolation_info,
++    std::optional<int64_t> navigation_id,
++    ukm::SourceIdObj ukm_source_id,
++    network::URLLoaderFactoryBuilder& factory_builder,
++    mojo::PendingRemote<network::mojom::TrustedURLLoaderHeaderClient>*
++        header_client,
++    bool* bypass_redirect_checks,
++    bool* disable_secure_dns,
++    network::mojom::URLLoaderFactoryOverridePtr* factory_override,
++    scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
++    bool is_for_network_service) {
++  if (solen::ExtensionsEnabled()) {
++    solen::WillCreateURLLoaderFactory(
++        browser_context, frame, render_process_id, type, request_initiator,
++        navigation_id, ukm_source_id, factory_builder, header_client,
++        bypass_redirect_checks, std::move(navigation_response_task_runner));
++  }
++}
++
++bool ShellContentBrowserClient::WillInterceptWebSocket(
++    RenderFrameHost* frame,
++    BrowserContext* browser_context) {
++  return solen::ExtensionsEnabled() &&
++         solen::WillInterceptWebSocket(frame, browser_context);
++}
++
++void ShellContentBrowserClient::CreateWebSocket(
++    RenderFrameHost* frame,
++    WebSocketFactory factory,
++    const GURL& url,
++    const net::SiteForCookies& site_for_cookies,
++    const std::optional<std::string>& user_agent,
++    mojo::PendingRemote<network::mojom::WebSocketHandshakeClient>
++        handshake_client,
++    WebSocketOptions options) {
++  // WillInterceptWebSocket() said yes.
++  solen::CreateWebSocket(frame, std::move(factory), url, site_for_cookies,
++                         user_agent, std::move(handshake_client),
++                         std::move(options.header_client));
++}
++#endif
++
+ void ShellContentBrowserClient::CreateFeatureListAndFieldTrials() {
+   GetSharedState().local_state = CreateLocalState();
+   SetupFieldTrials();
+diff --git a/content/shell/browser/shell_content_browser_client.h b/content/shell/browser/shell_content_browser_client.h
+index 8098665cd7..a563b4687c 100644
+--- a/content/shell/browser/shell_content_browser_client.h
++++ b/content/shell/browser/shell_content_browser_client.h
+@@ -18,6 +18,7 @@
+ #include "content/public/browser/content_browser_client.h"
+ #include "content/public/common/child_process_id.h"
+ #include "content/shell/browser/shell_speech_recognition_manager_delegate.h"
++#include "extensions/buildflags/buildflags.h"
+ #include "services/network/public/cpp/permissions_policy/permissions_policy_declaration.h"
+ #include "services/network/public/mojom/network_context.mojom-forward.h"
+ #include "third_party/blink/public/mojom/navigation/navigation_params.mojom.h"
+@@ -182,6 +183,59 @@ class ShellContentBrowserClient : public ContentBrowserClient {
+       base::OnceCallback<void(const base::FilePath&)>) override;
+   bool HasErrorPage(int http_status_code) override;
+   void OnWebContentsCreated(WebContents* web_contents) override;
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  void SiteInstanceGotProcessAndSite(SiteInstance* site_instance) override;
++  bool DoesSiteRequireDedicatedProcess(BrowserContext* browser_context,
++                                       const GURL& effective_site_url) override;
++  void RegisterAssociatedInterfaceBindersForServiceWorker(
++      const ServiceWorkerVersionBaseInfo& service_worker_version_info,
++      blink::AssociatedInterfaceRegistry& associated_registry) override;
++  mojo::PendingRemote<network::mojom::URLLoaderFactory>
++  CreateNonNetworkNavigationURLLoaderFactory(
++      const std::string& scheme,
++      FrameTreeNodeId frame_tree_node_id) override;
++  void RegisterNonNetworkWorkerMainResourceURLLoaderFactories(
++      BrowserContext* browser_context,
++      const std::optional<url::Origin>& request_initiator,
++      network::mojom::RequestDestination request_destination,
++      NonNetworkURLLoaderFactoryMap* factories) override;
++  void RegisterNonNetworkServiceWorkerUpdateURLLoaderFactories(
++      BrowserContext* browser_context,
++      NonNetworkURLLoaderFactoryMap* factories) override;
++  void RegisterNonNetworkSubresourceURLLoaderFactories(
++      int render_process_id,
++      int render_frame_id,
++      const std::optional<url::Origin>& request_initiator_origin,
++      NonNetworkURLLoaderFactoryMap* factories) override;
++  void WillCreateURLLoaderFactory(
++      BrowserContext* browser_context,
++      RenderFrameHost* frame,
++      int render_process_id,
++      URLLoaderFactoryType type,
++      const url::Origin& request_initiator,
++      const net::IsolationInfo& isolation_info,
++      std::optional<int64_t> navigation_id,
++      ukm::SourceIdObj ukm_source_id,
++      network::URLLoaderFactoryBuilder& factory_builder,
++      mojo::PendingRemote<network::mojom::TrustedURLLoaderHeaderClient>*
++          header_client,
++      bool* bypass_redirect_checks,
++      bool* disable_secure_dns,
++      network::mojom::URLLoaderFactoryOverridePtr* factory_override,
++      scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
++      bool is_for_network_service) override;
++  bool WillInterceptWebSocket(RenderFrameHost* frame,
++                              BrowserContext* browser_context) override;
++  void CreateWebSocket(
++      RenderFrameHost* frame,
++      WebSocketFactory factory,
++      const GURL& url,
++      const net::SiteForCookies& site_for_cookies,
++      const std::optional<std::string>& user_agent,
++      mojo::PendingRemote<network::mojom::WebSocketHandshakeClient>
++          handshake_client,
++      WebSocketOptions options) override;
++#endif
+ 
+   void CreateFeatureListAndFieldTrials();
+ 
+diff --git a/content/shell/common/shell_content_client.cc b/content/shell/common/shell_content_client.cc
+index fd4f9f4c90..187fc6e7e3 100644
+--- a/content/shell/common/shell_content_client.cc
++++ b/content/shell/common/shell_content_client.cc
+@@ -14,10 +14,15 @@
+ #include "content/public/common/content_switches.h"
+ #include "content/shell/common/shell_switches.h"
+ #include "content/shell/grit/shell_resources.h"
++#include "extensions/buildflags/buildflags.h"
+ #include "third_party/blink/public/strings/grit/blink_strings.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/resource/resource_bundle.h"
+ 
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++#include "solen/extensions/extensions_switch.h"
++#endif
++
+ namespace content {
+ 
+ ShellContentClient::ShellContentClient() {}
+@@ -76,6 +81,11 @@ blink::OriginTrialPolicy* ShellContentClient::GetOriginTrialPolicy() {
+ void ShellContentClient::AddAdditionalSchemes(Schemes* schemes) {
+ #if BUILDFLAG(IS_ANDROID)
+   schemes->local_schemes.push_back(url::kContentScheme);
++#endif
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  if (solen::ExtensionsEnabled()) {
++    solen::AddExtensionSchemes(schemes);
++  }
+ #endif
+   base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
+   if (command_line->HasSwitch(switches::kTestRegisterStandardScheme)) {
+diff --git a/content/shell/renderer/shell_content_renderer_client.cc b/content/shell/renderer/shell_content_renderer_client.cc
+index 7c4039a81a..a9edc2e566 100644
+--- a/content/shell/renderer/shell_content_renderer_client.cc
++++ b/content/shell/renderer/shell_content_renderer_client.cc
+@@ -63,6 +63,17 @@
+ #include "v8/include/v8-wasm-trap-handler-posix.h"
+ #endif
+ 
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++#include "extensions/renderer/dispatcher.h"
++#include "extensions/renderer/extensions_renderer_client.h"
++#include "solen/extensions/extensions_switch.h"
++#include "solen/extensions/solen_extensions_renderer.h"
++#include "third_party/blink/public/common/tokens/tokens.h"
++#include "third_party/blink/public/platform/web_url.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++#endif
++
+ namespace content {
+ 
+ namespace {
+@@ -316,6 +327,11 @@ void ShellContentRendererClient::SetUpWebAssemblyTrapHandler() {
+ 
+ void ShellContentRendererClient::RenderThreadStarted() {
+   web_cache_impl_ = std::make_unique<web_cache::WebCacheImpl>();
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  if (solen::ExtensionsEnabled()) {
++    solen::ExtensionsRenderThreadStarted();
++  }
++#endif
+ }
+ 
+ void ShellContentRendererClient::ExposeInterfacesToBrowser(
+@@ -340,6 +356,11 @@ void ShellContentRendererClient::RenderFrameCreated(RenderFrame* render_frame) {
+   // browser tests. If we only create that for browser tests then the override
+   // of this method in WebTestContentRendererClient would not be needed.
+   new ShellRenderFrameObserver(render_frame);
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  if (solen::ExtensionsEnabled()) {
++    solen::ExtensionsRenderFrameCreated(render_frame);
++  }
++#endif
+ }
+ 
+ bool ShellContentRendererClient::OverrideCreatePlugin(
+@@ -432,4 +453,119 @@ ShellContentRendererClient::CreatePrescientNetworking(
+       render_frame);
+ }
+ 
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++void ShellContentRendererClient::WebViewCreated(
++    blink::WebView* web_view,
++    bool was_created_by_renderer,
++    const url::Origin* outermost_origin) {
++  if (solen::ExtensionsEnabled()) {
++    extensions::ExtensionsRendererClient::Get()->WebViewCreated(
++        web_view, outermost_origin);
++  }
++}
++
++bool ShellContentRendererClient::AllowPopup() {
++  return solen::ExtensionsEnabled() &&
++         extensions::ExtensionsRendererClient::Get()->AllowPopup();
++}
++
++bool ShellContentRendererClient::ShouldNotifyServiceWorkerOnWebSocketActivity(
++    v8::Local<v8::Context> context) {
++  return solen::ExtensionsEnabled() &&
++         extensions::Dispatcher::ShouldNotifyServiceWorkerOnWebSocketActivity(
++             context);
++}
++
++void ShellContentRendererClient::WillSendRequest(
++    blink::WebLocalFrame* frame,
++    ui::PageTransition transition_type,
++    const blink::WebURL& upstream_url,
++    const blink::WebURL& target_url,
++    const net::SiteForCookies& site_for_cookies,
++    const url::Origin* initiator_origin,
++    GURL* new_url) {
++  if (solen::ExtensionsEnabled()) {
++    extensions::ExtensionsRendererClient::Get()->WillSendRequest(
++        frame, transition_type, upstream_url, target_url, site_for_cookies,
++        initiator_origin, new_url);
++  }
++}
++
++void ShellContentRendererClient::RunScriptsAtDocumentStart(
++    RenderFrame* render_frame) {
++  if (solen::ExtensionsEnabled()) {
++    extensions::ExtensionsRendererClient::Get()->RunScriptsAtDocumentStart(
++        render_frame);
++  }
++}
++
++void ShellContentRendererClient::RunScriptsAtDocumentEnd(
++    RenderFrame* render_frame) {
++  if (solen::ExtensionsEnabled()) {
++    extensions::ExtensionsRendererClient::Get()->RunScriptsAtDocumentEnd(
++        render_frame);
++  }
++}
++
++void ShellContentRendererClient::RunScriptsAtDocumentIdle(
++    RenderFrame* render_frame) {
++  if (solen::ExtensionsEnabled()) {
++    extensions::ExtensionsRendererClient::Get()->RunScriptsAtDocumentIdle(
++        render_frame);
++  }
++}
++
++void ShellContentRendererClient::
++    DidInitializeServiceWorkerContextOnWorkerThread(
++        blink::WebServiceWorkerContextProxy* context_proxy,
++        const GURL& service_worker_scope,
++        const GURL& script_url) {
++  if (solen::ExtensionsEnabled()) {
++    solen::ExtensionsDispatcher()
++        ->DidInitializeServiceWorkerContextOnWorkerThread(
++            context_proxy, service_worker_scope, script_url);
++  }
++}
++
++void ShellContentRendererClient::WillEvaluateServiceWorkerOnWorkerThread(
++    blink::WebServiceWorkerContextProxy* context_proxy,
++    v8::Local<v8::Context> v8_context,
++    int64_t service_worker_version_id,
++    const GURL& service_worker_scope,
++    const GURL& script_url,
++    const blink::ServiceWorkerToken& service_worker_token) {
++  if (solen::ExtensionsEnabled()) {
++    solen::ExtensionsDispatcher()->WillEvaluateServiceWorkerOnWorkerThread(
++        context_proxy, v8_context, service_worker_version_id,
++        service_worker_scope, script_url, service_worker_token);
++  }
++}
++
++void ShellContentRendererClient::DidStartServiceWorkerContextOnWorkerThread(
++    int64_t service_worker_version_id,
++    const GURL& service_worker_scope,
++    const GURL& script_url,
++    const blink::ServiceWorkerToken& service_worker_token) {
++  if (solen::ExtensionsEnabled()) {
++    solen::ExtensionsDispatcher()->DidStartServiceWorkerContextOnWorkerThread(
++        service_worker_version_id, service_worker_scope, script_url,
++        service_worker_token);
++  }
++}
++
++void ShellContentRendererClient::WillDestroyServiceWorkerContextOnWorkerThread(
++    v8::Local<v8::Context> context,
++    int64_t service_worker_version_id,
++    const GURL& service_worker_scope,
++    const GURL& script_url,
++    const blink::ServiceWorkerToken& service_worker_token) {
++  if (solen::ExtensionsEnabled()) {
++    solen::ExtensionsDispatcher()
++        ->WillDestroyServiceWorkerContextOnWorkerThread(
++            context, service_worker_version_id, service_worker_scope,
++            script_url, service_worker_token);
++  }
++}
++#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++
+ }  // namespace content
+diff --git a/content/shell/renderer/shell_content_renderer_client.h b/content/shell/renderer/shell_content_renderer_client.h
+index 113e612d23..d6d7b964e8 100644
+--- a/content/shell/renderer/shell_content_renderer_client.h
++++ b/content/shell/renderer/shell_content_renderer_client.h
+@@ -11,6 +11,7 @@
+ #include "build/build_config.h"
+ #include "content/public/common/alternative_error_page_override_info.mojom-forward.h"
+ #include "content/public/renderer/content_renderer_client.h"
++#include "extensions/buildflags/buildflags.h"
+ #include "media/mojo/buildflags.h"
+ 
+ namespace blink {
+@@ -69,6 +70,47 @@ class ShellContentRendererClient : public ContentRendererClient {
+   std::unique_ptr<blink::WebPrescientNetworking> CreatePrescientNetworking(
+       RenderFrame* render_frame) override;
+ 
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  void WebViewCreated(blink::WebView* web_view,
++                      bool was_created_by_renderer,
++                      const url::Origin* outermost_origin) override;
++  bool AllowPopup() override;
++  bool ShouldNotifyServiceWorkerOnWebSocketActivity(
++      v8::Local<v8::Context> context) override;
++  void WillSendRequest(blink::WebLocalFrame* frame,
++                       ui::PageTransition transition_type,
++                       const blink::WebURL& upstream_url,
++                       const blink::WebURL& target_url,
++                       const net::SiteForCookies& site_for_cookies,
++                       const url::Origin* initiator_origin,
++                       GURL* new_url) override;
++  void RunScriptsAtDocumentStart(RenderFrame* render_frame) override;
++  void RunScriptsAtDocumentEnd(RenderFrame* render_frame) override;
++  void RunScriptsAtDocumentIdle(RenderFrame* render_frame) override;
++  void DidInitializeServiceWorkerContextOnWorkerThread(
++      blink::WebServiceWorkerContextProxy* context_proxy,
++      const GURL& service_worker_scope,
++      const GURL& script_url) override;
++  void WillEvaluateServiceWorkerOnWorkerThread(
++      blink::WebServiceWorkerContextProxy* context_proxy,
++      v8::Local<v8::Context> v8_context,
++      int64_t service_worker_version_id,
++      const GURL& service_worker_scope,
++      const GURL& script_url,
++      const blink::ServiceWorkerToken& service_worker_token) override;
++  void DidStartServiceWorkerContextOnWorkerThread(
++      int64_t service_worker_version_id,
++      const GURL& service_worker_scope,
++      const GURL& script_url,
++      const blink::ServiceWorkerToken& service_worker_token) override;
++  void WillDestroyServiceWorkerContextOnWorkerThread(
++      v8::Local<v8::Context> context,
++      int64_t service_worker_version_id,
++      const GURL& service_worker_scope,
++      const GURL& script_url,
++      const blink::ServiceWorkerToken& service_worker_token) override;
++#endif
++
+  private:
+   std::unique_ptr<web_cache::WebCacheImpl> web_cache_impl_;
+ };
+diff --git a/extensions/BUILD.gn b/extensions/BUILD.gn
+index 46d4571493..622465e0de 100644
+--- a/extensions/BUILD.gn
++++ b/extensions/BUILD.gn
+@@ -156,7 +156,6 @@ static_library("test_support") {
+     ":extensions_resources",
+     "//base",
+     "//build:chromeos_buildflags",
+-    "//chrome/common:buildflags",
+     "//components/crx_file",
+     "//components/keyed_service/content",
+     "//components/pref_registry",
+diff --git a/extensions/browser/api/BUILD.gn b/extensions/browser/api/BUILD.gn
+index bf52351c26..e9734ec81b 100644
+--- a/extensions/browser/api/BUILD.gn
++++ b/extensions/browser/api/BUILD.gn
+@@ -48,14 +48,18 @@ group("api_implementations") {
+     "//extensions/browser/api/runtime",
+     "//extensions/browser/api/scripting",
+     "//extensions/browser/api/storage",
+-    "//extensions/browser/api/system_cpu",
+     "//extensions/browser/api/system_display",
+-    "//extensions/browser/api/system_memory",
+     "//extensions/browser/api/system_network",
+     "//extensions/browser/api/test",
+     "//extensions/browser/api/user_scripts",
+-    "//extensions/browser/api/webstore_private",
+   ]
++  if (!is_ios) {
++    public_deps += [
++      "//extensions/browser/api/system_cpu",
++      "//extensions/browser/api/system_memory",
++      "//extensions/browser/api/webstore_private",
++    ]
++  }
+ 
+   # APIs that are currently not supported on desktop-android.
+   if (enable_extensions) {
+diff --git a/extensions/browser/api/api_browser_context_keyed_service_factories.cc b/extensions/browser/api/api_browser_context_keyed_service_factories.cc
+index 31fdc60aca..739cf5aabd 100644
+--- a/extensions/browser/api/api_browser_context_keyed_service_factories.cc
++++ b/extensions/browser/api/api_browser_context_keyed_service_factories.cc
+@@ -25,7 +25,6 @@
+ #include "extensions/browser/api/web_request/web_request_proxying_url_loader_factory.h"
+ #include "extensions/browser/api/web_request/web_request_proxying_websocket.h"
+ #include "extensions/browser/api/web_request/web_request_proxying_webtransport_shutdown_notifier_factory.h"
+-#include "extensions/browser/api/webstore_private/webstore_private_api.h"
+ #include "extensions/buildflags/buildflags.h"
+ 
+ // The following are not supported in the experimental desktop-android build.
+@@ -72,6 +71,10 @@
+ #include "extensions/browser/api/virtual_keyboard_private/virtual_keyboard_private_api.h"  // nogncheck
+ #endif
+ 
++#if !BUILDFLAG(IS_IOS)
++#include "extensions/browser/api/webstore_private/webstore_private_api.h"
++#endif
++
+ namespace extensions {
+ 
+ void EnsureApiBrowserContextKeyedServiceFactoriesBuilt() {
+@@ -96,7 +99,9 @@ void EnsureApiBrowserContextKeyedServiceFactoriesBuilt() {
+   WebRequestProxyingURLLoaderFactory::EnsureAssociatedFactoryBuilt();
+   WebRequestProxyingWebSocket::EnsureAssociatedFactoryBuilt();
+   WebRequestProxyingWebTransportShutdownNotifierFactory::GetInstance();
++#if !BUILDFLAG(IS_IOS)
+   WebstorePrivateApi::EnsureAssociatedFactoryBuilt();
++#endif
+ 
+ // The following are not supported in the experimental desktop-android build.
+ // TODO(https://crbug.com/356905053): Enable these APIs on desktop-android.
+diff --git a/extensions/browser/api/web_request/extension_web_request_event_router.cc b/extensions/browser/api/web_request/extension_web_request_event_router.cc
+index 4cddbf976e..72bb4b4cae 100644
+--- a/extensions/browser/api/web_request/extension_web_request_event_router.cc
++++ b/extensions/browser/api/web_request/extension_web_request_event_router.cc
+@@ -61,6 +61,7 @@
+ #include "extensions/buildflags/buildflags.h"
+ #include "extensions/common/api/web_request/web_request_activity_log_constants.h"
+ #include "extensions/common/api/web_request/web_request_constants.h"
++#include "extensions/common/constants.h"
+ #include "extensions/common/api/web_request/web_request_filter.h"
+ #include "extensions/common/api/web_request/web_request_resource_type.h"
+ #include "extensions/common/event_args.h"
+@@ -256,6 +257,11 @@ bool IsRequestFromExtension(const WebRequestInfo& request,
+     return false;
+   }
+ 
++  if (content::RenderProcessHost::run_renderer_in_process()) {
++    // Solen: web pages share the process, only the initiator tells them apart.
++    return request.initiator && request.initiator->scheme() == kExtensionScheme;
++  }
++
+   const Extension* extension =
+       ProcessMap::Get(context)->GetEnabledExtensionByProcessID(
+           request.global_id.child_id);
+diff --git a/extensions/browser/api/web_request/web_request_permissions.cc b/extensions/browser/api/web_request/web_request_permissions.cc
+index b2cf96a3e1..fca7cca259 100644
+--- a/extensions/browser/api/web_request/web_request_permissions.cc
++++ b/extensions/browser/api/web_request/web_request_permissions.cc
+@@ -10,6 +10,7 @@
+ #include "base/strings/string_util.h"
+ #include "build/chromeos_buildflags.h"
+ #include "content/public/browser/child_process_security_policy.h"
++#include "content/public/browser/render_process_host.h"
+ #include "content/public/common/child_process_id.h"
+ #include "content/public/common/url_constants.h"
+ #include "extensions/browser/api/extensions_api_client.h"
+@@ -323,6 +324,7 @@ bool WebRequestPermissions::HideRequest(
+ 
+   // Hide requests from the Chrome WebStore App.
+   if (!is_request_from_browser &&
++      !content::RenderProcessHost::run_renderer_in_process() &&
+       permission_helper->process_map()->Contains(extensions::kWebStoreAppId,
+                                                  request.global_id.child_id)) {
+     return true;
+@@ -345,6 +347,12 @@ bool WebRequestPermissions::HideRequest(
+       !is_request_from_browser &&
+       content::ChildProcessSecurityPolicy::GetInstance()->HasWebUIBindings(
+           request.global_id.child_id);
++  if (content::RenderProcessHost::run_renderer_in_process()) {
++    // Solen: one WebUI page would otherwise hide the requests of all pages.
++    is_request_from_webui_renderer =
++        !is_request_from_browser && request.initiator &&
++        request.initiator->scheme() == content::kChromeUIScheme;
++  }
+ 
+   if (is_request_from_webui_renderer) {
+ #if DCHECK_IS_ON()
+diff --git a/extensions/browser/bad_message.cc b/extensions/browser/bad_message.cc
+index eb214e80e3..bacf3d3ec3 100644
+--- a/extensions/browser/bad_message.cc
++++ b/extensions/browser/bad_message.cc
+@@ -34,6 +34,10 @@ void ReceivedBadMessage(content::RenderProcessHost* host,
+   base::debug::ScopedCrashKeyString crash_key(GetBadMessageCrashKey(),
+                                               base::NumberToString(reason));
+   LogBadMessage(reason);
++  if (content::RenderProcessHost::run_renderer_in_process()) {
++    // Solen: the renderer is the browser.
++    return;
++  }
+   host->ShutdownForBadMessage(
+       content::RenderProcessHost::CrashReportMode::GENERATE_CRASH_DUMP);
+ }
+diff --git a/extensions/browser/process_map.cc b/extensions/browser/process_map.cc
+index be4da3b8c4..885ed27806 100644
+--- a/extensions/browser/process_map.cc
++++ b/extensions/browser/process_map.cc
+@@ -4,12 +4,10 @@
+ 
+ #include "extensions/browser/process_map.h"
+ 
+-#include <algorithm>
+ #include <string>
+ #include <tuple>
+ 
+ #include "base/containers/map_util.h"
+-#include "base/types/optional_util.h"
+ #include "components/guest_view/buildflags/buildflags.h"
+ #include "content/public/browser/child_process_security_policy.h"
+ #include "content/public/browser/render_process_host.h"
+@@ -46,6 +44,11 @@ bool ProcessHasWebUIBindings(content::ChildProcessId process_id) {
+       process_id);
+ }
+ 
++// Solen: true if extensions, web pages and the browser share one process.
++bool IsSingleProcess() {
++  return content::RenderProcessHost::run_renderer_in_process();
++}
++
+ }  // namespace
+ 
+ // ProcessMap
+@@ -65,7 +68,11 @@ ProcessMap* ProcessMap::Get(content::BrowserContext* browser_context) {
+ 
+ bool ProcessMap::Insert(const ExtensionId& extension_id,
+                         content::ChildProcessId process_id) {
+-  return items_.emplace(process_id, extension_id).second;
++  std::set<ExtensionId>& ids = items_[process_id];
++  if (!ids.empty() && !IsSingleProcess()) {
++    return false;
++  }
++  return ids.insert(extension_id).second;
+ }
+ 
+ int ProcessMap::Remove(content::ChildProcessId process_id) {
+@@ -74,8 +81,8 @@ int ProcessMap::Remove(content::ChildProcessId process_id) {
+ 
+ bool ProcessMap::Contains(const ExtensionId& extension_id_in,
+                           content::ChildProcessId process_id) const {
+-  auto* extension_id = base::FindOrNull(items_, process_id);
+-  return extension_id && *extension_id == extension_id_in;
++  auto* ids = base::FindOrNull(items_, process_id);
++  return ids && ids->contains(extension_id_in);
+ }
+ 
+ bool ProcessMap::Contains(content::ChildProcessId process_id) const {
+@@ -83,14 +90,18 @@ bool ProcessMap::Contains(content::ChildProcessId process_id) const {
+ }
+ 
+ bool ProcessMap::ExtensionHasProcess(const ExtensionId& extension_id) const {
+-  return std::ranges::find_if(items_, [extension_id](const auto& entry) {
+-           return entry.second == extension_id;
+-         }) != items_.end();
++  for (const auto& [process_id, ids] : items_) {
++    if (ids.contains(extension_id)) {
++      return true;
++    }
++  }
++  return false;
+ }
+ 
+ const Extension* ProcessMap::GetEnabledExtensionByProcessID(
+     content::ChildProcessId process_id) const {
+-  auto* extension_id = base::FindOrNull(items_, process_id);
++  const std::optional<ExtensionId> extension_id =
++      GetExtensionIdForProcess(process_id);
+   return extension_id ? ExtensionRegistry::Get(browser_context_)
+                             ->enabled_extensions()
+                             .GetByID(*extension_id)
+@@ -99,7 +110,11 @@ const Extension* ProcessMap::GetEnabledExtensionByProcessID(
+ 
+ std::optional<ExtensionId> ProcessMap::GetExtensionIdForProcess(
+     content::ChildProcessId process_id) const {
+-  return base::OptionalFromPtr(base::FindOrNull(items_, process_id));
++  auto* ids = base::FindOrNull(items_, process_id);
++  if (IsSingleProcess() || !ids || ids->empty()) {
++    return std::nullopt;
++  }
++  return *ids->begin();
+ }
+ 
+ bool ProcessMap::IsPrivilegedExtensionProcess(
+@@ -176,6 +191,9 @@ bool ProcessMap::CanProcessHostContextType(
+       // Any context not associated with an extension, not running in an
+       // extension process, and without webui bindings can be considered a
+       // web page process.
++      if (IsSingleProcess()) {
++        return !extension;
++      }
+       return !extension && !Contains(process_id) &&
+              !ProcessHasWebUIBindings(process_id);
+     case mojom::ContextType::kWebUi:
+@@ -195,7 +213,16 @@ mojom::ContextType ProcessMap::GetMostLikelyContextType(
+   // TODO(crbug.com/40676105): Move this into the !extension if statement below
+   // or document why we want to return WEBUI_CONTEXT for content scripts in
+   // WebUIs.
+-  if (ProcessHasWebUIBindings(process_id)) {
++  if (IsSingleProcess()) {
++    // Solen: the process tells nothing, so the address has to.
++    if (!extension && url && url->SchemeIs(content::kChromeUIScheme)) {
++      return mojom::ContextType::kWebUi;
++    }
++    if (extension && url && !url->is_empty() && !url->SchemeIs("about") &&
++        !extension->origin().IsSameOriginWith(*url)) {
++      return mojom::ContextType::kContentScript;
++    }
++  } else if (ProcessHasWebUIBindings(process_id)) {
+     return mojom::ContextType::kWebUi;
+   }
+ 
+diff --git a/extensions/browser/process_map.h b/extensions/browser/process_map.h
+index 0ed8f8b049..8fb1cd264f 100644
+--- a/extensions/browser/process_map.h
++++ b/extensions/browser/process_map.h
+@@ -8,6 +8,7 @@
+ #include <stddef.h>
+ 
+ #include <optional>
++#include <set>
+ 
+ #include "base/containers/flat_map.h"
+ #include "base/memory/raw_ptr.h"
+@@ -95,6 +96,8 @@ class ProcessMap : public KeyedService {
+ 
+   size_t size() const { return items_.size(); }
+ 
++  // Solen: a process holds one extension, unless there is a single process for
++  // everything. Then it holds them all, next to web pages.
+   bool Insert(const ExtensionId& extension_id,
+               content::ChildProcessId process_id);
+ 
+@@ -109,7 +112,8 @@ class ProcessMap : public KeyedService {
+   bool ExtensionHasProcess(const ExtensionId& extension_id) const;
+ 
+   // Returns a pointer to an enabled extension running in `process_id` or
+-  // nullptr.
++  // nullptr. Solen: null if the browser runs in a single process, as this
++  // process says nothing about who runs in it.
+   const Extension* GetEnabledExtensionByProcessID(
+       content::ChildProcessId process_id) const;
+ 
+@@ -217,7 +221,7 @@ class ProcessMap : public KeyedService {
+       const GURL* url) const;
+ 
+  private:
+-  base::flat_map<content::ChildProcessId, ExtensionId> items_;
++  base::flat_map<content::ChildProcessId, std::set<ExtensionId>> items_;
+ 
+   raw_ptr<content::BrowserContext> browser_context_;
+ };
+diff --git a/extensions/browser/renderer_startup_helper.cc b/extensions/browser/renderer_startup_helper.cc
+index fd3b85a91d..76d660a571 100644
+--- a/extensions/browser/renderer_startup_helper.cc
++++ b/extensions/browser/renderer_startup_helper.cc
+@@ -272,7 +272,7 @@ void RendererStartupHelper::OnRenderProcessLaunched(
+     // extensions should have already been initialized in
+     // OnRenderProcessHostCreated(), if it corresponds to the same context.
+     ExtensionsBrowserClient* client = ExtensionsBrowserClient::Get();
+-#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_IOS)
+     // On Android and ChromeOS, handle race condition during process restart:
+     // 1. OnRenderProcessHostCreated() initializes extensions and populates
+     // process_mojo_map_.
+@@ -289,7 +289,7 @@ void RendererStartupHelper::OnRenderProcessLaunched(
+ #else
+     CHECK(GetRenderer(host) != nullptr ||
+           !client->IsSameContext(browser_context_, host->GetBrowserContext()));
+-#endif  // BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS)
++#endif
+     return;
+   }
+   // Otherwise, we should *not* have initialized the host yet.
+diff --git a/extensions/common/api/schema.gni b/extensions/common/api/schema.gni
+index 2e2d9a1ff4..bd8b237c00 100644
+--- a/extensions/common/api/schema.gni
++++ b/extensions/common/api/schema.gni
+@@ -25,16 +25,21 @@ extensions_api_schema_files_ = [
+   "runtime.json",
+   "scripting.webidl",
+   "storage.json",
+-  "system_cpu.webidl",
+   "system_display.webidl",
+-  "system_memory.webidl",
+   "system_network.webidl",
+   "test.json",
+   "user_scripts.webidl",
+   "web_request.json",
+-  "webstore_private.json",
+ ]
+ 
++if (!is_ios) {
++  extensions_api_schema_files_ += [
++    "system_cpu.webidl",
++    "system_memory.webidl",
++    "webstore_private.json",
++  ]
++}
++
+ # Schemas that should be used only to auto-generate the C++ types.
+ # In many cases, this includes schemas used to generate types used in manifest
+ # parsing.
+@@ -127,6 +132,12 @@ if (enable_extensions) {
+ # the C++ types for certain APIs, since they are used from outside the
+ # extensions layer. These should be removed as we add support for the full
+ # API by moving these entries to the `extensions_api_schema_files_` above.
++if (is_ios) {
++  extensions_types_only_schema_files_ += [
++    "icon_variants.webidl",
++    "scripts_internal.webidl",
++  ]
++}
+ if (enable_desktop_android_extensions) {
+   extensions_types_only_schema_files_ += [
+     "clipboard.webidl",
+diff --git a/extensions/common/command.cc b/extensions/common/command.cc
+index 1768b63cb7..e020a60f3c 100644
+--- a/extensions/common/command.cc
++++ b/extensions/common/command.cc
+@@ -113,7 +113,7 @@ Command::Command(std::string_view command_name,
+ std::string Command::CommandPlatform() {
+ #if BUILDFLAG(IS_WIN)
+   return ui::kKeybindingPlatformWin;
+-#elif BUILDFLAG(IS_MAC)
++#elif BUILDFLAG(IS_MAC) || BUILDFLAG(IS_IOS)
+   return ui::kKeybindingPlatformMac;
+ #elif BUILDFLAG(IS_CHROMEOS)
+   return ui::kKeybindingPlatformChromeOs;
+diff --git a/extensions/common/features/feature.cc b/extensions/common/features/feature.cc
+index d506fb6d19..1ded7153ce 100644
+--- a/extensions/common/features/feature.cc
++++ b/extensions/common/features/feature.cc
+@@ -23,7 +23,7 @@ Feature::Platform Feature::GetCurrentPlatform() {
+   return CHROMEOS_PLATFORM;
+ #elif BUILDFLAG(IS_LINUX)
+   return LINUX_PLATFORM;
+-#elif BUILDFLAG(IS_MAC)
++#elif BUILDFLAG(IS_MAC) || BUILDFLAG(IS_IOS)
+   return MACOSX_PLATFORM;
+ #elif BUILDFLAG(IS_WIN)
+   return WIN_PLATFORM;
+diff --git a/extensions/renderer/BUILD.gn b/extensions/renderer/BUILD.gn
+index 3a61cd06d4..c941264851 100644
+--- a/extensions/renderer/BUILD.gn
++++ b/extensions/renderer/BUILD.gn
+@@ -249,7 +249,6 @@ source_set("renderer") {
+   deps = [
+     "//build:android_buildflags",
+     "//build:chromeos_buildflags",
+-    "//chrome:resources",
+     "//components/crx_file",
+     "//components/guest_view/buildflags",
+     "//components/url_formatter",
+diff --git a/extensions/renderer/bindings/api_binding_util.cc b/extensions/renderer/bindings/api_binding_util.cc
+index f6ac0ec34c..66a086557e 100644
+--- a/extensions/renderer/bindings/api_binding_util.cc
++++ b/extensions/renderer/bindings/api_binding_util.cc
+@@ -186,7 +186,7 @@ std::string_view GetPlatformString() {
+   return "chromeos";
+ #elif BUILDFLAG(IS_LINUX)
+   return "linux";
+-#elif BUILDFLAG(IS_MAC)
++#elif BUILDFLAG(IS_MAC) || BUILDFLAG(IS_IOS)
+   return "mac";
+ #elif BUILDFLAG(IS_WIN)
+   return "win";
+diff --git a/solen/extensions/BUILD.gn b/solen/extensions/BUILD.gn
+new file mode 100644
+index 0000000000..5c077f00dc
+--- /dev/null
++++ b/solen/extensions/BUILD.gn
+@@ -0,0 +1,86 @@
++# Copyright 2026 The Solen Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++import("//extensions/buildflags/buildflags.gni")
++
++assert(enable_extensions_core)
++
++source_set("common") {
++  sources = [
++    "extensions_switch.cc",
++    "extensions_switch.h",
++    "solen_extensions_client.cc",
++    "solen_extensions_client.h",
++  ]
++  public_deps = [
++    "//base",
++    "//content/public/common",
++    "//extensions/common",
++    "//url",
++  ]
++  deps = [ "//extensions/common:core_api_provider" ]
++}
++
++source_set("browser") {
++  sources = [
++    "solen_extension_delegates.cc",
++    "solen_extension_delegates.h",
++    "solen_extension_system.cc",
++    "solen_extension_system.h",
++    "solen_extensions.cc",
++    "solen_extensions.h",
++    "solen_extensions_browser_client.cc",
++    "solen_extensions_browser_client.h",
++    "solen_tab_helper.cc",
++    "solen_tab_helper.h",
++  ]
++  public_deps = [
++    "//base",
++    "//content/public/browser",
++    "//extensions/browser",
++    "//extensions/browser/updater",
++    "//extensions/common",
++    "//mojo/public/cpp/bindings",
++    "//services/network/public/cpp",
++    "//services/network/public/mojom",
++    "//url",
++  ]
++  deps = [
++    ":common",
++    "//components/keyed_service/content",
++    "//components/language/core/browser",
++    "//components/pref_registry",
++    "//components/prefs",
++    "//components/sessions",
++    "//components/sync/model",
++    "//components/user_prefs",
++    "//components/value_store",
++    "//components/version_info",
++    "//content/public/common",
++    "//extensions/browser/api",
++    "//extensions/browser/api:api_provider",
++    "//extensions/common:mojom",
++    "//extensions/common/api",
++    "//extensions/strings",
++    "//net",
++    "//third_party/blink/public/common",
++    "//third_party/blink/public/mojom:mojom_platform",
++  ]
++}
++
++source_set("renderer") {
++  sources = [
++    "solen_extensions_renderer.cc",
++    "solen_extensions_renderer.h",
++  ]
++  deps = [
++    ":common",
++    "//base",
++    "//content/public/common",
++    "//content/public/renderer",
++    "//extensions/common",
++    "//extensions/renderer",
++    "//third_party/blink/public:blink",
++  ]
++}
+diff --git a/solen/extensions/extensions_switch.cc b/solen/extensions/extensions_switch.cc
+new file mode 100644
+index 0000000000..7b00dafb45
+--- /dev/null
++++ b/solen/extensions/extensions_switch.cc
+@@ -0,0 +1,30 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "solen/extensions/extensions_switch.h"
++
++#include "base/command_line.h"
++#include "extensions/common/constants.h"
++
++namespace solen {
++
++bool ExtensionsEnabled() {
++  static const bool enabled =
++      base::CommandLine::ForCurrentProcess()->HasSwitch(kSolenExtensions);
++  return enabled;
++}
++
++void AddExtensionSchemes(content::ContentClient::Schemes* schemes) {
++  const std::string scheme = extensions::kExtensionScheme;
++  schemes->standard_schemes.push_back(scheme);
++  schemes->extension_schemes.push_back(scheme);
++  schemes->code_cache_schemes.push_back(scheme);
++  schemes->savable_schemes.push_back(scheme);
++  schemes->secure_schemes.push_back(scheme);
++  schemes->service_worker_schemes.push_back(scheme);
++  schemes->cors_enabled_schemes.push_back(scheme);
++  schemes->csp_bypassing_schemes.push_back(scheme);
++}
++
++}  // namespace solen
+diff --git a/solen/extensions/extensions_switch.h b/solen/extensions/extensions_switch.h
+new file mode 100644
+index 0000000000..57b8e36808
+--- /dev/null
++++ b/solen/extensions/extensions_switch.h
+@@ -0,0 +1,23 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef SOLEN_EXTENSIONS_EXTENSIONS_SWITCH_H_
++#define SOLEN_EXTENSIONS_EXTENSIONS_SWITCH_H_
++
++#include "content/public/common/content_client.h"
++
++namespace solen {
++
++// Turns on Chrome extensions. The value, if any, is the folder that holds the
++// unpacked extensions; without one it is <Documents>/Extensions.
++inline constexpr char kSolenExtensions[] = "solen-extensions";
++
++bool ExtensionsEnabled();
++
++// Registers chrome-extension:// for ContentClient::AddAdditionalSchemes().
++void AddExtensionSchemes(content::ContentClient::Schemes* schemes);
++
++}  // namespace solen
++
++#endif  // SOLEN_EXTENSIONS_EXTENSIONS_SWITCH_H_
+diff --git a/solen/extensions/solen_extension_delegates.cc b/solen/extensions/solen_extension_delegates.cc
+new file mode 100644
+index 0000000000..7103140875
+--- /dev/null
++++ b/solen/extensions/solen_extension_delegates.cc
+@@ -0,0 +1,339 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "solen/extensions/solen_extension_delegates.h"
++
++#include <utility>
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ref.h"
++#include "base/notimplemented.h"
++#include "build/build_config.h"
++#include "content/public/browser/browser_context.h"
++#include "content/public/browser/media_stream_request.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_delegate.h"
++#include "extensions/browser/api/messaging/messaging_delegate.h"
++#include "extensions/browser/extension_prefs.h"
++#include "extensions/browser/extension_registrar.h"
++#include "extensions/browser/managed_installation_mode.h"
++#include "extensions/common/api/runtime.h"
++#include "extensions/common/extension.h"
++#include "extensions/common/permissions/permission_set.h"
++#include "solen/extensions/solen_tab_helper.h"
++#include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
++#include "url/origin.h"
++
++namespace extensions {
++
++SolenExtensionManagementClient::SolenExtensionManagementClient() = default;
++SolenExtensionManagementClient::~SolenExtensionManagementClient() = default;
++
++bool SolenExtensionManagementClient::UpdatesFromWebstore(
++    const Extension& extension) {
++  return false;
++}
++
++bool SolenExtensionManagementClient::IsInstallationExplicitlyAllowed(
++    const ExtensionId& id) {
++  return true;
++}
++
++bool SolenExtensionManagementClient::IsForceInstalledInLowTrustEnvironment(
++    const Extension& extension) {
++  return false;
++}
++
++const URLPatternSet& SolenExtensionManagementClient::GetPolicyBlockedHosts(
++    const Extension* extension) {
++  return no_hosts_;
++}
++
++const URLPatternSet& SolenExtensionManagementClient::GetPolicyAllowedHosts(
++    const Extension* extension) {
++  return no_hosts_;
++}
++
++bool SolenExtensionManagementClient::UsesDefaultPolicyHostRestrictions(
++    const Extension* extension) {
++  return true;
++}
++
++bool SolenExtensionManagementClient::BlocklistedByDefault() const {
++  return false;
++}
++
++GURL SolenExtensionManagementClient::GetEffectiveUpdateURL(
++    const Extension& extension) {
++  return GURL();
++}
++
++bool SolenExtensionManagementClient::IsAllowedManifestType(
++    Manifest::Type manifest_type,
++    const std::string& extension_id) const {
++  return true;
++}
++
++ManagedInstallationMode SolenExtensionManagementClient::GetInstallationMode(
++    const Extension* extension) {
++  return ManagedInstallationMode::kAllowed;
++}
++
++ManagedInstallationMode SolenExtensionManagementClient::GetInstallationMode(
++    const ExtensionId& extension_id,
++    const std::string& update_url) {
++  return ManagedInstallationMode::kAllowed;
++}
++
++bool SolenExtensionManagementClient::IsInstallationExplicitlyBlocked(
++    const ExtensionId& id) {
++  return false;
++}
++
++const std::string SolenExtensionManagementClient::BlockedInstallMessage(
++    const ExtensionId& id) {
++  return std::string();
++}
++
++bool SolenExtensionManagementClient::IsPermissionSetAllowed(
++    const Extension* extension,
++    const PermissionSet& perms) {
++  return true;
++}
++
++bool SolenExtensionManagementClient::IsPermissionSetAllowed(
++    const ExtensionId& extension_id,
++    const std::string& update_url,
++    const PermissionSet& perms) {
++  return true;
++}
++
++bool SolenKioskDelegate::IsAutoLaunchedKioskApp(const ExtensionId& id) const {
++  return false;
++}
++
++void SolenExtensionHostDelegate::OnExtensionHostCreated(
++    content::WebContents* web_contents) {
++  SolenExtensionWebContentsObserver::CreateForWebContents(web_contents);
++}
++
++void SolenExtensionHostDelegate::CreateTab(
++    std::unique_ptr<content::WebContents> web_contents,
++    const GURL& target_url,
++    const ExtensionId& extension_id,
++    ui::mojom::WindowOpenDisposition disposition,
++    const blink::mojom::WindowFeatures& window_features,
++    bool user_gesture) {
++  // Stage 2: hand the page to Solen's tabs. Until then it closes unseen.
++  NOTIMPLEMENTED();
++}
++
++void SolenExtensionHostDelegate::ProcessMediaAccessRequest(
++    content::WebContents* web_contents,
++    const content::MediaStreamRequest& request,
++    content::MediaResponseCallback callback,
++    const Extension* extension) {
++  std::move(callback).Run(blink::mojom::StreamDevicesSet(),
++                          blink::mojom::MediaStreamRequestResult::NOT_SUPPORTED,
++                          nullptr);
++}
++
++bool SolenExtensionHostDelegate::CheckMediaAccessPermission(
++    content::RenderFrameHost* render_frame_host,
++    const url::Origin& security_origin,
++    blink::mojom::MediaStreamType type,
++    const Extension* extension) {
++  return false;
++}
++
++content::PictureInPictureResult
++SolenExtensionHostDelegate::EnterPictureInPicture(
++    content::WebContents* web_contents) {
++  return content::PictureInPictureResult::kNotSupported;
++}
++
++void SolenExtensionHostDelegate::ExitPictureInPicture() {}
++
++SolenRuntimeAPIDelegate::SolenRuntimeAPIDelegate(
++    content::BrowserContext* browser_context)
++    : browser_context_(browser_context) {}
++
++SolenRuntimeAPIDelegate::~SolenRuntimeAPIDelegate() = default;
++
++void SolenRuntimeAPIDelegate::AddUpdateObserver(UpdateObserver* observer) {}
++
++void SolenRuntimeAPIDelegate::RemoveUpdateObserver(UpdateObserver* observer) {}
++
++void SolenRuntimeAPIDelegate::ReloadExtension(const ExtensionId& extension_id) {
++  ExtensionRegistrar::Get(browser_context_)->ReloadExtension(extension_id);
++}
++
++bool SolenRuntimeAPIDelegate::CheckForUpdates(const ExtensionId& extension_id,
++                                              UpdateCheckCallback callback) {
++  return false;
++}
++
++void SolenRuntimeAPIDelegate::OpenURL(const GURL& uninstall_url) {}
++
++bool SolenRuntimeAPIDelegate::GetPlatformInfo(api::runtime::PlatformInfo* info) {
++  // Extensions know no iOS; Solen introduces itself to pages as a Mac.
++#if BUILDFLAG(IS_APPLE)
++  info->os = api::runtime::PlatformOs::kMac;
++#else
++  info->os = api::runtime::PlatformOs::kLinux;
++#endif
++#if defined(ARCH_CPU_ARM64)
++  info->arch = api::runtime::PlatformArch::kArm64;
++#else
++  info->arch = api::runtime::PlatformArch::kX86_64;
++#endif
++  return true;
++}
++
++bool SolenRuntimeAPIDelegate::RestartDevice(std::string* error_message) {
++  *error_message = "Not supported.";
++  return false;
++}
++
++bool SolenManagementAPIDelegate::LaunchAppFunctionDelegate(
++    const Extension* extension,
++    content::BrowserContext* context) const {
++  return false;
++}
++
++GURL SolenManagementAPIDelegate::GetFullLaunchURL(
++    const Extension* extension) const {
++  return GURL();
++}
++
++LaunchType SolenManagementAPIDelegate::GetLaunchType(
++    const ExtensionPrefs* prefs,
++    const Extension* extension) const {
++  return LaunchType::kRegular;
++}
++
++std::unique_ptr<InstallPromptDelegate>
++SolenManagementAPIDelegate::SetEnabledFunctionDelegate(
++    content::WebContents* web_contents,
++    content::BrowserContext* browser_context,
++    const Extension* extension,
++    base::OnceCallback<void(bool)> callback) const {
++  std::move(callback).Run(false);
++  return nullptr;
++}
++
++void SolenManagementAPIDelegate::EnableExtension(
++    content::BrowserContext* context,
++    const ExtensionId& extension_id) const {
++  ExtensionRegistrar::Get(context)->EnableExtension(extension_id);
++}
++
++void SolenManagementAPIDelegate::DisableExtension(
++    content::BrowserContext* context,
++    const Extension* source_extension,
++    const ExtensionId& extension_id,
++    disable_reason::DisableReason disable_reason) const {
++  ExtensionRegistrar::Get(context)->DisableExtensionWithSource(
++      source_extension, extension_id, disable_reason);
++}
++
++std::unique_ptr<UninstallDialogDelegate>
++SolenManagementAPIDelegate::UninstallFunctionDelegate(
++    ManagementUninstallFunctionBase* function,
++    const Extension* target_extension,
++    bool show_programmatic_uninstall_ui) const {
++  return nullptr;
++}
++
++bool SolenManagementAPIDelegate::UninstallExtension(
++    content::BrowserContext* context,
++    const std::string& transient_extension_id,
++    UninstallReason reason,
++    std::u16string* error) const {
++  // The folder in Documents is the user's: removing it there removes the
++  // extension.
++  return false;
++}
++
++bool SolenManagementAPIDelegate::CreateAppShortcutFunctionDelegate(
++    ManagementCreateAppShortcutFunction* function,
++    const Extension* extension,
++    std::string* error) const {
++  *error = "Not supported.";
++  return false;
++}
++
++void SolenManagementAPIDelegate::SetLaunchType(
++    content::BrowserContext* context,
++    const ExtensionId& extension_id,
++    LaunchType launch_type) const {}
++
++std::unique_ptr<AppForLinkDelegate>
++SolenManagementAPIDelegate::GenerateAppForLinkFunctionDelegate(
++    ManagementGenerateAppForLinkFunction* function,
++    content::BrowserContext* context,
++    const std::string& title,
++    const GURL& launch_url) const {
++  return nullptr;
++}
++
++bool SolenManagementAPIDelegate::CanContextInstallWebApps(
++    content::BrowserContext* context) const {
++  return false;
++}
++
++void SolenManagementAPIDelegate::InstallOrLaunchReplacementWebApp(
++    content::BrowserContext* context,
++    const GURL& web_app_url,
++    InstallOrLaunchWebAppCallback callback) const {
++  std::move(callback).Run(InstallOrLaunchWebAppResult::kUnknownError);
++}
++
++GURL SolenManagementAPIDelegate::GetIconURL(const Extension* extension,
++                                            int icon_size,
++                                            ExtensionIconSet::Match match,
++                                            bool grayscale) const {
++  return GURL();
++}
++
++GURL SolenManagementAPIDelegate::GetEffectiveUpdateURL(
++    const Extension& extension,
++    content::BrowserContext* context) const {
++  return GURL();
++}
++
++std::vector<CookiesApiDelegate::CookieStoreContext>
++SolenCookiesApiDelegate::GetCookieStoreContexts(
++    content::BrowserContext& context,
++    bool include_incognito) {
++  std::vector<CookieStoreContext> stores;
++  stores.push_back(CookieStoreContext{raw_ref<content::BrowserContext>(context),
++                                      SolenTabHelper::GetTabIds()});
++  return stores;
++}
++
++SolenExtensionsAPIClient::SolenExtensionsAPIClient()
++    : messaging_delegate_(std::make_unique<MessagingDelegate>()) {}
++
++SolenExtensionsAPIClient::~SolenExtensionsAPIClient() = default;
++
++void SolenExtensionsAPIClient::AttachWebContentsHelpers(
++    content::WebContents* web_contents) const {
++  SolenExtensionWebContentsObserver::CreateForWebContents(web_contents);
++}
++
++ManagementAPIDelegate* SolenExtensionsAPIClient::CreateManagementAPIDelegate()
++    const {
++  return new SolenManagementAPIDelegate;
++}
++
++MessagingDelegate* SolenExtensionsAPIClient::GetMessagingDelegate() {
++  return messaging_delegate_.get();
++}
++
++CookiesApiDelegate* SolenExtensionsAPIClient::GetCookiesApiDelegate() {
++  return &cookies_delegate_;
++}
++
++}  // namespace extensions
+diff --git a/solen/extensions/solen_extension_delegates.h b/solen/extensions/solen_extension_delegates.h
+new file mode 100644
+index 0000000000..4b9aa05f80
+--- /dev/null
++++ b/solen/extensions/solen_extension_delegates.h
+@@ -0,0 +1,185 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef SOLEN_EXTENSIONS_SOLEN_EXTENSION_DELEGATES_H_
++#define SOLEN_EXTENSIONS_SOLEN_EXTENSION_DELEGATES_H_
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/memory/raw_ptr.h"
++#include "extensions/browser/api/cookies/cookies_api_delegate.h"
++#include "extensions/browser/api/extensions_api_client.h"
++#include "extensions/browser/api/management/management_api_delegate.h"
++#include "extensions/browser/api/runtime/runtime_api_delegate.h"
++#include "extensions/browser/extension_host_delegate.h"
++#include "extensions/browser/extension_management_client.h"
++#include "extensions/browser/kiosk/kiosk_delegate.h"
++#include "extensions/common/url_pattern_set.h"
++
++namespace extensions {
++
++// Solen has no administrator, so every extension is allowed.
++class SolenExtensionManagementClient : public ExtensionManagementClient {
++ public:
++  SolenExtensionManagementClient();
++  ~SolenExtensionManagementClient() override;
++
++  bool UpdatesFromWebstore(const Extension& extension) override;
++  bool IsInstallationExplicitlyAllowed(const ExtensionId& id) override;
++  bool IsForceInstalledInLowTrustEnvironment(
++      const Extension& extension) override;
++  const URLPatternSet& GetPolicyBlockedHosts(
++      const Extension* extension) override;
++  const URLPatternSet& GetPolicyAllowedHosts(
++      const Extension* extension) override;
++  bool UsesDefaultPolicyHostRestrictions(const Extension* extension) override;
++  bool BlocklistedByDefault() const override;
++  GURL GetEffectiveUpdateURL(const Extension& extension) override;
++  bool IsAllowedManifestType(Manifest::Type manifest_type,
++                             const std::string& extension_id) const override;
++  ManagedInstallationMode GetInstallationMode(
++      const Extension* extension) override;
++  ManagedInstallationMode GetInstallationMode(
++      const ExtensionId& extension_id,
++      const std::string& update_url) override;
++  bool IsInstallationExplicitlyBlocked(const ExtensionId& id) override;
++  const std::string BlockedInstallMessage(const ExtensionId& id) override;
++  bool IsPermissionSetAllowed(const Extension* extension,
++                              const PermissionSet& perms) override;
++  bool IsPermissionSetAllowed(const ExtensionId& extension_id,
++                              const std::string& update_url,
++                              const PermissionSet& perms) override;
++
++ private:
++  const URLPatternSet no_hosts_;
++};
++
++class SolenKioskDelegate : public KioskDelegate {
++ public:
++  bool IsAutoLaunchedKioskApp(const ExtensionId& id) const override;
++};
++
++// Background pages, offscreen pages and popups.
++class SolenExtensionHostDelegate : public ExtensionHostDelegate {
++ public:
++  void OnExtensionHostCreated(content::WebContents* web_contents) override;
++  void CreateTab(std::unique_ptr<content::WebContents> web_contents,
++                 const GURL& target_url,
++                 const ExtensionId& extension_id,
++                 ui::mojom::WindowOpenDisposition disposition,
++                 const blink::mojom::WindowFeatures& window_features,
++                 bool user_gesture) override;
++  void ProcessMediaAccessRequest(content::WebContents* web_contents,
++                                 const content::MediaStreamRequest& request,
++                                 content::MediaResponseCallback callback,
++                                 const Extension* extension) override;
++  bool CheckMediaAccessPermission(content::RenderFrameHost* render_frame_host,
++                                  const url::Origin& security_origin,
++                                  blink::mojom::MediaStreamType type,
++                                  const Extension* extension) override;
++  content::PictureInPictureResult EnterPictureInPicture(
++      content::WebContents* web_contents) override;
++  void ExitPictureInPicture() override;
++};
++
++class SolenRuntimeAPIDelegate : public RuntimeAPIDelegate {
++ public:
++  explicit SolenRuntimeAPIDelegate(content::BrowserContext* browser_context);
++  ~SolenRuntimeAPIDelegate() override;
++
++  void AddUpdateObserver(UpdateObserver* observer) override;
++  void RemoveUpdateObserver(UpdateObserver* observer) override;
++  void ReloadExtension(const ExtensionId& extension_id) override;
++  bool CheckForUpdates(const ExtensionId& extension_id,
++                       UpdateCheckCallback callback) override;
++  void OpenURL(const GURL& uninstall_url) override;
++  bool GetPlatformInfo(api::runtime::PlatformInfo* info) override;
++  bool RestartDevice(std::string* error_message) override;
++
++ private:
++  raw_ptr<content::BrowserContext> browser_context_;
++};
++
++class SolenManagementAPIDelegate : public ManagementAPIDelegate {
++ public:
++  bool LaunchAppFunctionDelegate(
++      const Extension* extension,
++      content::BrowserContext* context) const override;
++  GURL GetFullLaunchURL(const Extension* extension) const override;
++  LaunchType GetLaunchType(const ExtensionPrefs* prefs,
++                           const Extension* extension) const override;
++  std::unique_ptr<InstallPromptDelegate> SetEnabledFunctionDelegate(
++      content::WebContents* web_contents,
++      content::BrowserContext* browser_context,
++      const Extension* extension,
++      base::OnceCallback<void(bool)> callback) const override;
++  void EnableExtension(content::BrowserContext* context,
++                       const ExtensionId& extension_id) const override;
++  void DisableExtension(
++      content::BrowserContext* context,
++      const Extension* source_extension,
++      const ExtensionId& extension_id,
++      disable_reason::DisableReason disable_reason) const override;
++  std::unique_ptr<UninstallDialogDelegate> UninstallFunctionDelegate(
++      ManagementUninstallFunctionBase* function,
++      const Extension* target_extension,
++      bool show_programmatic_uninstall_ui) const override;
++  bool UninstallExtension(content::BrowserContext* context,
++                          const std::string& transient_extension_id,
++                          UninstallReason reason,
++                          std::u16string* error) const override;
++  bool CreateAppShortcutFunctionDelegate(
++      ManagementCreateAppShortcutFunction* function,
++      const Extension* extension,
++      std::string* error) const override;
++  void SetLaunchType(content::BrowserContext* context,
++                     const ExtensionId& extension_id,
++                     LaunchType launch_type) const override;
++  std::unique_ptr<AppForLinkDelegate> GenerateAppForLinkFunctionDelegate(
++      ManagementGenerateAppForLinkFunction* function,
++      content::BrowserContext* context,
++      const std::string& title,
++      const GURL& launch_url) const override;
++  bool CanContextInstallWebApps(
++      content::BrowserContext* context) const override;
++  void InstallOrLaunchReplacementWebApp(
++      content::BrowserContext* context,
++      const GURL& web_app_url,
++      InstallOrLaunchWebAppCallback callback) const override;
++  GURL GetIconURL(const Extension* extension,
++                  int icon_size,
++                  ExtensionIconSet::Match match,
++                  bool grayscale) const override;
++  GURL GetEffectiveUpdateURL(const Extension& extension,
++                             content::BrowserContext* context) const override;
++};
++
++class SolenCookiesApiDelegate : public CookiesApiDelegate {
++ public:
++  std::vector<CookieStoreContext> GetCookieStoreContexts(
++      content::BrowserContext& context,
++      bool include_incognito) override;
++};
++
++class SolenExtensionsAPIClient : public ExtensionsAPIClient {
++ public:
++  SolenExtensionsAPIClient();
++  ~SolenExtensionsAPIClient() override;
++
++  void AttachWebContentsHelpers(
++      content::WebContents* web_contents) const override;
++  ManagementAPIDelegate* CreateManagementAPIDelegate() const override;
++  MessagingDelegate* GetMessagingDelegate() override;
++  CookiesApiDelegate* GetCookiesApiDelegate() override;
++
++ private:
++  std::unique_ptr<MessagingDelegate> messaging_delegate_;
++  SolenCookiesApiDelegate cookies_delegate_;
++};
++
++}  // namespace extensions
++
++#endif  // SOLEN_EXTENSIONS_SOLEN_EXTENSION_DELEGATES_H_
+diff --git a/solen/extensions/solen_extension_system.cc b/solen/extensions/solen_extension_system.cc
+new file mode 100644
+index 0000000000..9eb6b7a16e
+--- /dev/null
++++ b/solen/extensions/solen_extension_system.cc
+@@ -0,0 +1,445 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "solen/extensions/solen_extension_system.h"
++
++#include <algorithm>
++#include <optional>
++#include <utility>
++
++#include "base/command_line.h"
++#include "base/files/file_enumerator.h"
++#include "base/files/file_util.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/logging.h"
++#include "base/notreached.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "base/values.h"
++#include "components/keyed_service/content/browser_context_dependency_manager.h"
++#include "components/sync/model/string_ordinal.h"
++#include "components/value_store/value_store_factory_impl.h"
++#include "content/public/browser/browser_context.h"
++#include "extensions/browser/disable_reason.h"
++#include "extensions/browser/extension_file_task_runner.h"
++#include "extensions/browser/extension_prefs.h"
++#include "extensions/browser/extension_prefs_factory.h"
++#include "extensions/browser/extension_registry.h"
++#include "extensions/browser/extension_registry_factory.h"
++#include "extensions/browser/extensions_browser_client.h"
++#include "extensions/browser/install_flag.h"
++#include "extensions/browser/load_error_reporter.h"
++#include "extensions/browser/management_policy.h"
++#include "extensions/browser/null_app_sorting.h"
++#include "extensions/browser/permissions/permissions_updater.h"
++#include "extensions/browser/quota_service.h"
++#include "extensions/browser/service_worker_manager.h"
++#include "extensions/browser/state_store.h"
++#include "extensions/browser/unpacked_installer.h"
++#include "extensions/browser/user_script_manager.h"
++#include "extensions/common/constants.h"
++#include "extensions/common/extension.h"
++#include "extensions/common/file_util.h"
++#include "extensions/common/mojom/manifest.mojom.h"
++
++namespace extensions {
++
++namespace {
++
++// Per-extension pref: the stamp of the files that were installed last.
++constexpr char kStampPref[] = "solen_stamp";
++
++// Per-extension pref of ExtensionPrefs: the folder of the extension.
++constexpr char kPathPref[] = "path";
++
++void LogLoaded(const Extension& extension) {
++  LOG(ERROR) << "Solen: extension loaded: " << extension.id() << " \""
++             << extension.name() << "\" " << extension.VersionString();
++}
++
++void LogFailed(const base::FilePath& path, const std::u16string& error) {
++  LOG(ERROR) << "Solen: extension not loaded: " << path.BaseName().value()
++             << ": " << error;
++}
++
++std::string StampOf(const base::FilePath& path) {
++  int64_t count = 0;
++  int64_t bytes = 0;
++  base::Time newest;
++  // Rule sets are compiled into _metadata at installation.
++  const base::FilePath metadata = path.Append(kMetadataFolder);
++  base::FileEnumerator files(path, /*recursive=*/true,
++                             base::FileEnumerator::FILES);
++  for (base::FilePath file = files.Next(); !file.empty(); file = files.Next()) {
++    if (metadata.IsParent(file)) {
++      continue;
++    }
++    const base::FileEnumerator::FileInfo info = files.GetInfo();
++    ++count;
++    bytes += info.GetSize();
++    newest = std::max(newest, info.GetLastModifiedTime());
++  }
++  return base::StrCat(
++      {base::NumberToString(count), "-", base::NumberToString(bytes), "-",
++       base::NumberToString(
++           newest.ToDeltaSinceWindowsEpoch().InMicroseconds())});
++}
++
++}  // namespace
++
++SolenExtensionSystem::Candidate::Candidate() = default;
++SolenExtensionSystem::Candidate::Candidate(Candidate&&) = default;
++SolenExtensionSystem::Candidate& SolenExtensionSystem::Candidate::operator=(
++    Candidate&&) = default;
++SolenExtensionSystem::Candidate::~Candidate() = default;
++
++SolenExtensionSystem::SolenExtensionSystem(
++    content::BrowserContext* browser_context)
++    : browser_context_(browser_context),
++      store_factory_(base::MakeRefCounted<value_store::ValueStoreFactoryImpl>(
++          browser_context->GetPath())),
++      state_store_(
++          std::make_unique<StateStore>(browser_context,
++                                       store_factory_,
++                                       StateStore::BackendType::STATE,
++                                       /*deferred_load=*/false)),
++      rules_store_(
++          std::make_unique<StateStore>(browser_context,
++                                       store_factory_,
++                                       StateStore::BackendType::RULES,
++                                       /*deferred_load=*/false)),
++      dynamic_user_scripts_store_(
++          std::make_unique<StateStore>(browser_context,
++                                       store_factory_,
++                                       StateStore::BackendType::SCRIPTS,
++                                       /*deferred_load=*/false)) {}
++
++SolenExtensionSystem::~SolenExtensionSystem() = default;
++
++void SolenExtensionSystem::InitForRegularProfile(bool extensions_enabled) {
++  if (service_worker_manager_) {
++    return;
++  }
++  LoadErrorReporter::Init(/*enable_noisy_errors=*/false);
++  service_worker_manager_ =
++      std::make_unique<ServiceWorkerManager>(browser_context_);
++  user_script_manager_ = std::make_unique<UserScriptManager>(browser_context_);
++  management_policy_ = std::make_unique<ManagementPolicy>();
++  quota_service_ = std::make_unique<QuotaService>();
++  app_sorting_ = std::make_unique<NullAppSorting>();
++
++  registrar_ = ExtensionRegistrar::Get(browser_context_);
++  registrar_->Init(
++      this, extensions_enabled, base::CommandLine::ForCurrentProcess(),
++      browser_context_->GetPath().AppendASCII(kInstallDirectoryName),
++      browser_context_->GetPath().AppendASCII(kUnpackedInstallDirectoryName));
++  ready_.Signal();
++}
++
++void SolenExtensionSystem::LoadFolder(const base::FilePath& folder) {
++  LOG(ERROR) << "Solen: looking for extensions in " << folder.value();
++  GetExtensionFileTaskRunner()->PostTaskAndReplyWithResult(
++      FROM_HERE, base::BindOnce(&SolenExtensionSystem::ReadFolder, folder),
++      base::BindOnce(&SolenExtensionSystem::OnFolderRead,
++                     weak_factory_.GetWeakPtr()));
++}
++
++// static
++std::vector<SolenExtensionSystem::Candidate> SolenExtensionSystem::ReadFolder(
++    const base::FilePath& folder) {
++  std::vector<Candidate> candidates;
++  // Makes the folder show up in the Files app.
++  base::CreateDirectory(folder);
++  base::FileEnumerator folders(folder, /*recursive=*/false,
++                               base::FileEnumerator::DIRECTORIES);
++  for (base::FilePath path = folders.Next(); !path.empty();
++       path = folders.Next()) {
++    Candidate candidate;
++    candidate.path = base::MakeAbsoluteFilePath(path);
++    if (candidate.path.empty()) {
++      candidate.path = path;
++    }
++    if (!base::PathExists(candidate.path.Append(kManifestFilename))) {
++      candidate.error = u"there is no manifest.json directly inside the folder";
++    } else {
++      // The same flags that UnpackedInstaller uses.
++      candidate.extension = file_util::LoadExtension(
++          candidate.path, mojom::ManifestLocation::kUnpacked,
++          Extension::FOLLOW_SYMLINKS_ANYWHERE | Extension::ALLOW_FILE_ACCESS,
++          &candidate.error);
++      candidate.stamp = StampOf(candidate.path);
++    }
++    candidates.push_back(std::move(candidate));
++  }
++  return candidates;
++}
++
++void SolenExtensionSystem::OnFolderRead(std::vector<Candidate> candidates) {
++  if (!registrar_) {
++    return;
++  }
++  LOG(ERROR) << "Solen: " << candidates.size() << " extension folder(s) found";
++  ExtensionPrefs* prefs = ExtensionPrefs::Get(browser_context_);
++  for (Candidate& candidate : candidates) {
++    if (!candidate.extension) {
++      LogFailed(candidate.path, candidate.error);
++      continue;
++    }
++    const Extension& extension = *candidate.extension;
++    std::string stamp;
++    const std::optional<ExtensionPrefs::InstallRecord> record =
++        prefs->GetInstalledExtensionInfo(extension.id());
++    if (record &&
++        prefs->ReadPrefAsString(extension.id(), kStampPref, &stamp) &&
++        stamp == candidate.stamp) {
++      // Known and unchanged. Installing again would send runtime.onInstalled at
++      // every start, and extensions open their welcome page on it.
++      if (record->extension_path != candidate.path) {
++        // An update of the app moves its files.
++        prefs->UpdateExtensionPref(extension.id(), kPathPref,
++                                   base::Value(candidate.path.value()));
++      }
++      PermissionsUpdater(browser_context_).InitializePermissions(&extension);
++      registrar_->AddExtension(candidate.extension);
++      LogLoaded(extension);
++      continue;
++    }
++    Install(candidate.path, candidate.stamp);
++  }
++}
++
++void SolenExtensionSystem::Install(const base::FilePath& path,
++                                   const std::string& stamp) {
++  scoped_refptr<UnpackedInstaller> installer =
++      UnpackedInstaller::Create(browser_context_);
++  installer->set_be_noisy_on_failure(false);
++  installer->set_require_modern_manifest_version(false);
++  installer->set_completion_callback(
++      base::BindOnce(&SolenExtensionSystem::OnInstalled,
++                     weak_factory_.GetWeakPtr(), stamp));
++  installer->Load(path);
++}
++
++void SolenExtensionSystem::OnInstalled(const std::string& stamp,
++                                       const Extension* extension,
++                                       const base::FilePath& path,
++                                       const std::u16string& error) {
++  if (!extension) {
++    LogFailed(path, error);
++    return;
++  }
++  LogLoaded(*extension);
++  if (!stamp.empty()) {
++    ExtensionPrefs::Get(browser_context_)
++        ->UpdateExtensionPref(extension->id(), kStampPref, base::Value(stamp));
++  }
++}
++
++void SolenExtensionSystem::Shutdown() {
++  weak_factory_.InvalidateWeakPtrs();
++  registrar_ = nullptr;
++  user_script_manager_.reset();
++  service_worker_manager_.reset();
++  state_store_.reset();
++  rules_store_.reset();
++  dynamic_user_scripts_store_.reset();
++}
++
++ExtensionService* SolenExtensionSystem::extension_service() {
++  return nullptr;
++}
++
++ManagementPolicy* SolenExtensionSystem::management_policy() {
++  return management_policy_.get();
++}
++
++ServiceWorkerManager* SolenExtensionSystem::service_worker_manager() {
++  return service_worker_manager_.get();
++}
++
++UserScriptManager* SolenExtensionSystem::user_script_manager() {
++  return user_script_manager_.get();
++}
++
++StateStore* SolenExtensionSystem::state_store() {
++  return state_store_.get();
++}
++
++StateStore* SolenExtensionSystem::rules_store() {
++  return rules_store_.get();
++}
++
++StateStore* SolenExtensionSystem::dynamic_user_scripts_store() {
++  return dynamic_user_scripts_store_.get();
++}
++
++scoped_refptr<value_store::ValueStoreFactory>
++SolenExtensionSystem::store_factory() {
++  return store_factory_;
++}
++
++QuotaService* SolenExtensionSystem::quota_service() {
++  return quota_service_.get();
++}
++
++AppSorting* SolenExtensionSystem::app_sorting() {
++  return app_sorting_.get();
++}
++
++const base::OneShotEvent& SolenExtensionSystem::ready() const {
++  return ready_;
++}
++
++bool SolenExtensionSystem::is_ready() const {
++  return ready_.is_signaled();
++}
++
++ContentVerifier* SolenExtensionSystem::content_verifier() {
++  return nullptr;
++}
++
++void SolenExtensionSystem::InstallUpdate(
++    const ExtensionId& extension_id,
++    const std::string& public_key,
++    const base::FilePath& unpacked_dir,
++    bool install_immediately,
++    InstallUpdateCallback install_update_callback) {
++  NOTREACHED();
++}
++
++void SolenExtensionSystem::PerformActionBasedOnOmahaAttributes(
++    const ExtensionId& extension_id,
++    const base::DictValue& attributes) {}
++
++void SolenExtensionSystem::PreAddExtension(const Extension* extension,
++                                           const Extension* old_extension) {}
++
++void SolenExtensionSystem::OnAddNewOrUpdatedExtension(
++    const Extension* extension) {}
++
++void SolenExtensionSystem::PostActivateExtension(
++    scoped_refptr<const Extension> extension) {}
++
++void SolenExtensionSystem::PostDeactivateExtension(
++    scoped_refptr<const Extension> extension) {}
++
++void SolenExtensionSystem::PreUninstallExtension(
++    scoped_refptr<const Extension> extension) {}
++
++void SolenExtensionSystem::PostUninstallExtension(
++    scoped_refptr<const Extension> extension,
++    base::OnceClosure done_callback) {
++  // The folder belongs to the user, so nothing is deleted.
++  if (done_callback) {
++    std::move(done_callback).Run();
++  }
++}
++
++void SolenExtensionSystem::LoadExtensionForReload(
++    const ExtensionId& extension_id,
++    const base::FilePath& path) {
++  base::FilePath folder = path;
++  if (folder.empty()) {
++    std::optional<ExtensionPrefs::InstallRecord> record =
++        ExtensionPrefs::Get(browser_context_)
++            ->GetInstalledExtensionInfo(extension_id);
++    if (!record) {
++      return;
++    }
++    folder = record->extension_path;
++  }
++  Install(folder, /*stamp=*/std::string());
++}
++
++void SolenExtensionSystem::LoadExtensionForReloadWithQuietFailure(
++    const ExtensionId& extension_id,
++    const base::FilePath& path) {
++  LoadExtensionForReload(extension_id, path);
++}
++
++void SolenExtensionSystem::ShowExtensionDisabledError(
++    const Extension* extension,
++    bool is_remote_install) {
++  LOG(ERROR) << "Solen: extension is disabled: " << extension->id();
++}
++
++bool SolenExtensionSystem::CanEnableExtension(const Extension* extension) {
++  return !management_policy_->MustRemainDisabled(extension, nullptr);
++}
++
++bool SolenExtensionSystem::CanDisableExtension(const Extension* extension) {
++  return true;
++}
++
++void SolenExtensionSystem::GrantActivePermissions(const Extension* extension) {
++  PermissionsUpdater(browser_context_).GrantActivePermissions(extension);
++}
++
++void SolenExtensionSystem::UpdateExternalExtensionAlert() {}
++
++base::flat_set<int> SolenExtensionSystem::GetDisableReasonsOnInstalled(
++    const Extension* extension,
++    int install_flags) {
++  base::flat_set<int> reasons =
++      registrar_->GetDisableReasonsOnInstalled(extension);
++  reasons.erase(disable_reason::DISABLE_CORRUPTED);
++  if (install_flags & kInstallFlagHasRequirementErrors) {
++    reasons.insert(disable_reason::DISABLE_UNSUPPORTED_REQUIREMENT);
++  } else {
++    reasons.erase(disable_reason::DISABLE_UNSUPPORTED_REQUIREMENT);
++  }
++  return reasons;
++}
++
++void SolenExtensionSystem::OnExtensionInstalled(
++    const Extension* extension,
++    const syncer::StringOrdinal& page_ordinal,
++    int install_flags,
++    base::DictValue ruleset_install_prefs) {
++  registrar_->AddNewOrUpdatedExtension(
++      extension, install_flags, page_ordinal, /*install_parameter=*/std::string(),
++      std::move(ruleset_install_prefs));
++}
++
++// static
++SolenExtensionSystemFactory* SolenExtensionSystemFactory::GetInstance() {
++  static base::NoDestructor<SolenExtensionSystemFactory> instance;
++  return instance.get();
++}
++
++SolenExtensionSystemFactory::SolenExtensionSystemFactory()
++    : ExtensionSystemProvider("SolenExtensionSystem",
++                              BrowserContextDependencyManager::GetInstance()) {
++  DependsOn(ExtensionPrefsFactory::GetInstance());
++  DependsOn(ExtensionRegistryFactory::GetInstance());
++}
++
++SolenExtensionSystemFactory::~SolenExtensionSystemFactory() = default;
++
++ExtensionSystem* SolenExtensionSystemFactory::GetForBrowserContext(
++    content::BrowserContext* context) {
++  return static_cast<SolenExtensionSystem*>(
++      GetServiceForBrowserContext(context, /*create=*/true));
++}
++
++std::unique_ptr<KeyedService>
++SolenExtensionSystemFactory::BuildServiceInstanceForBrowserContext(
++    content::BrowserContext* context) const {
++  return std::make_unique<SolenExtensionSystem>(context);
++}
++
++content::BrowserContext* SolenExtensionSystemFactory::GetBrowserContextToUse(
++    content::BrowserContext* context) const {
++  return ExtensionsBrowserClient::Get()->GetContextForOriginalOnly(context);
++}
++
++bool SolenExtensionSystemFactory::ServiceIsCreatedWithBrowserContext() const {
++  return true;
++}
++
++}  // namespace extensions
+diff --git a/solen/extensions/solen_extension_system.h b/solen/extensions/solen_extension_system.h
+new file mode 100644
+index 0000000000..3d54f8f535
+--- /dev/null
++++ b/solen/extensions/solen_extension_system.h
+@@ -0,0 +1,161 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef SOLEN_EXTENSIONS_SOLEN_EXTENSION_SYSTEM_H_
++#define SOLEN_EXTENSIONS_SOLEN_EXTENSION_SYSTEM_H_
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/one_shot_event.h"
++#include "extensions/browser/extension_registrar.h"
++#include "extensions/browser/extension_system.h"
++#include "extensions/browser/extension_system_provider.h"
++#include "extensions/common/extension_id.h"
++
++namespace extensions {
++
++class SolenExtensionSystem : public ExtensionSystem,
++                             public ExtensionRegistrar::Delegate {
++ public:
++  explicit SolenExtensionSystem(content::BrowserContext* browser_context);
++  SolenExtensionSystem(const SolenExtensionSystem&) = delete;
++  SolenExtensionSystem& operator=(const SolenExtensionSystem&) = delete;
++  ~SolenExtensionSystem() override;
++
++  // Loads every unpacked extension that lies directly in `folder`. Results go
++  // to the log.
++  void LoadFolder(const base::FilePath& folder);
++
++  // KeyedService:
++  void Shutdown() override;
++
++  // ExtensionSystem:
++  void InitForRegularProfile(bool extensions_enabled) override;
++  ExtensionService* extension_service() override;
++  ManagementPolicy* management_policy() override;
++  ServiceWorkerManager* service_worker_manager() override;
++  UserScriptManager* user_script_manager() override;
++  StateStore* state_store() override;
++  StateStore* rules_store() override;
++  StateStore* dynamic_user_scripts_store() override;
++  scoped_refptr<value_store::ValueStoreFactory> store_factory() override;
++  QuotaService* quota_service() override;
++  AppSorting* app_sorting() override;
++  const base::OneShotEvent& ready() const override;
++  bool is_ready() const override;
++  ContentVerifier* content_verifier() override;
++  void InstallUpdate(const ExtensionId& extension_id,
++                     const std::string& public_key,
++                     const base::FilePath& unpacked_dir,
++                     bool install_immediately,
++                     InstallUpdateCallback install_update_callback) override;
++  void PerformActionBasedOnOmahaAttributes(
++      const ExtensionId& extension_id,
++      const base::DictValue& attributes) override;
++
++  // ExtensionRegistrar::Delegate:
++  void PreAddExtension(const Extension* extension,
++                       const Extension* old_extension) override;
++  void OnAddNewOrUpdatedExtension(const Extension* extension) override;
++  void PostActivateExtension(scoped_refptr<const Extension> extension) override;
++  void PostDeactivateExtension(
++      scoped_refptr<const Extension> extension) override;
++  void PreUninstallExtension(scoped_refptr<const Extension> extension) override;
++  void PostUninstallExtension(scoped_refptr<const Extension> extension,
++                              base::OnceClosure done_callback) override;
++  void LoadExtensionForReload(const ExtensionId& extension_id,
++                              const base::FilePath& path) override;
++  void LoadExtensionForReloadWithQuietFailure(
++      const ExtensionId& extension_id,
++      const base::FilePath& path) override;
++  void ShowExtensionDisabledError(const Extension* extension,
++                                  bool is_remote_install) override;
++  bool CanEnableExtension(const Extension* extension) override;
++  bool CanDisableExtension(const Extension* extension) override;
++  void GrantActivePermissions(const Extension* extension) override;
++  void UpdateExternalExtensionAlert() override;
++  base::flat_set<int> GetDisableReasonsOnInstalled(const Extension* extension,
++                                                   int install_flags) override;
++  void OnExtensionInstalled(const Extension* extension,
++                            const syncer::StringOrdinal& page_ordinal,
++                            int install_flags,
++                            base::DictValue ruleset_install_prefs) override;
++
++ private:
++  // An extension read from disk, or the reason why it could not be.
++  struct Candidate {
++    Candidate();
++    Candidate(Candidate&&);
++    Candidate& operator=(Candidate&&);
++    ~Candidate();
++
++    base::FilePath path;
++    scoped_refptr<const Extension> extension;
++    std::u16string error;
++    // Changes whenever a file of the extension does.
++    std::string stamp;
++  };
++
++  static std::vector<Candidate> ReadFolder(const base::FilePath& folder);
++  void OnFolderRead(std::vector<Candidate> candidates);
++  void Install(const base::FilePath& path, const std::string& stamp);
++  void OnInstalled(const std::string& stamp,
++                   const Extension* extension,
++                   const base::FilePath& path,
++                   const std::u16string& error);
++
++  raw_ptr<content::BrowserContext> browser_context_;
++  raw_ptr<ExtensionRegistrar> registrar_ = nullptr;
++
++  scoped_refptr<value_store::ValueStoreFactory> store_factory_;
++  std::unique_ptr<StateStore> state_store_;
++  std::unique_ptr<StateStore> rules_store_;
++  std::unique_ptr<StateStore> dynamic_user_scripts_store_;
++  std::unique_ptr<ServiceWorkerManager> service_worker_manager_;
++  std::unique_ptr<UserScriptManager> user_script_manager_;
++  std::unique_ptr<ManagementPolicy> management_policy_;
++  std::unique_ptr<QuotaService> quota_service_;
++  std::unique_ptr<AppSorting> app_sorting_;
++
++  base::OneShotEvent ready_;
++
++  base::WeakPtrFactory<SolenExtensionSystem> weak_factory_{this};
++};
++
++class SolenExtensionSystemFactory : public ExtensionSystemProvider {
++ public:
++  SolenExtensionSystemFactory(const SolenExtensionSystemFactory&) = delete;
++  SolenExtensionSystemFactory& operator=(const SolenExtensionSystemFactory&) =
++      delete;
++
++  static SolenExtensionSystemFactory* GetInstance();
++
++  // ExtensionSystemProvider:
++  ExtensionSystem* GetForBrowserContext(
++      content::BrowserContext* context) override;
++
++ private:
++  friend base::NoDestructor<SolenExtensionSystemFactory>;
++
++  SolenExtensionSystemFactory();
++  ~SolenExtensionSystemFactory() override;
++
++  // BrowserContextKeyedServiceFactory:
++  std::unique_ptr<KeyedService> BuildServiceInstanceForBrowserContext(
++      content::BrowserContext* context) const override;
++  content::BrowserContext* GetBrowserContextToUse(
++      content::BrowserContext* context) const override;
++  bool ServiceIsCreatedWithBrowserContext() const override;
++};
++
++}  // namespace extensions
++
++#endif  // SOLEN_EXTENSIONS_SOLEN_EXTENSION_SYSTEM_H_
+diff --git a/solen/extensions/solen_extensions.cc b/solen/extensions/solen_extensions.cc
+new file mode 100644
+index 0000000000..da27afe34c
+--- /dev/null
++++ b/solen/extensions/solen_extensions.cc
+@@ -0,0 +1,435 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "solen/extensions/solen_extensions.h"
++
++#include <memory>
++#include <utility>
++
++#include "base/check.h"
++#include "base/command_line.h"
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/memory/scoped_refptr.h"
++#include "build/build_config.h"
++#include "components/keyed_service/content/browser_context_dependency_manager.h"
++#include "components/language/core/browser/pref_names.h"
++#include "components/pref_registry/pref_registry_syncable.h"
++#include "components/prefs/json_pref_store.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/pref_service_factory.h"
++#include "components/user_prefs/user_prefs.h"
++#include "content/public/browser/browser_context.h"
++#include "content/public/browser/child_process_security_policy.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/navigation_throttle_registry.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/render_process_host.h"
++#include "content/public/browser/security_principal.h"
++#include "content/public/browser/service_worker_version_base_info.h"
++#include "content/public/browser/site_instance.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/common/child_process_id.h"
++#include "content/public/common/content_switches.h"
++#include "extensions/browser/api/runtime/runtime_api.h"
++#include "extensions/browser/api/web_request/extension_web_request_event_router.h"
++#include "extensions/browser/api/web_request/web_request_api.h"
++#include "extensions/browser/browser_context_keyed_api_factory.h"
++#include "extensions/browser/browser_context_keyed_service_factories.h"
++#include "extensions/browser/event_router.h"
++#include "extensions/browser/extension_navigation_throttle.h"
++#include "extensions/browser/extension_prefs.h"
++#include "extensions/browser/extension_protocols.h"
++#include "extensions/browser/extension_registry.h"
++#include "extensions/browser/extension_system.h"
++#include "extensions/browser/extension_web_contents_observer.h"
++#include "extensions/browser/permissions_manager.h"
++#include "extensions/browser/process_map.h"
++#include "extensions/browser/renderer_startup_helper.h"
++#include "extensions/browser/service_worker/service_worker_host.h"
++#include "extensions/browser/url_loader_factory_manager.h"
++#include "extensions/common/constants.h"
++#include "extensions/common/extension.h"
++#include "extensions/common/extension_l10n_util.h"
++#include "extensions/common/extensions_client.h"
++#include "extensions/common/mojom/event_router.mojom.h"
++#include "extensions/common/mojom/frame.mojom.h"
++#include "extensions/common/mojom/renderer_host.mojom.h"
++#include "extensions/common/mojom/service_worker_host.mojom.h"
++#include "extensions/common/mojom/web_request_host.mojom.h"
++#include "services/network/public/cpp/url_loader_factory_builder.h"
++#include "services/network/public/mojom/network_context.mojom.h"
++#include "services/network/public/mojom/url_loader_factory.mojom.h"
++#include "services/network/public/mojom/websocket.mojom.h"
++#include "solen/extensions/extensions_switch.h"
++#include "solen/extensions/solen_extension_system.h"
++#include "solen/extensions/solen_extensions_browser_client.h"
++#include "solen/extensions/solen_extensions_client.h"
++#include "solen/extensions/solen_tab_helper.h"
++#include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++#if BUILDFLAG(IS_APPLE)
++#include "base/apple/foundation_util.h"
++#endif
++
++namespace solen {
++
++namespace {
++
++struct Globals {
++  extensions::SolenExtensionsClient client;
++  extensions::SolenExtensionsBrowserClient browser_client;
++  std::unique_ptr<PrefService> prefs;
++};
++
++// Never deleted: the renderer runs in this process and keeps using `client`
++// until the end.
++Globals* g_globals = nullptr;
++
++base::FilePath ExtensionsFolder(content::BrowserContext* context) {
++  const base::FilePath chosen =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValuePath(
++          kSolenExtensions);
++  if (!chosen.empty()) {
++    return chosen;
++  }
++#if BUILDFLAG(IS_APPLE)
++  return base::apple::GetUserDocumentPath().AppendASCII("Extensions");
++#else
++  return context->GetPath().AppendASCII("MyExtensions");
++#endif
++}
++
++std::unique_ptr<PrefService> CreatePrefs(content::BrowserContext* context,
++                                         const std::string& languages) {
++  auto store = base::MakeRefCounted<JsonPrefStore>(
++      context->GetPath().AppendASCII("solen_extension_prefs.json"));
++  store->ReadPrefs();
++
++  auto registry = base::MakeRefCounted<user_prefs::PrefRegistrySyncable>();
++  extensions::ExtensionPrefs::RegisterProfilePrefs(registry.get());
++  extensions::PermissionsManager::RegisterProfilePrefs(registry.get());
++  extensions::RuntimeAPI::RegisterPrefs(registry.get());
++  // Read by chrome.i18n.getAcceptLanguages().
++  registry->RegisterStringPref(language::prefs::kAcceptLanguages, languages);
++
++  PrefServiceFactory factory;
++  factory.set_user_prefs(std::move(store));
++  return factory.Create(std::move(registry));
++}
++
++extensions::WebRequestAPI* WebRequestFor(content::BrowserContext* context) {
++  return extensions::BrowserContextKeyedAPIFactory<
++      extensions::WebRequestAPI>::Get(context);
++}
++
++}  // namespace
++
++void ExtensionsPreEarlyInitialization() {
++  // Extension messages are checked in many places, and the answer to a bad one
++  // is to kill the renderer. In a single process that is the whole browser.
++  base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  if (command_line->HasSwitch(switches::kSingleProcess)) {
++    command_line->AppendSwitch(switches::kDisableKillAfterBadIPC);
++  }
++}
++
++void ExtensionsPreCreateThreads() {
++  content::ChildProcessSecurityPolicy::GetInstance()->RegisterWebSafeScheme(
++      extensions::kExtensionScheme);
++}
++
++void ExtensionsPreCreateContexts() {
++  CHECK(!g_globals);
++  g_globals = new Globals;
++  extensions::ExtensionsClient::Set(&g_globals->client);
++  extensions::ExtensionsBrowserClient::Set(&g_globals->browser_client);
++  extensions::SolenExtensionSystemFactory::GetInstance();
++  extensions::EnsureBrowserContextKeyedServiceFactoriesBuilt();
++}
++
++void ExtensionsStart(content::BrowserContext* context,
++                     const std::string& languages) {
++  // Chooses among the _locales of an extension.
++  const std::string locale = languages.substr(0, languages.find_first_of(",;"));
++  extension_l10n_util::SetProcessLocale(locale);
++  extension_l10n_util::SetPreferredLocale(locale);
++  g_globals->browser_client.set_locale(locale);
++
++  g_globals->browser_client.set_main_context(context);
++  g_globals->prefs = CreatePrefs(context, languages);
++  user_prefs::UserPrefs::Set(context, g_globals->prefs.get());
++  BrowserContextDependencyManager::GetInstance()->CreateBrowserContextServices(
++      context);
++
++  auto* system = static_cast<extensions::SolenExtensionSystem*>(
++      extensions::ExtensionSystem::Get(context));
++  system->InitForRegularProfile(/*extensions_enabled=*/true);
++  system->LoadFolder(ExtensionsFolder(context));
++}
++
++void ExtensionsPreDestroyContexts() {
++  g_globals->browser_client.set_shutting_down();
++}
++
++void ExtensionsPostDestroyContexts() {
++  g_globals->browser_client.set_main_context(nullptr);
++  g_globals->prefs->CommitPendingWrite();
++  g_globals->prefs.reset();
++}
++
++bool IsExtensionContext(content::BrowserContext* context) {
++  return context && g_globals &&
++         g_globals->browser_client.main_context() == context;
++}
++
++void AttachTab(content::WebContents* web_contents) {
++  if (IsExtensionContext(web_contents->GetBrowserContext())) {
++    extensions::SolenTabHelper::CreateForWebContents(web_contents);
++  }
++}
++
++bool IsExtensionURL(const GURL& url) {
++  return url.SchemeIs(extensions::kExtensionScheme);
++}
++
++void WebContentsCreated(content::WebContents* web_contents) {
++  if (IsExtensionContext(web_contents->GetBrowserContext())) {
++    extensions::SolenExtensionWebContentsObserver::CreateForWebContents(
++        web_contents);
++  }
++}
++
++void SiteInstanceGotProcessAndSite(content::SiteInstance* site_instance) {
++  content::BrowserContext* context = site_instance->GetBrowserContext();
++  if (!IsExtensionContext(context)) {
++    return;
++  }
++  const content::SecurityPrincipal& principal =
++      site_instance->GetSecurityPrincipal();
++  if (!principal.SchemeIs(extensions::kExtensionScheme) ||
++      principal.IsSandboxed()) {
++    return;
++  }
++  const extensions::Extension* extension =
++      extensions::ExtensionRegistry::Get(context)
++          ->enabled_extensions()
++          .GetByID(extensions::ExtensionId(principal.GetHost()));
++  if (extension) {
++    extensions::ProcessMap::Get(context)->Insert(
++        extension->id(), site_instance->GetProcess()->GetID());
++  }
++}
++
++void ExposeInterfacesToRenderer(
++    blink::AssociatedInterfaceRegistry* associated_registry,
++    content::RenderProcessHost* host) {
++  if (!IsExtensionContext(host->GetBrowserContext())) {
++    return;
++  }
++  const content::ChildProcessId id = host->GetID();
++  associated_registry->AddInterface<extensions::mojom::RendererHost>(
++      base::BindRepeating(&extensions::RendererStartupHelper::BindForRenderer,
++                          id));
++  associated_registry->AddInterface<extensions::mojom::WebRequestHost>(
++      base::BindRepeating(&extensions::WebRequestEventRouter::BindForRenderer,
++                          id));
++}
++
++void RegisterFrameBinders(
++    content::RenderFrameHost* frame,
++    mojo::BinderMapWithContext<content::RenderFrameHost*>* map) {
++  content::BrowserContext* context = frame->GetBrowserContext();
++  if (!IsExtensionContext(context)) {
++    return;
++  }
++  const content::SecurityPrincipal& principal =
++      frame->GetSiteInstance()->GetSecurityPrincipal();
++  if (!principal.SchemeIs(extensions::kExtensionScheme)) {
++    return;
++  }
++  const extensions::Extension* extension =
++      extensions::ExtensionRegistry::Get(context)
++          ->enabled_extensions()
++          .GetByID(extensions::ExtensionId(principal.GetHost()));
++  if (extension) {
++    extensions::ExtensionsBrowserClient::Get()
++        ->RegisterBrowserInterfaceBindersForFrame(map, frame, extension);
++  }
++}
++
++void RegisterAssociatedFrameBinders(
++    content::RenderFrameHost& frame,
++    blink::AssociatedInterfaceRegistry& associated_registry) {
++  if (!IsExtensionContext(frame.GetBrowserContext())) {
++    return;
++  }
++  const content::ChildProcessId id = frame.GetProcess()->GetID();
++  associated_registry.AddInterface<extensions::mojom::EventRouter>(
++      base::BindRepeating(&extensions::EventRouter::BindForRenderer, id));
++  associated_registry.AddInterface<extensions::mojom::RendererHost>(
++      base::BindRepeating(&extensions::RendererStartupHelper::BindForRenderer,
++                          id));
++  associated_registry.AddInterface<extensions::mojom::LocalFrameHost>(
++      base::BindRepeating(
++          [](content::RenderFrameHost* frame,
++             mojo::PendingAssociatedReceiver<extensions::mojom::LocalFrameHost>
++                 receiver) {
++            extensions::ExtensionWebContentsObserver::BindLocalFrameHost(
++                std::move(receiver), frame);
++          },
++          &frame));
++}
++
++void RegisterAssociatedServiceWorkerBinders(
++    const content::ServiceWorkerVersionBaseInfo& info,
++    blink::AssociatedInterfaceRegistry& associated_registry) {
++  const content::ChildProcessId id = info.process_id;
++  content::RenderProcessHost* host = content::RenderProcessHost::FromID(id);
++  if (!host || !IsExtensionContext(host->GetBrowserContext())) {
++    return;
++  }
++  associated_registry.AddInterface<extensions::mojom::RendererHost>(
++      base::BindRepeating(&extensions::RendererStartupHelper::BindForRenderer,
++                          id));
++  associated_registry.AddInterface<extensions::mojom::ServiceWorkerHost>(
++      base::BindRepeating(&extensions::ServiceWorkerHost::BindReceiver, id));
++  associated_registry.AddInterface<extensions::mojom::WebRequestHost>(
++      base::BindRepeating(&extensions::WebRequestEventRouter::BindForRenderer,
++                          id));
++  associated_registry.AddInterface<extensions::mojom::EventRouter>(
++      base::BindRepeating(&extensions::EventRouter::BindForRenderer, id));
++}
++
++void CreateThrottlesForNavigation(
++    content::NavigationThrottleRegistry& registry) {
++  if (IsExtensionContext(registry.GetNavigationHandle()
++                             .GetWebContents()
++                             ->GetBrowserContext())) {
++    registry.AddThrottle(
++        std::make_unique<extensions::ExtensionNavigationThrottle>(registry));
++  }
++}
++
++mojo::PendingRemote<network::mojom::URLLoaderFactory>
++CreateNavigationURLLoaderFactory(const std::string& scheme,
++                                 content::FrameTreeNodeId frame_tree_node_id) {
++  content::WebContents* web_contents =
++      content::WebContents::FromFrameTreeNodeId(frame_tree_node_id);
++  if (scheme != extensions::kExtensionScheme || !web_contents ||
++      !IsExtensionContext(web_contents->GetBrowserContext())) {
++    return {};
++  }
++  return extensions::CreateExtensionNavigationURLLoaderFactory(
++      web_contents->GetBrowserContext(), /*is_web_view_request=*/false);
++}
++
++void RegisterWorkerMainResourceFactories(
++    content::BrowserContext* context,
++    const std::optional<url::Origin>& request_initiator,
++    content::ContentBrowserClient::NonNetworkURLLoaderFactoryMap* factories) {
++  if (IsExtensionContext(context)) {
++    factories->emplace(
++        extensions::kExtensionScheme,
++        extensions::CreateExtensionWorkerMainResourceURLLoaderFactory(
++            context, request_initiator));
++  }
++}
++
++void RegisterServiceWorkerUpdateFactories(
++    content::BrowserContext* context,
++    content::ContentBrowserClient::NonNetworkURLLoaderFactoryMap* factories) {
++  if (IsExtensionContext(context)) {
++    factories->emplace(
++        extensions::kExtensionScheme,
++        extensions::CreateExtensionServiceWorkerScriptURLLoaderFactory(
++            context));
++  }
++}
++
++void RegisterSubresourceFactories(
++    int render_process_id,
++    int render_frame_id,
++    content::ContentBrowserClient::NonNetworkURLLoaderFactoryMap* factories) {
++  const auto id = content::ChildProcessId::FromUnsafeValue(render_process_id);
++  content::RenderProcessHost* host = content::RenderProcessHost::FromID(id);
++  if (host && IsExtensionContext(host->GetBrowserContext())) {
++    factories->emplace(
++        extensions::kExtensionScheme,
++        extensions::CreateExtensionURLLoaderFactory(id, render_frame_id));
++  }
++}
++
++void OverrideURLLoaderFactoryParams(
++    content::BrowserContext* context,
++    const url::Origin& origin,
++    bool is_for_isolated_world,
++    bool is_for_service_worker,
++    network::mojom::URLLoaderFactoryParams* factory_params) {
++  if (IsExtensionContext(context)) {
++    extensions::URLLoaderFactoryManager::OverrideURLLoaderFactoryParams(
++        context, origin, is_for_isolated_world, is_for_service_worker,
++        factory_params);
++  }
++}
++
++void WillCreateURLLoaderFactory(
++    content::BrowserContext* context,
++    content::RenderFrameHost* frame,
++    int render_process_id,
++    content::ContentBrowserClient::URLLoaderFactoryType type,
++    const url::Origin& request_initiator,
++    std::optional<int64_t> navigation_id,
++    ukm::SourceIdObj ukm_source_id,
++    network::URLLoaderFactoryBuilder& factory_builder,
++    mojo::PendingRemote<network::mojom::TrustedURLLoaderHeaderClient>*
++        header_client,
++    bool* bypass_redirect_checks,
++    scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner) {
++  if (!IsExtensionContext(context)) {
++    return;
++  }
++  // Null while the context is going away.
++  extensions::WebRequestAPI* web_request = WebRequestFor(context);
++  if (!web_request) {
++    return;
++  }
++  const bool use_proxy = web_request->MaybeProxyURLLoaderFactory(
++      context, frame, render_process_id, type, navigation_id, ukm_source_id,
++      factory_builder, header_client,
++      std::move(navigation_response_task_runner), request_initiator);
++  if (bypass_redirect_checks) {
++    *bypass_redirect_checks = use_proxy;
++  }
++}
++
++bool WillInterceptWebSocket(content::RenderFrameHost* frame,
++                            content::BrowserContext* context) {
++  if (!frame || !IsExtensionContext(frame->GetBrowserContext())) {
++    return false;
++  }
++  extensions::WebRequestAPI* web_request =
++      WebRequestFor(frame->GetBrowserContext());
++  return web_request && web_request->MayHaveProxiesForFrame(frame);
++}
++
++void CreateWebSocket(
++    content::RenderFrameHost* frame,
++    content::ContentBrowserClient::WebSocketFactory factory,
++    const GURL& url,
++    const net::SiteForCookies& site_for_cookies,
++    const std::optional<std::string>& user_agent,
++    mojo::PendingRemote<network::mojom::WebSocketHandshakeClient>
++        handshake_client,
++    mojo::PendingRemote<network::mojom::TrustedHeaderClient> header_client) {
++  WebRequestFor(frame->GetBrowserContext())
++      ->ProxyWebSocket(frame, std::move(factory), url, site_for_cookies,
++                       user_agent, std::move(handshake_client),
++                       std::move(header_client));
++}
++
++}  // namespace solen
+diff --git a/solen/extensions/solen_extensions.h b/solen/extensions/solen_extensions.h
+new file mode 100644
+index 0000000000..7660c9f663
+--- /dev/null
++++ b/solen/extensions/solen_extensions.h
+@@ -0,0 +1,118 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef SOLEN_EXTENSIONS_SOLEN_EXTENSIONS_H_
++#define SOLEN_EXTENSIONS_SOLEN_EXTENSIONS_H_
++
++#include <optional>
++#include <string>
++
++#include "content/public/browser/content_browser_client.h"
++#include "mojo/public/cpp/bindings/binder_map.h"
++#include "mojo/public/cpp/bindings/pending_remote.h"
++
++namespace blink {
++class AssociatedInterfaceRegistry;
++}
++
++namespace content {
++class BrowserContext;
++class NavigationThrottleRegistry;
++class RenderFrameHost;
++class RenderProcessHost;
++class SiteInstance;
++class WebContents;
++}  // namespace content
++
++// What the browser side of content_shell calls. Call these only if
++// ExtensionsEnabled(). The functions that take part of a browser context do
++// nothing for any context but the main one.
++namespace solen {
++
++// Start and end of the browser, in this order.
++void ExtensionsPreEarlyInitialization();
++void ExtensionsPreCreateThreads();
++// Before any browser context exists.
++void ExtensionsPreCreateContexts();
++// `context` must not have its keyed services yet; this creates them. Then the
++// extensions load in the background. `languages` is the list of the user's
++// languages, best first: "tr-TR,tr,en".
++void ExtensionsStart(content::BrowserContext* context,
++                     const std::string& languages);
++// Right before and right after the browser contexts go away.
++void ExtensionsPreDestroyContexts();
++void ExtensionsPostDestroyContexts();
++
++// `context` can be null.
++bool IsExtensionContext(content::BrowserContext* context);
++
++// Makes `web_contents` a tab in the eyes of extensions.
++void AttachTab(content::WebContents* web_contents);
++
++// ContentBrowserClient:
++bool IsExtensionURL(const GURL& url);
++void WebContentsCreated(content::WebContents* web_contents);
++void SiteInstanceGotProcessAndSite(content::SiteInstance* site_instance);
++void ExposeInterfacesToRenderer(
++    blink::AssociatedInterfaceRegistry* associated_registry,
++    content::RenderProcessHost* host);
++void RegisterFrameBinders(
++    content::RenderFrameHost* frame,
++    mojo::BinderMapWithContext<content::RenderFrameHost*>* map);
++void RegisterAssociatedFrameBinders(
++    content::RenderFrameHost& frame,
++    blink::AssociatedInterfaceRegistry& associated_registry);
++void RegisterAssociatedServiceWorkerBinders(
++    const content::ServiceWorkerVersionBaseInfo& info,
++    blink::AssociatedInterfaceRegistry& associated_registry);
++void CreateThrottlesForNavigation(
++    content::NavigationThrottleRegistry& registry);
++mojo::PendingRemote<network::mojom::URLLoaderFactory>
++CreateNavigationURLLoaderFactory(const std::string& scheme,
++                                 content::FrameTreeNodeId frame_tree_node_id);
++void RegisterWorkerMainResourceFactories(
++    content::BrowserContext* context,
++    const std::optional<url::Origin>& request_initiator,
++    content::ContentBrowserClient::NonNetworkURLLoaderFactoryMap* factories);
++void RegisterServiceWorkerUpdateFactories(
++    content::BrowserContext* context,
++    content::ContentBrowserClient::NonNetworkURLLoaderFactoryMap* factories);
++void RegisterSubresourceFactories(
++    int render_process_id,
++    int render_frame_id,
++    content::ContentBrowserClient::NonNetworkURLLoaderFactoryMap* factories);
++void OverrideURLLoaderFactoryParams(
++    content::BrowserContext* context,
++    const url::Origin& origin,
++    bool is_for_isolated_world,
++    bool is_for_service_worker,
++    network::mojom::URLLoaderFactoryParams* factory_params);
++void WillCreateURLLoaderFactory(
++    content::BrowserContext* context,
++    content::RenderFrameHost* frame,
++    int render_process_id,
++    content::ContentBrowserClient::URLLoaderFactoryType type,
++    const url::Origin& request_initiator,
++    std::optional<int64_t> navigation_id,
++    ukm::SourceIdObj ukm_source_id,
++    network::URLLoaderFactoryBuilder& factory_builder,
++    mojo::PendingRemote<network::mojom::TrustedURLLoaderHeaderClient>*
++        header_client,
++    bool* bypass_redirect_checks,
++    scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner);
++bool WillInterceptWebSocket(content::RenderFrameHost* frame,
++                            content::BrowserContext* context);
++void CreateWebSocket(
++    content::RenderFrameHost* frame,
++    content::ContentBrowserClient::WebSocketFactory factory,
++    const GURL& url,
++    const net::SiteForCookies& site_for_cookies,
++    const std::optional<std::string>& user_agent,
++    mojo::PendingRemote<network::mojom::WebSocketHandshakeClient>
++        handshake_client,
++    mojo::PendingRemote<network::mojom::TrustedHeaderClient> header_client);
++
++}  // namespace solen
++
++#endif  // SOLEN_EXTENSIONS_SOLEN_EXTENSIONS_H_
+diff --git a/solen/extensions/solen_extensions_browser_client.cc b/solen/extensions/solen_extensions_browser_client.cc
+new file mode 100644
+index 0000000000..78079408f2
+--- /dev/null
++++ b/solen/extensions/solen_extensions_browser_client.cc
+@@ -0,0 +1,350 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "solen/extensions/solen_extensions_browser_client.h"
++
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/notreached.h"
++#include "base/version.h"
++#include "components/sessions/content/session_tab_helper.h"
++#include "components/version_info/channel.h"
++#include "components/version_info/version_info.h"
++#include "content/public/browser/browser_context.h"
++#include "content/public/browser/browser_task_traits.h"
++#include "content/public/browser/browser_thread.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "extensions/browser/api/core_extensions_browser_api_provider.h"
++#include "extensions/browser/event_router.h"
++#include "extensions/browser/extension_registry.h"
++#include "extensions/browser/extensions_browser_interface_binders.h"
++#include "extensions/browser/url_request_util.h"
++#include "extensions/common/extension.h"
++#include "extensions/common/features/feature_channel.h"
++#include "net/http/http_response_headers.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/mojom/url_loader.mojom.h"
++#include "services/network/public/mojom/url_loader_factory.mojom.h"
++#include "solen/extensions/solen_extension_system.h"
++#include "solen/extensions/solen_tab_helper.h"
++
++namespace extensions {
++
++SolenExtensionsBrowserClient::SolenExtensionsBrowserClient() {
++  SetCurrentChannel(version_info::Channel::STABLE);
++  AddAPIProvider(std::make_unique<CoreExtensionsBrowserAPIProvider>());
++}
++
++SolenExtensionsBrowserClient::~SolenExtensionsBrowserClient() = default;
++
++void SolenExtensionsBrowserClient::Init() {}
++
++bool SolenExtensionsBrowserClient::IsShuttingDown() {
++  return shutting_down_;
++}
++
++bool SolenExtensionsBrowserClient::AreExtensionsDisabled(
++    const base::CommandLine& command_line,
++    content::BrowserContext* context) {
++  return false;
++}
++
++bool SolenExtensionsBrowserClient::IsValidContext(void* context) {
++  return context && context == main_context_.get();
++}
++
++bool SolenExtensionsBrowserClient::IsSameContext(
++    content::BrowserContext* first,
++    content::BrowserContext* second) {
++  return first == second;
++}
++
++bool SolenExtensionsBrowserClient::HasOffTheRecordContext(
++    content::BrowserContext* context) {
++  return false;
++}
++
++content::BrowserContext* SolenExtensionsBrowserClient::GetOffTheRecordContext(
++    content::BrowserContext* context) {
++  return nullptr;
++}
++
++content::BrowserContext* SolenExtensionsBrowserClient::GetOriginalContext(
++    content::BrowserContext* context) {
++  return context->IsOffTheRecord() ? main_context_.get() : context;
++}
++
++content::BrowserContext*
++SolenExtensionsBrowserClient::GetContextRedirectedToOriginal(
++    content::BrowserContext* context) {
++  return GetOriginalContext(context);
++}
++
++content::BrowserContext*
++SolenExtensionsBrowserClient::GetContextRedirectedToOriginalWithoutAshInternals(
++    content::BrowserContext* context) {
++  return GetOriginalContext(context);
++}
++
++content::BrowserContext* SolenExtensionsBrowserClient::GetContextOwnInstance(
++    content::BrowserContext* context) {
++  return context->IsOffTheRecord() ? nullptr : context;
++}
++
++content::BrowserContext*
++SolenExtensionsBrowserClient::GetContextForOriginalOnly(
++    content::BrowserContext* context) {
++  return context->IsOffTheRecord() ? nullptr : context;
++}
++
++bool SolenExtensionsBrowserClient::AreExtensionsDisabledForContext(
++    content::BrowserContext* context) {
++  return context->IsOffTheRecord();
++}
++
++bool SolenExtensionsBrowserClient::IsGuestSession(
++    content::BrowserContext* context) const {
++  return false;
++}
++
++bool SolenExtensionsBrowserClient::IsExtensionIncognitoEnabled(
++    const ExtensionId& extension_id,
++    content::BrowserContext* context) const {
++  return false;
++}
++
++bool SolenExtensionsBrowserClient::IsExtensionIncognitoEnabled(
++    const Extension* extension,
++    content::BrowserContext* context) const {
++  return false;
++}
++
++bool SolenExtensionsBrowserClient::CanExtensionCrossIncognito(
++    const Extension* extension,
++    content::BrowserContext* context) const {
++  return false;
++}
++
++BrowserContextLifetimeTracker*
++SolenExtensionsBrowserClient::GetBrowserContextLifetimeTracker() {
++  return nullptr;
++}
++
++base::FilePath SolenExtensionsBrowserClient::GetBundleResourcePath(
++    const network::ResourceRequest& request,
++    const base::FilePath& extension_resources_path,
++    int* resource_id) const {
++  *resource_id = 0;
++  return base::FilePath();
++}
++
++void SolenExtensionsBrowserClient::LoadResourceFromResourceBundle(
++    const network::ResourceRequest& request,
++    mojo::PendingReceiver<network::mojom::URLLoader> loader,
++    const base::FilePath& resource_relative_path,
++    int resource_id,
++    scoped_refptr<net::HttpResponseHeaders> headers,
++    mojo::PendingRemote<network::mojom::URLLoaderClient> client,
++    content::BrowserContext* browser_context) {
++  // GetBundleResourcePath() never names a resource.
++  NOTREACHED();
++}
++
++bool SolenExtensionsBrowserClient::AllowCrossRendererResourceLoad(
++    const network::ResourceRequest& request,
++    network::mojom::RequestDestination destination,
++    ui::PageTransition page_transition,
++    content::ChildProcessId child_id,
++    bool is_incognito,
++    const Extension* extension,
++    const ExtensionSet& extensions,
++    const ProcessMap& process_map,
++    const GURL& upstream_url) {
++  bool allowed = false;
++  return url_request_util::AllowCrossRendererResourceLoad(
++             request, destination, page_transition, child_id, is_incognito,
++             extension, extensions, process_map, upstream_url, &allowed) &&
++         allowed;
++}
++
++void SolenExtensionsBrowserClient::GetEarlyExtensionPrefsObservers(
++    content::BrowserContext* context,
++    std::vector<EarlyExtensionPrefsObserver*>* observers) const {}
++
++ProcessManagerDelegate*
++SolenExtensionsBrowserClient::GetProcessManagerDelegate() const {
++  return nullptr;
++}
++
++mojo::PendingRemote<network::mojom::URLLoaderFactory>
++SolenExtensionsBrowserClient::GetControlledFrameEmbedderURLLoader(
++    const url::Origin& app_origin,
++    content::FrameTreeNodeId frame_tree_node_id,
++    content::BrowserContext* browser_context) {
++  return mojo::PendingRemote<network::mojom::URLLoaderFactory>();
++}
++
++std::unique_ptr<ExtensionHostDelegate>
++SolenExtensionsBrowserClient::CreateExtensionHostDelegate() {
++  return std::make_unique<SolenExtensionHostDelegate>();
++}
++
++bool SolenExtensionsBrowserClient::DidVersionUpdate(
++    content::BrowserContext* context) {
++  return false;
++}
++
++void SolenExtensionsBrowserClient::PermitExternalProtocolHandler() {}
++
++bool SolenExtensionsBrowserClient::IsInDemoMode() {
++  return false;
++}
++
++bool SolenExtensionsBrowserClient::IsScreensaverInDemoMode(
++    const std::string& app_id) {
++  return false;
++}
++
++bool SolenExtensionsBrowserClient::IsRunningInForcedAppMode() {
++  return false;
++}
++
++bool SolenExtensionsBrowserClient::IsAppModeForcedForApp(
++    const ExtensionId& id) {
++  return false;
++}
++
++bool SolenExtensionsBrowserClient::IsLoggedInAsPublicAccount() {
++  return false;
++}
++
++ExtensionSystemProvider*
++SolenExtensionsBrowserClient::GetExtensionSystemFactory() {
++  return SolenExtensionSystemFactory::GetInstance();
++}
++
++void SolenExtensionsBrowserClient::RegisterBrowserInterfaceBindersForFrame(
++    mojo::BinderMapWithContext<content::RenderFrameHost*>* binder_map,
++    content::RenderFrameHost* render_frame_host,
++    const Extension* extension) const {
++  PopulateExtensionFrameBinders(binder_map, render_frame_host, extension);
++}
++
++std::unique_ptr<RuntimeAPIDelegate>
++SolenExtensionsBrowserClient::CreateRuntimeAPIDelegate(
++    content::BrowserContext* context) const {
++  return std::make_unique<SolenRuntimeAPIDelegate>(context);
++}
++
++const ComponentExtensionResourceManager*
++SolenExtensionsBrowserClient::GetComponentExtensionResourceManager() {
++  return nullptr;
++}
++
++void SolenExtensionsBrowserClient::BroadcastEventToRenderers(
++    events::HistogramValue histogram_value,
++    const std::string& event_name,
++    scoped_refptr<const EventArgs> args,
++    bool dispatch_to_off_the_record_profiles) {
++  if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI)) {
++    content::GetUIThreadTaskRunner({})->PostTask(
++        FROM_HERE,
++        base::BindOnce(
++            &SolenExtensionsBrowserClient::BroadcastEventToRenderers,
++            base::Unretained(this), histogram_value, event_name,
++            std::move(args), dispatch_to_off_the_record_profiles));
++    return;
++  }
++  if (main_context_ && !shutting_down_) {
++    EventRouter::Get(main_context_)
++        ->BroadcastEvent(std::make_unique<Event>(histogram_value, event_name,
++                                                 std::move(args)));
++  }
++}
++
++ExtensionCache* SolenExtensionsBrowserClient::GetExtensionCache() {
++  return &extension_cache_;
++}
++
++bool SolenExtensionsBrowserClient::IsBackgroundUpdateAllowed() {
++  return false;
++}
++
++bool SolenExtensionsBrowserClient::IsMinBrowserVersionSupported(
++    const std::string& min_version) {
++  const base::Version required(min_version);
++  return !required.IsValid() || version_info::GetVersion() >= required;
++}
++
++void SolenExtensionsBrowserClient::CreateExtensionWebContentsObserver(
++    content::WebContents* web_contents) {
++  SolenExtensionWebContentsObserver::CreateForWebContents(web_contents);
++}
++
++ExtensionWebContentsObserver*
++SolenExtensionsBrowserClient::GetExtensionWebContentsObserver(
++    content::WebContents* web_contents) {
++  return SolenExtensionWebContentsObserver::FromWebContents(web_contents);
++}
++
++void SolenExtensionsBrowserClient::GetTabAndWindowIdForWebContents(
++    content::WebContents* web_contents,
++    int* tab_id,
++    int* window_id) {
++  const sessions::SessionTabHelper* helper =
++      sessions::SessionTabHelper::FromWebContents(web_contents);
++  *tab_id = helper ? helper->session_id().id() : -1;
++  *window_id = helper ? helper->window_id().id() : -1;
++}
++
++KioskDelegate* SolenExtensionsBrowserClient::GetKioskDelegate() {
++  return &kiosk_delegate_;
++}
++
++SafeBrowsingDelegate* SolenExtensionsBrowserClient::GetSafeBrowsingDelegate() {
++  return &safe_browsing_delegate_;
++}
++
++std::string SolenExtensionsBrowserClient::GetApplicationLocale() {
++  return locale_;
++}
++
++bool SolenExtensionsBrowserClient::IsExtensionEnabled(
++    const ExtensionId& extension_id,
++    content::BrowserContext* context) const {
++  return !context->IsOffTheRecord() &&
++         ExtensionRegistry::Get(context)->enabled_extensions().Contains(
++             extension_id);
++}
++
++bool SolenExtensionsBrowserClient::IsValidTabId(
++    content::BrowserContext* browser_context,
++    int tab_id,
++    bool include_incognito,
++    content::WebContents** web_contents) const {
++  SolenTabHelper* helper = SolenTabHelper::FromTabId(tab_id);
++  if (!helper) {
++    return false;
++  }
++  if (web_contents) {
++    *web_contents = helper->contents();
++  }
++  return true;
++}
++
++ScriptExecutor* SolenExtensionsBrowserClient::GetScriptExecutorForTab(
++    content::WebContents& web_contents) {
++  SolenTabHelper* helper = SolenTabHelper::FromWebContents(&web_contents);
++  return helper ? helper->script_executor() : nullptr;
++}
++
++ExtensionManagementClient*
++SolenExtensionsBrowserClient::GetExtensionManagementClient(
++    content::BrowserContext* context) {
++  return &management_client_;
++}
++
++}  // namespace extensions
+diff --git a/solen/extensions/solen_extensions_browser_client.h b/solen/extensions/solen_extensions_browser_client.h
+new file mode 100644
+index 0000000000..8d159e07b8
+--- /dev/null
++++ b/solen/extensions/solen_extensions_browser_client.h
+@@ -0,0 +1,162 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef SOLEN_EXTENSIONS_SOLEN_EXTENSIONS_BROWSER_CLIENT_H_
++#define SOLEN_EXTENSIONS_SOLEN_EXTENSIONS_BROWSER_CLIENT_H_
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/memory/raw_ptr.h"
++#include "extensions/browser/extensions_browser_client.h"
++#include "extensions/browser/safe_browsing_delegate.h"
++#include "extensions/browser/updater/null_extension_cache.h"
++#include "solen/extensions/solen_extension_delegates.h"
++
++namespace extensions {
++
++// Extensions live in the main browser context only. Everything that belongs to
++// the off-the-record context is out of their reach.
++class SolenExtensionsBrowserClient : public ExtensionsBrowserClient {
++ public:
++  SolenExtensionsBrowserClient();
++  SolenExtensionsBrowserClient(const SolenExtensionsBrowserClient&) = delete;
++  SolenExtensionsBrowserClient& operator=(const SolenExtensionsBrowserClient&) =
++      delete;
++  ~SolenExtensionsBrowserClient() override;
++
++  void set_main_context(content::BrowserContext* context) {
++    main_context_ = context;
++  }
++  content::BrowserContext* main_context() const { return main_context_; }
++  void set_shutting_down() { shutting_down_ = true; }
++  void set_locale(const std::string& locale) { locale_ = locale; }
++
++  // ExtensionsBrowserClient:
++  void Init() override;
++  bool IsShuttingDown() override;
++  bool AreExtensionsDisabled(const base::CommandLine& command_line,
++                             content::BrowserContext* context) override;
++  bool IsValidContext(void* context) override;
++  bool IsSameContext(content::BrowserContext* first,
++                     content::BrowserContext* second) override;
++  bool HasOffTheRecordContext(content::BrowserContext* context) override;
++  content::BrowserContext* GetOffTheRecordContext(
++      content::BrowserContext* context) override;
++  content::BrowserContext* GetOriginalContext(
++      content::BrowserContext* context) override;
++  content::BrowserContext* GetContextRedirectedToOriginal(
++      content::BrowserContext* context) override;
++  content::BrowserContext* GetContextRedirectedToOriginalWithoutAshInternals(
++      content::BrowserContext* context) override;
++  content::BrowserContext* GetContextOwnInstance(
++      content::BrowserContext* context) override;
++  content::BrowserContext* GetContextForOriginalOnly(
++      content::BrowserContext* context) override;
++  bool AreExtensionsDisabledForContext(
++      content::BrowserContext* context) override;
++  bool IsGuestSession(content::BrowserContext* context) const override;
++  bool IsExtensionIncognitoEnabled(
++      const ExtensionId& extension_id,
++      content::BrowserContext* context) const override;
++  bool IsExtensionIncognitoEnabled(
++      const Extension* extension,
++      content::BrowserContext* context) const override;
++  bool CanExtensionCrossIncognito(
++      const Extension* extension,
++      content::BrowserContext* context) const override;
++  BrowserContextLifetimeTracker* GetBrowserContextLifetimeTracker() override;
++  base::FilePath GetBundleResourcePath(
++      const network::ResourceRequest& request,
++      const base::FilePath& extension_resources_path,
++      int* resource_id) const override;
++  void LoadResourceFromResourceBundle(
++      const network::ResourceRequest& request,
++      mojo::PendingReceiver<network::mojom::URLLoader> loader,
++      const base::FilePath& resource_relative_path,
++      int resource_id,
++      scoped_refptr<net::HttpResponseHeaders> headers,
++      mojo::PendingRemote<network::mojom::URLLoaderClient> client,
++      content::BrowserContext* browser_context) override;
++  bool AllowCrossRendererResourceLoad(
++      const network::ResourceRequest& request,
++      network::mojom::RequestDestination destination,
++      ui::PageTransition page_transition,
++      content::ChildProcessId child_id,
++      bool is_incognito,
++      const Extension* extension,
++      const ExtensionSet& extensions,
++      const ProcessMap& process_map,
++      const GURL& upstream_url) override;
++  void GetEarlyExtensionPrefsObservers(
++      content::BrowserContext* context,
++      std::vector<EarlyExtensionPrefsObserver*>* observers) const override;
++  ProcessManagerDelegate* GetProcessManagerDelegate() const override;
++  mojo::PendingRemote<network::mojom::URLLoaderFactory>
++  GetControlledFrameEmbedderURLLoader(
++      const url::Origin& app_origin,
++      content::FrameTreeNodeId frame_tree_node_id,
++      content::BrowserContext* browser_context) override;
++  std::unique_ptr<ExtensionHostDelegate> CreateExtensionHostDelegate() override;
++  bool DidVersionUpdate(content::BrowserContext* context) override;
++  void PermitExternalProtocolHandler() override;
++  bool IsInDemoMode() override;
++  bool IsScreensaverInDemoMode(const std::string& app_id) override;
++  bool IsRunningInForcedAppMode() override;
++  bool IsAppModeForcedForApp(const ExtensionId& id) override;
++  bool IsLoggedInAsPublicAccount() override;
++  ExtensionSystemProvider* GetExtensionSystemFactory() override;
++  void RegisterBrowserInterfaceBindersForFrame(
++      mojo::BinderMapWithContext<content::RenderFrameHost*>* binder_map,
++      content::RenderFrameHost* render_frame_host,
++      const Extension* extension) const override;
++  std::unique_ptr<RuntimeAPIDelegate> CreateRuntimeAPIDelegate(
++      content::BrowserContext* context) const override;
++  const ComponentExtensionResourceManager*
++  GetComponentExtensionResourceManager() override;
++  void BroadcastEventToRenderers(
++      events::HistogramValue histogram_value,
++      const std::string& event_name,
++      scoped_refptr<const EventArgs> args,
++      bool dispatch_to_off_the_record_profiles) override;
++  ExtensionCache* GetExtensionCache() override;
++  bool IsBackgroundUpdateAllowed() override;
++  bool IsMinBrowserVersionSupported(const std::string& min_version) override;
++  void CreateExtensionWebContentsObserver(
++      content::WebContents* web_contents) override;
++  ExtensionWebContentsObserver* GetExtensionWebContentsObserver(
++      content::WebContents* web_contents) override;
++  void GetTabAndWindowIdForWebContents(content::WebContents* web_contents,
++                                       int* tab_id,
++                                       int* window_id) override;
++  KioskDelegate* GetKioskDelegate() override;
++  SafeBrowsingDelegate* GetSafeBrowsingDelegate() override;
++  std::string GetApplicationLocale() override;
++  bool IsExtensionEnabled(const ExtensionId& extension_id,
++                          content::BrowserContext* context) const override;
++  bool IsValidTabId(content::BrowserContext* browser_context,
++                    int tab_id,
++                    bool include_incognito,
++                    content::WebContents** web_contents) const override;
++  ScriptExecutor* GetScriptExecutorForTab(
++      content::WebContents& web_contents) override;
++  ExtensionManagementClient* GetExtensionManagementClient(
++      content::BrowserContext* context) override;
++
++ private:
++  raw_ptr<content::BrowserContext> main_context_ = nullptr;
++  bool shutting_down_ = false;
++  std::string locale_ = "en-US";
++
++  SolenExtensionsAPIClient api_client_;
++  SolenExtensionManagementClient management_client_;
++  SolenKioskDelegate kiosk_delegate_;
++  NullExtensionCache extension_cache_;
++  SafeBrowsingDelegate safe_browsing_delegate_;
++};
++
++}  // namespace extensions
++
++#endif  // SOLEN_EXTENSIONS_SOLEN_EXTENSIONS_BROWSER_CLIENT_H_
+diff --git a/solen/extensions/solen_extensions_client.cc b/solen/extensions/solen_extensions_client.cc
+new file mode 100644
+index 0000000000..a29d34dde0
+--- /dev/null
++++ b/solen/extensions/solen_extensions_client.cc
+@@ -0,0 +1,117 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "solen/extensions/solen_extensions_client.h"
++
++#include <memory>
++
++#include "base/no_destructor.h"
++#include "extensions/common/core_extensions_api_provider.h"
++#include "extensions/common/extension_urls.h"
++#include "extensions/common/permissions/permission_message_provider.h"
++#include "extensions/common/permissions/permission_set.h"
++#include "extensions/common/url_pattern.h"
++#include "extensions/common/url_pattern_set.h"
++
++namespace extensions {
++
++namespace {
++
++// Describes no permission. chrome.permissions.request() therefore succeeds
++// without a question until Solen has a permission prompt.
++class SolenPermissionMessageProvider : public PermissionMessageProvider {
++ public:
++  SolenPermissionMessageProvider() = default;
++  ~SolenPermissionMessageProvider() override = default;
++
++  PermissionMessages GetPermissionMessages(
++      const PermissionIDSet& permissions) const override {
++    return PermissionMessages();
++  }
++  bool IsPrivilegeIncrease(const PermissionSet& granted_permissions,
++                           const PermissionSet& requested_permissions,
++                           Manifest::Type extension_type) const override {
++    return false;
++  }
++  PermissionIDSet GetAllPermissionIDs(
++      const PermissionSet& permissions,
++      Manifest::Type extension_type) const override {
++    return PermissionIDSet();
++  }
++};
++
++}  // namespace
++
++SolenExtensionsClient::SolenExtensionsClient()
++    : webstore_base_url_(extension_urls::kChromeWebstoreBaseURL),
++      new_webstore_base_url_(extension_urls::kNewChromeWebstoreBaseURL),
++      webstore_update_url_(extension_urls::kChromeWebstoreUpdateURL) {
++  AddAPIProvider(std::make_unique<CoreExtensionsAPIProvider>());
++}
++
++SolenExtensionsClient::~SolenExtensionsClient() = default;
++
++void SolenExtensionsClient::Initialize() {}
++
++void SolenExtensionsClient::InitializeWebStoreUrls(
++    base::CommandLine* command_line) {}
++
++const PermissionMessageProvider&
++SolenExtensionsClient::GetPermissionMessageProvider() const {
++  static const base::NoDestructor<SolenPermissionMessageProvider> provider;
++  return *provider;
++}
++
++const std::string SolenExtensionsClient::GetProductName() {
++  return "Solen";
++}
++
++void SolenExtensionsClient::FilterHostPermissions(
++    const URLPatternSet& hosts,
++    URLPatternSet* new_hosts,
++    PermissionIDSet* permissions) const {
++  for (const URLPattern& pattern : hosts) {
++    new_hosts->AddPattern(pattern);
++  }
++}
++
++void SolenExtensionsClient::SetScriptingAllowlist(
++    const ScriptingAllowlist& allowlist) {
++  scripting_allowlist_ = allowlist;
++}
++
++const ExtensionsClient::ScriptingAllowlist&
++SolenExtensionsClient::GetScriptingAllowlist() const {
++  return scripting_allowlist_;
++}
++
++URLPatternSet SolenExtensionsClient::GetPermittedChromeSchemeHosts(
++    const Extension* extension,
++    const APIPermissionSet& api_permissions) const {
++  return URLPatternSet();
++}
++
++bool SolenExtensionsClient::IsScriptableURL(const GURL& url,
++                                            std::string* error) const {
++  return true;
++}
++
++const GURL& SolenExtensionsClient::GetWebstoreBaseURL() const {
++  return webstore_base_url_;
++}
++
++const GURL& SolenExtensionsClient::GetNewWebstoreBaseURL() const {
++  return new_webstore_base_url_;
++}
++
++const GURL& SolenExtensionsClient::GetWebstoreUpdateURL() const {
++  return webstore_update_url_;
++}
++
++bool SolenExtensionsClient::IsBlocklistUpdateURL(const GURL& url) const {
++  // True would hide the request from every extension.
++  return false;
++}
++
++}  // namespace extensions
+diff --git a/solen/extensions/solen_extensions_client.h b/solen/extensions/solen_extensions_client.h
+new file mode 100644
+index 0000000000..0817687d36
+--- /dev/null
++++ b/solen/extensions/solen_extensions_client.h
+@@ -0,0 +1,53 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef SOLEN_EXTENSIONS_SOLEN_EXTENSIONS_CLIENT_H_
++#define SOLEN_EXTENSIONS_SOLEN_EXTENSIONS_CLIENT_H_
++
++#include <string>
++
++#include "extensions/common/extensions_client.h"
++#include "url/gurl.h"
++
++namespace extensions {
++
++// One instance serves the browser and the renderer: they share a process, and
++// ExtensionsClient::Set() accepts only one client.
++class SolenExtensionsClient : public ExtensionsClient {
++ public:
++  SolenExtensionsClient();
++  SolenExtensionsClient(const SolenExtensionsClient&) = delete;
++  SolenExtensionsClient& operator=(const SolenExtensionsClient&) = delete;
++  ~SolenExtensionsClient() override;
++
++  // ExtensionsClient:
++  void Initialize() override;
++  void InitializeWebStoreUrls(base::CommandLine* command_line) override;
++  const PermissionMessageProvider& GetPermissionMessageProvider()
++      const override;
++  const std::string GetProductName() override;
++  void FilterHostPermissions(const URLPatternSet& hosts,
++                             URLPatternSet* new_hosts,
++                             PermissionIDSet* permissions) const override;
++  void SetScriptingAllowlist(const ScriptingAllowlist& allowlist) override;
++  const ScriptingAllowlist& GetScriptingAllowlist() const override;
++  URLPatternSet GetPermittedChromeSchemeHosts(
++      const Extension* extension,
++      const APIPermissionSet& api_permissions) const override;
++  bool IsScriptableURL(const GURL& url, std::string* error) const override;
++  const GURL& GetWebstoreBaseURL() const override;
++  const GURL& GetNewWebstoreBaseURL() const override;
++  const GURL& GetWebstoreUpdateURL() const override;
++  bool IsBlocklistUpdateURL(const GURL& url) const override;
++
++ private:
++  ScriptingAllowlist scripting_allowlist_;
++  const GURL webstore_base_url_;
++  const GURL new_webstore_base_url_;
++  const GURL webstore_update_url_;
++};
++
++}  // namespace extensions
++
++#endif  // SOLEN_EXTENSIONS_SOLEN_EXTENSIONS_CLIENT_H_
+diff --git a/solen/extensions/solen_extensions_renderer.cc b/solen/extensions/solen_extensions_renderer.cc
+new file mode 100644
+index 0000000000..1d69d83a5e
+--- /dev/null
++++ b/solen/extensions/solen_extensions_renderer.cc
+@@ -0,0 +1,77 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "solen/extensions/solen_extensions_renderer.h"
++
++#include <memory>
++
++#include "base/command_line.h"
++#include "base/no_destructor.h"
++#include "content/public/common/content_switches.h"
++#include "content/public/common/isolated_world_ids.h"
++#include "content/public/renderer/render_frame.h"
++#include "extensions/common/constants.h"
++#include "extensions/common/extensions_client.h"
++#include "extensions/renderer/api/core_extensions_renderer_api_provider.h"
++#include "extensions/renderer/dispatcher.h"
++#include "extensions/renderer/extension_frame_helper.h"
++#include "extensions/renderer/extensions_renderer_client.h"
++#include "solen/extensions/solen_extensions_client.h"
++#include "third_party/blink/public/platform/web_string.h"
++#include "third_party/blink/public/web/web_security_policy.h"
++
++namespace solen {
++
++namespace {
++
++class SolenExtensionsRendererClient
++    : public extensions::ExtensionsRendererClient {
++ public:
++  SolenExtensionsRendererClient() = default;
++  ~SolenExtensionsRendererClient() override = default;
++
++  // extensions::ExtensionsRendererClient:
++  bool IsIncognitoProcess() const override { return false; }
++  int GetLowestIsolatedWorldId() const override {
++    return content::ISOLATED_WORLD_ID_MAX + 1;
++  }
++};
++
++}  // namespace
++
++void ExtensionsRenderThreadStarted() {
++  static bool started = false;
++  if (started) {
++    return;
++  }
++  started = true;
++
++  // In a single process the browser has set the client already.
++  if (!base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kSingleProcess)) {
++    static base::NoDestructor<extensions::SolenExtensionsClient> client;
++    extensions::ExtensionsClient::Set(client.get());
++  }
++
++  static base::NoDestructor<SolenExtensionsRendererClient> renderer_client;
++  renderer_client->AddAPIProvider(
++      std::make_unique<extensions::CoreExtensionsRendererAPIProvider>());
++  extensions::ExtensionsRendererClient::Set(renderer_client.get());
++  renderer_client->RenderThreadStarted();
++  blink::WebSecurityPolicy::RegisterURLSchemeAsExtension(
++      blink::WebString::FromAscii(extensions::kExtensionScheme));
++}
++
++void ExtensionsRenderFrameCreated(content::RenderFrame* render_frame) {
++  extensions::Dispatcher* dispatcher = ExtensionsDispatcher();
++  // Deletes itself with the frame.
++  new extensions::ExtensionFrameHelper(render_frame, dispatcher);
++  dispatcher->OnRenderFrameCreated(render_frame);
++}
++
++extensions::Dispatcher* ExtensionsDispatcher() {
++  return extensions::ExtensionsRendererClient::Get()->dispatcher();
++}
++
++}  // namespace solen
+diff --git a/solen/extensions/solen_extensions_renderer.h b/solen/extensions/solen_extensions_renderer.h
+new file mode 100644
+index 0000000000..55fc101b07
+--- /dev/null
++++ b/solen/extensions/solen_extensions_renderer.h
+@@ -0,0 +1,26 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef SOLEN_EXTENSIONS_SOLEN_EXTENSIONS_RENDERER_H_
++#define SOLEN_EXTENSIONS_SOLEN_EXTENSIONS_RENDERER_H_
++
++namespace content {
++class RenderFrame;
++}
++
++namespace extensions {
++class Dispatcher;
++}
++
++// What the renderer side of content_shell calls. Call these only if
++// ExtensionsEnabled(). Everything else goes to ExtensionsRendererClient.
++namespace solen {
++
++void ExtensionsRenderThreadStarted();
++void ExtensionsRenderFrameCreated(content::RenderFrame* render_frame);
++extensions::Dispatcher* ExtensionsDispatcher();
++
++}  // namespace solen
++
++#endif  // SOLEN_EXTENSIONS_SOLEN_EXTENSIONS_RENDERER_H_
+diff --git a/solen/extensions/solen_tab_helper.cc b/solen/extensions/solen_tab_helper.cc
+new file mode 100644
+index 0000000000..5f8a02977a
+--- /dev/null
++++ b/solen/extensions/solen_tab_helper.cc
+@@ -0,0 +1,110 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "solen/extensions/solen_tab_helper.h"
++
++#include <map>
++
++#include "base/functional/bind.h"
++#include "base/memory/raw_ptr.h"
++#include "base/no_destructor.h"
++#include "components/sessions/content/session_tab_helper.h"
++#include "components/sessions/core/session_id.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "extensions/common/mojom/frame.mojom.h"
++
++namespace extensions {
++
++namespace {
++
++std::map<int, raw_ptr<SolenTabHelper>>& Tabs() {
++  static base::NoDestructor<std::map<int, raw_ptr<SolenTabHelper>>> tabs;
++  return *tabs;
++}
++
++sessions::SessionTabHelperDelegate* NoSessionDelegate(content::WebContents*) {
++  return nullptr;
++}
++
++}  // namespace
++
++SolenExtensionWebContentsObserver::SolenExtensionWebContentsObserver(
++    content::WebContents* web_contents)
++    : ExtensionWebContentsObserver(web_contents),
++      content::WebContentsUserData<SolenExtensionWebContentsObserver>(
++          *web_contents) {}
++
++SolenExtensionWebContentsObserver::~SolenExtensionWebContentsObserver() =
++    default;
++
++// static
++void SolenExtensionWebContentsObserver::CreateForWebContents(
++    content::WebContents* web_contents) {
++  content::WebContentsUserData<
++      SolenExtensionWebContentsObserver>::CreateForWebContents(web_contents);
++  FromWebContents(web_contents)->Initialize();
++}
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(SolenExtensionWebContentsObserver);
++
++SolenTabHelper::SolenTabHelper(content::WebContents* web_contents)
++    : content::WebContentsObserver(web_contents),
++      content::WebContentsUserData<SolenTabHelper>(*web_contents),
++      script_executor_(web_contents) {
++  // The whole app is one window.
++  static const SessionID window_id = SessionID::NewUnique();
++
++  SolenExtensionWebContentsObserver::CreateForWebContents(web_contents);
++  sessions::SessionTabHelper::CreateForWebContents(
++      web_contents, base::BindRepeating(&NoSessionDelegate));
++  auto* session = sessions::SessionTabHelper::FromWebContents(web_contents);
++  session->SetWindowID(window_id);
++  SolenExtensionWebContentsObserver::FromWebContents(web_contents)
++      ->ListenToWindowIdChangesFrom(session);
++
++  tab_id_ = session->session_id().id();
++  Tabs()[tab_id_] = this;
++  web_contents->ForEachRenderFrameHost(
++      [this](content::RenderFrameHost* host) { SendTabId(host); });
++}
++
++SolenTabHelper::~SolenTabHelper() {
++  Tabs().erase(tab_id_);
++}
++
++// static
++SolenTabHelper* SolenTabHelper::FromTabId(int tab_id) {
++  auto it = Tabs().find(tab_id);
++  return it == Tabs().end() ? nullptr : it->second.get();
++}
++
++// static
++std::vector<int> SolenTabHelper::GetTabIds() {
++  std::vector<int> ids;
++  for (const auto& [id, helper] : Tabs()) {
++    ids.push_back(id);
++  }
++  return ids;
++}
++
++void SolenTabHelper::RenderFrameCreated(content::RenderFrameHost* host) {
++  SendTabId(host);
++}
++
++void SolenTabHelper::SendTabId(content::RenderFrameHost* host) {
++  if (!host->IsRenderFrameLive()) {
++    return;
++  }
++  mojom::LocalFrame* frame =
++      ExtensionWebContentsObserver::GetForWebContents(web_contents())
++          ->GetLocalFrame(host);
++  if (frame) {
++    frame->SetTabId(tab_id_);
++  }
++}
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(SolenTabHelper);
++
++}  // namespace extensions
+diff --git a/solen/extensions/solen_tab_helper.h b/solen/extensions/solen_tab_helper.h
+new file mode 100644
+index 0000000000..f587d73030
+--- /dev/null
++++ b/solen/extensions/solen_tab_helper.h
+@@ -0,0 +1,71 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef SOLEN_EXTENSIONS_SOLEN_TAB_HELPER_H_
++#define SOLEN_EXTENSIONS_SOLEN_TAB_HELPER_H_
++
++#include "content/public/browser/web_contents_observer.h"
++#include "content/public/browser/web_contents_user_data.h"
++#include "extensions/browser/extension_web_contents_observer.h"
++#include "extensions/browser/script_executor.h"
++
++#include <vector>
++
++namespace extensions {
++
++// Connects any WebContents (tab, background page, offscreen page) to the
++// extension system.
++class SolenExtensionWebContentsObserver
++    : public ExtensionWebContentsObserver,
++      public content::WebContentsUserData<SolenExtensionWebContentsObserver> {
++ public:
++  SolenExtensionWebContentsObserver(const SolenExtensionWebContentsObserver&) =
++      delete;
++  SolenExtensionWebContentsObserver& operator=(
++      const SolenExtensionWebContentsObserver&) = delete;
++  ~SolenExtensionWebContentsObserver() override;
++
++  static void CreateForWebContents(content::WebContents* web_contents);
++
++ private:
++  friend class content::WebContentsUserData<SolenExtensionWebContentsObserver>;
++  explicit SolenExtensionWebContentsObserver(
++      content::WebContents* web_contents);
++
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++// Gives a tab the number that extensions know it by.
++class SolenTabHelper : public content::WebContentsObserver,
++                       public content::WebContentsUserData<SolenTabHelper> {
++ public:
++  SolenTabHelper(const SolenTabHelper&) = delete;
++  SolenTabHelper& operator=(const SolenTabHelper&) = delete;
++  ~SolenTabHelper() override;
++
++  static SolenTabHelper* FromTabId(int tab_id);
++  static std::vector<int> GetTabIds();
++
++  int tab_id() const { return tab_id_; }
++  content::WebContents* contents() { return web_contents(); }
++  ScriptExecutor* script_executor() { return &script_executor_; }
++
++ private:
++  friend class content::WebContentsUserData<SolenTabHelper>;
++  explicit SolenTabHelper(content::WebContents* web_contents);
++
++  // content::WebContentsObserver:
++  void RenderFrameCreated(content::RenderFrameHost* host) override;
++
++  void SendTabId(content::RenderFrameHost* host);
++
++  int tab_id_ = -1;
++  ScriptExecutor script_executor_;
++
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++}  // namespace extensions
++
++#endif  // SOLEN_EXTENSIONS_SOLEN_TAB_HELPER_H_
+diff --git a/components/policy/core/common/policy_merger.cc b/components/policy/core/common/policy_merger.cc
+index 7b22a4d904..869d05da72 100644
+--- a/components/policy/core/common/policy_merger.cc
++++ b/components/policy/core/common/policy_merger.cc
+@@ -23,9 +23,9 @@ namespace {
+ 
+ base::flat_set<std::string> GetAllowedDictionaryPolicies() {
+   return {
+-#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE) && !BUILDFLAG(IS_IOS)
+       key::kExtensionSettings,
+-#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE) && !BUILDFLAG(IS_IOS)
+ #if BUILDFLAG(IS_CHROMEOS)
+       key::kDeviceLoginScreenPowerManagement,
+       key::kKeyPermissions,

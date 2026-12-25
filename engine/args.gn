@@ -16,3 +16,5 @@ v8_enable_sandbox=false
 cppgc_enable_caged_heap=false
 v8_enable_drumbrake=true
 v8_drumbrake_bounds_checks=true
+# Desktop Chrome extensions; the switch --solen-extensions turns them on.
+enable_extensions_core=true

@@ -73,7 +73,7 @@ struct Suggestions: View {
     let open: (String) -> Void
     var body: some View {
         List(pages) { page in
-            Button { open(page.address) } label: { PageRow(page: page) }
+            Button { open(page.address) } label: { PageRow(page: page).frame(height: 38) }
         }
         .listStyle(.plain)
         .background(.background)

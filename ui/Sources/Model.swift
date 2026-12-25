@@ -315,7 +315,8 @@ final class Model: ObservableObject {
         return searchEngine.prefix + (text.addingPercentEncoding(withAllowedCharacters: allowed) ?? text)
     }
 
-    func suggestions(for text: String) -> [Page] {
+    func suggestions(for typed: String) -> [Page] {
+        let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return [] }
         return (bookmarks + history).lazy
             .filter { $0.title.localizedCaseInsensitiveContains(text) || $0.address.localizedCaseInsensitiveContains(text) }

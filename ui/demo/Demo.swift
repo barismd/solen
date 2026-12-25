@@ -70,6 +70,7 @@ final class DemoScene: UIResponder, UIWindowSceneDelegate {
         engine.hasExtensions = ["extensions", "popup", "install"].contains(environment["SCENE"])
         switch environment["SCENE"] ?? "start" {
         case "start": browser.start(withAddress: nil)
+        case "failure": browser.start(withAddress: nil); after(3) { model.load("https://no-such-site.invalid/", in: model.current!) }
         case "private": browser.start(withAddress: nil); model.open("", isPrivate: true)
         case "edit":
             browser.start(withAddress: nil)

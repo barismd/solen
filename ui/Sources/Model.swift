@@ -79,6 +79,9 @@ final class Tab: ObservableObject, Identifiable {
     @Published fileprivate(set) var secure = false
     @Published fileprivate(set) var playing = false
     @Published fileprivate(set) var crashed = false
+    /// Why there is no page, as one of Chromium's network errors, or zero.
+    @Published fileprivate(set) var failure = 0
+    @Published fileprivate(set) var canAcceptCertificate = false
     @Published var picture: UIImage?
     /// Drawn by Apple's engine, see WebKitTab. Private tabs always are: Chromium runs in one process here, where
     /// private and other pages would share their storage.
@@ -142,6 +145,8 @@ final class Tab: ObservableObject, Identifiable {
         set(\.secure, page.secure)
         set(\.playing, page.playing)
         set(\.crashed, page.crashed)
+        set(\.failure, page.failure ?? 0)
+        set(\.canAcceptCertificate, page.canAcceptCertificate ?? false)
     }
 }
 
@@ -457,7 +462,7 @@ final class Model: ObservableObject {
     }
 
     private func record(_ tab: Tab) {
-        guard !tab.address.hasPrefix("solen:") else { return }
+        guard tab.failure == 0, !tab.address.hasPrefix("solen:") else { return }
         if history.first?.address == tab.address {
             history[0].title = tab.name
             save()

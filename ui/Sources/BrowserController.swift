@@ -22,6 +22,7 @@ final class BrowserController: UIViewController {
     let menuButton = UIButton(configuration: .glass())
     private let row = UIStackView()
     private lazy var strip = UIHostingController(rootView: TabStrip(model: model))
+    private var failure: UIHostingController<Failure>?
     private lazy var startPage = UIHostingController(rootView: StartPage(model: model, open: { [weak self] in self?.submit($0) }))
     private lazy var suggestions = UIHostingController(rootView: Suggestions(pages: [], open: { [weak self] in self?.submit($0) }))
     private var findBar: FindBar?
@@ -148,6 +149,7 @@ final class BrowserController: UIViewController {
         row.frame = bar.bounds.insetBy(dx: 12, dy: 6)
         shownPage?.frame = pageArea.bounds
         startPage.view.frame = pageArea.frame
+        failure?.view.frame = pageArea.frame
         suggestions.view.frame = isWide
             ? CGRect(x: safe.minX + 80, y: bar.frame.maxY, width: safe.width - 160, height: min(CGFloat(suggestions.rootView.pages.count) * 68, pageArea.frame.height))
             : CGRect(x: 0, y: 0, width: view.bounds.width, height: bar.frame.minY)
@@ -166,6 +168,7 @@ final class BrowserController: UIViewController {
             endFind()
         }
         startPage.view.isHidden = !tab.address.isEmpty || !suggestions.view.isHidden
+        showFailure(of: tab)
         backButton.isEnabled = tab.canGoBack
         forwardButton.isEnabled = tab.canGoForward
         addressBar.show(tab)
@@ -175,6 +178,22 @@ final class BrowserController: UIViewController {
             stoppedTab = tab
             tellStopped(tab)
         }
+    }
+
+    private func showFailure(of tab: Tab) {
+        let wanted = tab.failure != 0 && !tab.address.isEmpty
+        if let failure, !wanted || failure.rootView.tab !== tab {
+            failure.willMove(toParent: nil)
+            failure.view.removeFromSuperview()
+            failure.removeFromParent()
+            self.failure = nil
+        }
+        guard wanted, failure == nil else { return }
+        let page = UIHostingController(rootView: Failure(tab: tab))
+        addChild(page)
+        view.insertSubview(page.view, aboveSubview: pageArea)
+        page.didMove(toParent: self)
+        failure = page
     }
 
     /// The page crashed or needed more memory than the engine has here.

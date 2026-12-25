@@ -29,7 +29,7 @@ demo() {
     for side in 0 1; do
       # An iPad app cannot turn the screen itself.
       [ $side$device = 1iPad ] && { osascript -e 'tell application "Simulator" to activate' -e 'delay 1' -e 'tell application "System Events" to key code 123 using command down' || true; sleep 4; }
-      for scene in start page tabs edit private bookmarks settings welcome fast extensions popup install; do
+      for scene in start page failure tabs edit private bookmarks settings welcome fast extensions popup install; do
       SIMCTL_CHILD_SCENE=$scene SIMCTL_CHILD_SOLEN_FAST_MODE=off SIMCTL_CHILD_LANDSCAPE=$([ $device = iPhone ] && echo $side || echo 0) xcrun simctl launch --terminate-running-process "$id" com.solen.demo -AppleLanguages "(${DEMO_LANGUAGE:-tr})" -SolenFastMode none $([ $scene = welcome ] || echo "-SolenWelcomed YES") > /dev/null
       sleep $([ $scene = tabs ] && echo 40 || echo 16)
       xcrun simctl io "$id" screenshot --type=png "$1/$device-$([ $side = 1 ] && echo landscape || echo portrait)-$scene.png" 2> /dev/null

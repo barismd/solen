@@ -30,6 +30,8 @@ final class WebKitTab: NSObject, SolenTab, WKNavigationDelegate, WKUIDelegate, W
     let tabId = 0
     let contentSize = CGSize.zero
     private(set) var crashed = false
+    private(set) var failure = 0
+    private var failed: URL?
 
     private static var privateStore = WKWebsiteDataStore.nonPersistent()
     static func forgetPrivatePages() { privateStore = .nonPersistent() }
@@ -63,7 +65,7 @@ final class WebKitTab: NSObject, SolenTab, WKNavigationDelegate, WKUIDelegate, W
     var view: UIView { web }
     var title: String { web.title ?? "" }
     var address: String {
-        let address = web.url?.absoluteString ?? waiting
+        let address = failed?.absoluteString ?? web.url?.absoluteString ?? waiting
         return address == "about:blank" ? "" : address
     }
     var loading: Bool { web.isLoading }
@@ -86,7 +88,7 @@ final class WebKitTab: NSObject, SolenTab, WKNavigationDelegate, WKUIDelegate, W
 
     func goBack() { web.goBack() }
     func goForward() { web.goForward() }
-    func reload() { crashed = false; web.reload() }
+    func reload() { crashed = false; if let failed { web.load(URLRequest(url: failed)) } else { web.reload() } }
     func stop() { web.stopLoading() }
     func close() {
         observers = []
@@ -147,6 +149,24 @@ final class WebKitTab: NSObject, SolenTab, WKNavigationDelegate, WKUIDelegate, W
                 DispatchQueue.main.async { self?.icon = image; self?.changed() }
             }.resume()
         }
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { failure = 0; failed = nil }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
+        let error = error as NSError
+        guard error.domain == NSURLErrorDomain, error.code != NSURLErrorCancelled else { return }
+        // Chromium's numbers for the reasons that the interface explains.
+        failure = switch error.code {
+        case NSURLErrorNotConnectedToInternet, NSURLErrorDataNotAllowed: -106
+        case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed: -105
+        case NSURLErrorTimedOut: -118
+        case NSURLErrorHTTPTooManyRedirects: -310
+        case NSURLErrorServerCertificateNotYetValid ... NSURLErrorSecureConnectionFailed: -202
+        default: -102
+        }
+        failed = error.userInfo[NSURLErrorFailingURLErrorKey] as? URL
+        changed()
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { crashed = true; changed() }

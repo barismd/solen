@@ -86,6 +86,29 @@ index 1a4b72f9ea..2563c32c1d 100644
    InitializeBrowserContexts();
    Shell::Initialize(CreateShellPlatformDelegate());
    net::NetModule::SetResourceProvider(PlatformResourceProvider);
+diff --git a/content/shell/browser/shell_content_browser_client.cc b/content/shell/browser/shell_content_browser_client.cc
+index df88e40b3f..038f9272b3 100644
+--- a/content/shell/browser/shell_content_browser_client.cc
++++ b/content/shell/browser/shell_content_browser_client.cc
+@@ -996,11 +996,18 @@ base::i18n::LanguageTag ShellContentBrowserClient::GetApplicationLocale() {
+ }
+ 
+ BluetoothDelegate* ShellContentBrowserClient::GetBluetoothDelegate() {
++#if BUILDFLAG(IS_IOS)
++  // Solen: the shell keeps no list of granted devices, and the delegate below
++  // does not check for that: a page's first Bluetooth call ended the browser.
++  // Without a delegate the page hears that Bluetooth is not available.
++  return nullptr;
++#else
+   if (!bluetooth_delegate_) {
+     bluetooth_delegate_ = std::make_unique<permissions::BluetoothDelegateImpl>(
+         std::make_unique<ShellBluetoothDelegateImplClient>());
+   }
+   return bluetooth_delegate_.get();
++#endif
+ }
+ #endif
+ 
 diff --git a/extensions/renderer/bindings/api_bindings_system.cc b/extensions/renderer/bindings/api_bindings_system.cc
 index 7276c7d4cf..a64b8b4f69 100644
 --- a/extensions/renderer/bindings/api_bindings_system.cc

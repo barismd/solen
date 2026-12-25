@@ -10,8 +10,9 @@ final class BrowserController: UIViewController {
     let extensionBar = UIStackView()
     var extensionLooks: [Extensions.Look] = []
     var extensionsInside = false
-    /// Something was downloaded since the start, so the bar has a button for it.
+    /// The PDF file on show.
     fileprivate var document: URL?
+    /// Something was downloaded since the start, so the bar has a button for it.
     var downloaded = false { didSet { view.setNeedsLayout() } }
     var extensionPages: [ExtensionPage] = []
     var sidePanel: UINavigationController?

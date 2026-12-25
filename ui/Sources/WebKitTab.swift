@@ -1,6 +1,22 @@
 import UIKit
 import WebKit
 
+enum DownloadFolder {
+    static let url = URL.documentsDirectory.appending(path: "Downloads")
+
+    /// A place for the file that is not taken yet.
+    static func file(_ suggested: String) -> URL {
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        let name = suggested as NSString
+        var file = url.appending(path: suggested), number = 1
+        while FileManager.default.fileExists(atPath: file.path) {
+            file = url.appending(path: "\(name.deletingPathExtension) (\(number))" + (name.pathExtension.isEmpty ? "" : "." + name.pathExtension))
+            number += 1
+        }
+        return file
+    }
+}
+
 /// A tab drawn by Apple's engine instead of Chromium. It runs in Apple's own process with JIT and can play protected
 /// video, so it helps with the few pages that are too heavy for an engine without JIT, and it keeps private tabs
 /// apart from the others. Extensions do not reach it.
@@ -11,6 +27,8 @@ final class WebKitTab: NSObject, SolenTab, WKNavigationDelegate, WKUIDelegate, W
     private var files: [ObjectIdentifier: URL] = [:]
     private var waiting = ""
     let isPrivate: Bool
+    let tabId = 0
+    let contentSize = CGSize.zero
     private(set) var crashed = false
 
     private static var privateStore = WKWebsiteDataStore.nonPersistent()
@@ -180,14 +198,7 @@ final class WebKitTab: NSObject, SolenTab, WKNavigationDelegate, WKUIDelegate, W
     // MARK: Downloads
 
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
-        let folder = URL.documentsDirectory.appending(path: "Downloads")
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let name = suggestedFilename as NSString
-        var file = folder.appending(path: suggestedFilename), number = 1
-        while FileManager.default.fileExists(atPath: file.path) {
-            file = folder.appending(path: "\(name.deletingPathExtension) (\(number))" + (name.pathExtension.isEmpty ? "" : "." + name.pathExtension))
-            number += 1
-        }
+        let file = DownloadFolder.file(suggestedFilename)
         files[ObjectIdentifier(download)] = file
         completionHandler(file)
     }

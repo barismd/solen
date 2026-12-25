@@ -3,14 +3,19 @@ import UIKit
 
 /// iPhone: the page with a floating bar below. iPad: tabs and bar above the page.
 final class BrowserController: UIViewController {
-    private let model: Model
+    let model: Model
     private let pageArea = UIView()
     private let bar = UIView()
+    let extensionBar = UIStackView()
+    var extensionLooks: [Extensions.Look] = []
+    var extensionPages: [ExtensionPage] = []
+    var sidePanel: UINavigationController?
+    var banners: [BannerView] = []
     let addressBar = AddressBar()
     private let backButton = UIButton(configuration: .glass())
     private let forwardButton = UIButton(configuration: .glass())
     private let tabsButton = UIButton(configuration: .glass())
-    private let menuButton = UIButton(configuration: .glass())
+    let menuButton = UIButton(configuration: .glass())
     private let row = UIStackView()
     private lazy var strip = UIHostingController(rootView: TabStrip(model: model))
     private lazy var startPage = UIHostingController(rootView: StartPage(model: model, open: { [weak self] in self?.submit($0) }))
@@ -26,11 +31,13 @@ final class BrowserController: UIViewController {
         self.model = model
         super.init(nibName: nil, bundle: nil)
         model.onChange = { [weak self] in self?.update() }
+        model.extensions.screen = self
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    private var isWide: Bool { traitCollection.horizontalSizeClass == .regular && view.bounds.width >= 600 }
+    var pageSize: CGSize { pageArea.bounds.size }
+    var isWide: Bool { traitCollection.horizontalSizeClass == .regular && view.bounds.width >= 600 }
     private var isLow: Bool { traitCollection.verticalSizeClass == .compact }
 
     override func viewDidLoad() {
@@ -49,7 +56,9 @@ final class BrowserController: UIViewController {
         bar.addSubview(row)
         row.spacing = 8
         row.alignment = .center
-        for item in [backButton, forwardButton, addressBar, tabsButton, menuButton] { row.addArrangedSubview(item) }
+        extensionBar.spacing = 8
+        extensionBar.isHidden = true
+        for item in [backButton, forwardButton, addressBar, extensionBar, tabsButton, menuButton] { row.addArrangedSubview(item) }
 
         func set(_ button: UIButton, _ symbol: String, _ name: String, _ action: @escaping () -> Void) {
             button.configuration?.image = UIImage(systemName: symbol)
@@ -120,6 +129,15 @@ final class BrowserController: UIViewController {
             bar.frame = CGRect(x: safe.minX, y: bottom - 60, width: safe.width, height: 60)
             pageArea.frame = CGRect(x: safe.minX, y: safe.minY, width: safe.width, height: max(safe.maxY, view.bounds.maxY - 20) - 60 - safe.minY)
         }
+        if let panel = sidePanel?.view {
+            panel.isHidden = !isWide || fullscreen
+            if !panel.isHidden {
+                pageArea.frame.size.width -= 360
+                panel.frame = CGRect(x: pageArea.frame.maxX, y: pageArea.frame.minY, width: 360, height: pageArea.frame.height)
+            }
+        }
+        updateExtensions()
+        layoutBanners()
         row.frame = bar.bounds.insetBy(dx: 12, dy: 6)
         shownPage?.frame = pageArea.bounds
         startPage.view.frame = pageArea.frame
@@ -181,13 +199,20 @@ final class BrowserController: UIViewController {
 
     private func submit(_ text: String) {
         addressBar.endEditing()
+        if model.extensions.entered(text) { return }
         guard let tab = model.current else { return }
         model.load(text, in: tab)
     }
 
     private func edited(_ text: String?) {
-        let pages = model.suggestions(for: text ?? "")
-        suggestions.view.isHidden = text == nil || (isWide && pages.isEmpty)
+        if model.extensions.typed(text) { return suggest([]) }
+        suggest(text.map(model.suggestions))
+    }
+
+    /// Pages below the text in the address field; nil ends it.
+    func suggest(_ found: [Page]?) {
+        let pages = found ?? []
+        suggestions.view.isHidden = found == nil || (isWide && pages.isEmpty)
         suggestions.rootView.pages = pages
         startPage.view.isHidden = model.current?.address.isEmpty == false || !suggestions.view.isHidden
         view.setNeedsLayout()
@@ -218,7 +243,7 @@ final class BrowserController: UIViewController {
             self?.dismiss(animated: true)
             self?.submit(address)
         })
-        present(UIHostingController(rootView: view), animated: true)
+        top.present(UIHostingController(rootView: view), animated: true)
     }
 
     private func menuItems() -> [UIMenuElement] {
@@ -238,7 +263,7 @@ final class BrowserController: UIViewController {
             if !tab.isPrivate { page.append(item("Open with WebKit", "safari", on: tab.webKit) { [model] in model.switchEngine(tab) }) }
             if tab.playing { page.insert(item("Picture in Picture", "pip.enter") { tab.page?.enterPictureInPicture() }, at: 0) }
         }
-        return [
+        return extensionStrip() + [
             UIMenu(options: .displayInline, children: [
                 item("New Tab", "plus") { [model] in model.open("") },
                 item("New Private Tab", "hand.raised") { [model] in model.open("", isPrivate: true) },
@@ -248,6 +273,7 @@ final class BrowserController: UIViewController {
                 item("Bookmarks", "book") { [weak self] in self?.showPanel(.bookmarks) },
                 item("History", "clock") { [weak self] in self?.showPanel(.history) },
                 item("Downloads", "arrow.down.circle") { [weak self] in self?.showPanel(.downloads) },
+            ] + (model.extensions.possible ? [item("Extensions", "puzzlepiece.extension") { [weak self] in self?.showPanel(.extensions) }] : []) + [
                 item("Settings", "gearshape") { [weak self] in self?.showPanel(.settings) },
             ]),
         ]
@@ -282,10 +308,23 @@ final class BrowserController: UIViewController {
         UIView.animate(withDuration: 0.4, delay: 3, options: .allowUserInteraction) { glass.alpha = 0 } completion: { _ in glass.removeFromSuperview() }
     }
 
+    /// What is in front of everything else.
+    var top: UIViewController {
+        var top: UIViewController = self
+        while let next = top.presentedViewController, !next.isBeingDismissed { top = next }
+        return top
+    }
+
+    /// iOS drops what is presented while another sheet, such as the file picker, is still leaving.
+    func presentOnTop(_ next: UIViewController) {
+        guard top.presentedViewController == nil else { return DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.presentOnTop(next) } }
+        top.present(next, animated: true)
+    }
+
     /// Alerts wait for each other instead of getting lost.
     private var questions: [() -> Void] = []
 
-    func ask(_ title: String, _ message: String, accept: String, fields: Bool = false, done: @escaping (Bool, [String]) -> Void) {
+    func ask(_ title: String, _ message: String, accept: String, refuse: String? = nil, fields: Bool = false, done: @escaping (Bool, [String]) -> Void) {
         questions.append { [self] in
             let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
             if fields {
@@ -297,10 +336,8 @@ final class BrowserController: UIViewController {
                 questions.removeFirst()
                 questions.first?()
             }
-            alert.addAction(UIAlertAction(title: fields ? L("Cancel") : L("Don't Allow"), style: .cancel) { _ in finish(false) })
+            alert.addAction(UIAlertAction(title: refuse ?? (fields ? L("Cancel") : L("Don't Allow")), style: .cancel) { _ in finish(false) })
             alert.addAction(UIAlertAction(title: accept, style: .default) { _ in finish(true) })
-            var top: UIViewController = self
-            while let next = top.presentedViewController, !next.isBeingDismissed { top = next }
             top.present(alert, animated: true)
         }
         if questions.count == 1 { questions[0]() }
@@ -372,7 +409,12 @@ final class BrowserController: UIViewController {
             key("]", .command, "Forward", #selector(keyForward)),
             key("\t", .control, "Next Tab", #selector(keyNext)),
             key("\t", [.control, .shift], "Previous Tab", #selector(keyPrevious)),
-        ]
+        ] + extensionKeys(#selector(keyExtension))
+    }
+
+    @objc private func keyExtension(_ command: UIKeyCommand) {
+        guard let words = command.propertyList as? [String], words.count == 2, let one = model.extensions.find(words[0]) else { return }
+        model.extensions.run(words[1], of: one)
     }
 
     @objc private func keyNewTab() { model.open(""); addressBar.beginEditing() }

@@ -65,7 +65,10 @@ enum Icons {
 final class Tab: ObservableObject, Identifiable {
     let id = UUID()
     let isPrivate: Bool
-    fileprivate(set) var page: (any SolenTab)?
+    fileprivate(set) var page: (any SolenTab)? { didSet { number = Self.number(of: page) ?? number } }
+    /// What chrome.tabs calls this tab: the engine's number of its page. A tab without one keeps its last number.
+    private(set) var number: Int
+    private static var lastNumber = 1_000_000_000
     @Published fileprivate(set) var title: String
     @Published fileprivate(set) var address: String
     @Published fileprivate(set) var icon: UIImage?
@@ -88,7 +91,35 @@ final class Tab: ObservableObject, Identifiable {
         self.isPrivate = isPrivate
         self.webKit = webKit || isPrivate
         self.page = page
+        Self.lastNumber += 1
+        number = Self.number(of: page) ?? Self.lastNumber
     }
+
+    private static func number(of page: (any SolenTab)?) -> Int? {
+        // An engine from before the extensions has no such property.
+        guard let page, page.responds(to: #selector(getter: SolenTab.tabId)), page.tabId > 0 else { return nil }
+        return page.tabId
+    }
+
+    struct State {
+        let address, title: String
+        let loading, playing: Bool
+        let icon: UIImage?
+    }
+    var state: State { State(address: address, title: title, loading: loading, playing: playing, icon: icon) }
+
+    /// The icon as an address, small, for extensions.
+    var iconAddress: String? {
+        guard let icon else { return nil }
+        if let known = iconText, known.icon === icon { return known.text }
+        let size = CGSize(width: 32, height: 32), format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let data = UIGraphicsImageRenderer(size: size, format: format).pngData { _ in icon.draw(in: CGRect(origin: .zero, size: size)) }
+        iconText = (icon, "data:image/png;base64," + data.base64EncodedString())
+        return iconText?.text
+    }
+    private var iconText: (icon: UIImage, text: String)?
+    var lastAccessed: Double { lastShown == .distantPast ? 0 : (lastShown.timeIntervalSince1970 * 1000).rounded() }
 
     var name: String { !title.isEmpty ? title : address.isEmpty ? L("New Tab") : host }
     var host: String {
@@ -119,12 +150,17 @@ final class Model: ObservableObject {
     weak var ui: (any SolenUI)?
     @Published private(set) var tabs: [Tab] = []
     @Published private(set) var current: Tab?
-    @Published private(set) var bookmarks: [Page]
+    /// The tab shown last that is not private: the only kind that extensions know.
+    var active: Tab? { tabs.first { $0 === lastActive } ?? tabs.last { !$0.isPrivate } }
+    private weak var lastActive: Tab?
+    private(set) var recentlyClosed: [Page] = []
+    @Published private(set) var bookmarks: [Page] { didSet { extensions.bookmarksChanged(from: oldValue) } }
     @Published private(set) var history: [Page]
     /// The current tab or its state changed.
     var onChange: () -> Void = {}
+    private(set) lazy var extensions = Extensions(model: self)
 
-    private let folder = URL.applicationSupportDirectory.appending(path: "SolenUI")
+    let folder = URL.applicationSupportDirectory.appending(path: "SolenUI")
     private var saving = false
 
     init(engine: any SolenEngine) {
@@ -169,7 +205,9 @@ final class Model: ObservableObject {
     /// A link opened behind the current page. It loads when it is shown.
     func openInBackground(_ address: String, isPrivate: Bool) {
         let index = tabs.firstIndex { $0 === current }.map { $0 + 1 } ?? tabs.count
-        tabs.insert(Tab(address: address, isPrivate: isPrivate), at: index)
+        let tab = Tab(address: address, isPrivate: isPrivate)
+        tabs.insert(tab, at: index)
+        extensions.created(tab)
         save()
     }
 
@@ -179,9 +217,25 @@ final class Model: ObservableObject {
             load(address, in: current)
             return
         }
+        add(address, isPrivate: isPrivate)
+    }
+
+    /// A new tab that loads at once, also when it is not shown.
+    @discardableResult func add(_ address: String, isPrivate: Bool = false, at index: Int? = nil, shown: Bool = true) -> Tab {
         let tab = Tab(address: address, isPrivate: isPrivate)
-        tabs.append(tab)
-        select(tab)
+        tab.page = makePage(tab)
+        tab.lastShown = .now
+        tabs.insert(tab, at: min(max(index ?? tabs.count, 0), tabs.count))
+        extensions.created(tab, shown: shown)
+        if shown { select(tab) } else { tab.page?.setShown(false); save() }
+        return tab
+    }
+
+    func move(_ tab: Tab, to index: Int) {
+        guard let old = tabs.firstIndex(where: { $0 === tab }) else { return }
+        tabs.remove(at: old)
+        tabs.insert(tab, at: min(max(index, 0), tabs.count))
+        save()
     }
 
     func adopt(_ page: any SolenTab, after opener: any SolenTab) {
@@ -189,18 +243,30 @@ final class Model: ObservableObject {
         let index = tabs.firstIndex { $0.page === opener }.map { $0 + 1 } ?? tabs.count
         tabs.insert(tab, at: index)
         tab.update()
+        extensions.created(tab, shown: true)
         select(tab)
     }
 
     func select(_ tab: Tab) {
-        if tab !== current { leave() }
-        if tab.page == nil { tab.page = makePage(tab) }
+        let isNew = tab !== current
+        if isNew { leave() }
+        wake(tab)
         current = tab
+        if !tab.isPrivate { lastActive = tab }
         tab.lastShown = .now
         tab.page?.setShown(true)
         unload(keeping: 6)
         onChange()
         save()
+        if isNew { extensions.activated(tab) }
+    }
+
+    /// Gives the tab a page again.
+    func wake(_ tab: Tab) {
+        guard tab.page == nil else { return }
+        let old = tab.number
+        tab.page = makePage(tab)
+        if tab.number != old { extensions.replaced(old, by: tab) }
     }
 
     /// The page stays shown until its picture for the overview is taken.
@@ -234,12 +300,22 @@ final class Model: ObservableObject {
     /// Frees the pages of tabs that were not used for the longest time; they load again when shown.
     func unload(keeping count: Int) {
         let live = tabs.filter { $0.page != nil && $0 !== current }.sorted { $0.lastShown > $1.lastShown }
-        for tab in live.dropFirst(count) where !tab.playing && !tab.isPrivate && !tab.address.isEmpty {
-            let page = tab.page
-            tab.page = nil
-            page?.close()
-        }
+        for tab in live.dropFirst(count) { discard(tab) }
     }
+
+    func discard(_ tab: Tab) {
+        guard tab !== current, !tab.playing, !tab.isPrivate, !tab.address.isEmpty else { return }
+        let page = tab.page
+        tab.page = nil
+        page?.close()
+    }
+
+    private func forget(_ tab: Tab) {
+        if !tab.isPrivate, !tab.address.isEmpty { recentlyClosed = [Page(title: tab.name, address: tab.address)] + recentlyClosed.prefix(24) }
+        extensions.removed(tab)
+    }
+
+    func takeClosed(_ page: Page) { recentlyClosed.removeAll { $0.id == page.id } }
 
     func close(_ tab: Tab) {
         guard let index = tabs.firstIndex(where: { $0 === tab }) else { return }
@@ -252,6 +328,7 @@ final class Model: ObservableObject {
         tab.page = nil
         page?.close()
         if tab.isPrivate, !tabs.contains(where: \.isPrivate) { WebKitTab.forgetPrivatePages() }
+        forget(tab)
         save()
     }
 
@@ -265,6 +342,7 @@ final class Model: ObservableObject {
             let page = tab.page
             tab.page = nil
             page?.close()
+            forget(tab)
         }
         WebKitTab.forgetPrivatePages()
         save()
@@ -280,19 +358,21 @@ final class Model: ObservableObject {
 
     func changed(_ page: any SolenTab) {
         guard let tab = tabs.first(where: { $0.page === page }) else { return }
-        let before = tab.address
-        let wasLoading = tab.loading
+        let before = tab.state
         tab.update()
-        if !tab.isPrivate, !tab.address.isEmpty, tab.address != before || (wasLoading && !tab.loading) { record(tab) }
+        if !tab.isPrivate, !tab.address.isEmpty, tab.address != before.address || (before.loading && !tab.loading) { record(tab) }
         if !tab.isPrivate, let icon = tab.icon, !tab.loading { Icons.keep(icon, for: tab.address) }
         if tab === current { onChange() }
-        if tab.address != before { save() }
+        if tab.address != before.address { save() }
+        extensions.updated(tab, from: before)
     }
 
     func load(_ text: String, in tab: Tab) {
         tab.page?.load(address(for: text))
         tab.page?.focus()
     }
+
+    func tab(of page: any SolenTab) -> Tab? { tabs.first { $0.page === page } }
 
     // MARK: Addresses
 
@@ -310,6 +390,10 @@ final class Model: ObservableObject {
             let isAddress = name.allSatisfy { $0.isNumber || $0 == "." }
             return (isAddress || name == "localhost" ? "http://" : "https://") + text
         }
+        return search(for: text)
+    }
+
+    func search(for text: String) -> String {
         var allowed = CharacterSet.alphanumerics
         allowed.insert(charactersIn: "-._~")
         return searchEngine.prefix + (text.addingPercentEncoding(withAllowedCharacters: allowed) ?? text)
@@ -354,20 +438,36 @@ final class Model: ObservableObject {
 
     func removeBookmarks(at offsets: IndexSet) { bookmarks.remove(atOffsets: offsets); save() }
     func moveBookmarks(from: IndexSet, to: Int) { bookmarks.move(fromOffsets: from, toOffset: to); save() }
-    func removeHistory(_ page: Page) { history.removeAll { $0.id == page.id }; save() }
+    func changeBookmarks(_ change: (inout [Page]) -> Void) { change(&bookmarks); save() }
+    func removeHistory(_ page: Page) { removeHistory { $0.id == page.id } }
+
+    func removeHistory(where unwanted: (Page) -> Bool) {
+        let gone = history.filter(unwanted)
+        guard !gone.isEmpty else { return }
+        history.removeAll(where: unwanted)
+        extensions.forgotten(gone)
+        save()
+    }
+
+    func addHistory(_ page: Page) {
+        history.insert(page, at: 0)
+        if history.count > 5000 { history.removeLast(history.count - 5000) }
+        extensions.visited(page)
+        save()
+    }
 
     private func record(_ tab: Tab) {
         if history.first?.address == tab.address {
             history[0].title = tab.name
+            save()
         } else {
-            history.insert(Page(title: tab.name, address: tab.address), at: 0)
-            if history.count > 5000 { history.removeLast(history.count - 5000) }
+            addHistory(Page(title: tab.name, address: tab.address))
         }
-        save()
     }
 
     func clearEverything(_ done: @escaping () -> Void) {
-        history = []
+        removeHistory { _ in true }
+        recentlyClosed = []
         permissions = [:]
         Icons.clear()
         save()

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Builds the interface on a Mac. The interface to the engine comes out of the engine patch.
+# Builds the interface on a Mac. The interface to the engine comes out of the engine patches.
 #   ui/build.sh OUT        SolenUI.framework for the app
 #   ui/build.sh OUT demo   the interface alone as an app for simulators, with pictures of its screens
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; WORK="$(mktemp -d)"
-( cd "$WORK" && git init -q . && git apply --include='*/solen_ui_api.h' "$ROOT"/engine/patches/src/0011-*.patch )
+( cd "$WORK" && git init -q . && grep -l '^+++ b/.*/solen_ui_api\.h' "$ROOT"/engine/patches/src/*.patch | while read -r patch; do git apply --include='*/solen_ui_api.h' "$patch"; done )
 compile() { xcrun --sdk "$1" swiftc -O -swift-version 5 -parse-as-library -target "$2" -import-objc-header "$WORK/content/shell/browser/solen_ui_api.h" "${@:3}" "$ROOT"/ui/Sources/*.swift; }
 words() { mkdir -p "$1/tr.lproj"; plutil -convert binary1 -o "$1/tr.lproj/Localizable.strings" "$ROOT/ui/tr.lproj/Localizable.strings"; }
 framework() {
@@ -26,7 +26,7 @@ demo() {
     for side in 0 1; do
       # An iPad app cannot turn the screen itself.
       [ $side$device = 1iPad ] && { osascript -e 'tell application "Simulator" to activate' -e 'delay 1' -e 'tell application "System Events" to key code 123 using command down' || true; sleep 4; }
-      for scene in start page tabs edit private bookmarks settings; do
+      for scene in start page tabs edit private bookmarks settings extensions popup install; do
       SIMCTL_CHILD_SCENE=$scene SIMCTL_CHILD_LANDSCAPE=$([ $device = iPhone ] && echo $side || echo 0) xcrun simctl launch --terminate-running-process "$id" com.solen.demo -AppleLanguages "(${DEMO_LANGUAGE:-tr})" > /dev/null
       sleep $([ $scene = tabs ] && echo 40 || echo 16)
       xcrun simctl io "$id" screenshot --type=png "$1/$device-$([ $side = 1 ] && echo landscape || echo portrait)-$scene.png" 2> /dev/null

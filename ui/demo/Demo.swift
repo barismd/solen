@@ -1,6 +1,6 @@
 import UIKit
 
-/// The interface without Chromium, for simulators: every tab is a WebKitTab. Environment: SCENE and LANDSCAPE.
+/// The interface without Chromium, for simulators: every tab is a WebKitTab, the extensions do nothing. Environment: SCENE and LANDSCAPE.
 final class DemoEngine: NSObject, SolenEngine {
     weak var ui: (any SolenUI)?
     var version: Int { kSolenUIVersion }
@@ -9,6 +9,28 @@ final class DemoEngine: NSObject, SolenEngine {
         WebKitTab(address: address, isPrivate: isPrivate, ui: ui!)
     }
     func clearBrowsingData(_ completion: @escaping () -> Void) { completion() }
+
+    var hasExtensions = false
+    private static let samples: [(String, String, UIColor, String)] = [
+        ("Page Darkener", "moon.fill", .systemIndigo, "\"host_permissions\": [\"<all_urls>\"], \"commands\": {\"go\": {\"suggested_key\": \"Alt+Shift+D\", \"description\": \"Switch\"}}"),
+        ("Ad Shield", "shield.fill", .systemRed, "\"permissions\": [\"declarativeNetRequest\", \"tabs\"]"),
+        ("Clipper", "scissors", .systemTeal, "\"permissions\": [\"notifications\"], \"host_permissions\": [\"https://*.wikipedia.org/*\"]"),
+    ]
+    private(set) lazy var entries: [[String: Any]] = Self.samples.enumerated().map { index, sample in
+        let folder = URL.temporaryDirectory.appending(path: sample.1), size = CGSize(width: 128, height: 128)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? UIGraphicsImageRenderer(size: size).pngData { _ in
+            sample.2.setFill()
+            UIBezierPath(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 28).fill()
+            UIImage(systemName: sample.1)?.withTintColor(.white).draw(in: CGRect(x: 30, y: 30, width: 68, height: 68))
+        }.write(to: folder.appending(path: "icon.png"))
+        let manifest = "{\"action\": {\"default_popup\": \"popup.html\"}, \"options_page\": \"options.html\", \"icons\": {\"128\": \"icon.png\"}, \(sample.3)}"
+        return ["id": String(repeating: ["a", "b", "c"][index], count: 32), "name": sample.0, "version": "1.\(index)", "description": "A sample without an engine", "enabled": index < 2, "manifest": manifest, "path": folder.path]
+    }
+    var extensions: [[String: Any]] { hasExtensions ? entries : [] }
+    func openExtensionPage(_ address: String, popup: Bool) -> (any SolenTab)? {
+        WebKitTab(address: "data:text/html,<meta name=viewport content='width=device-width'><body style='font:17px system-ui'><h2>Page Darkener</h2><p>A popup of an extension.</p>", isPrivate: false, ui: ui!)
+    }
 }
 
 @main
@@ -45,6 +67,7 @@ final class DemoScene: UIResponder, UIWindowSceneDelegate {
         if environment["LANDSCAPE"] == "1" { scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) }
 
         let model = browser.model, controller = browser.controller
+        engine.hasExtensions = ["extensions", "popup", "install"].contains(environment["SCENE"])
         switch environment["SCENE"] ?? "start" {
         case "start": browser.start(withAddress: nil)
         case "private": browser.start(withAddress: nil); model.open("", isPrivate: true)
@@ -61,6 +84,18 @@ final class DemoScene: UIResponder, UIWindowSceneDelegate {
             after(20) { controller.showTabs() }
         case "bookmarks": after(6) { controller.showPanel(.bookmarks) }
         case "settings": after(6) { controller.showPanel(.settings) }
+        case "extensions", "popup", "install":
+            let extensions = model.extensions
+            extensions.refresh()
+            guard let one = extensions.list.first(where: { $0.name == "Page Darkener" }) else { return }
+            extensions.set("badge", "12", one, nil)
+            after(6) {
+                switch environment["SCENE"] {
+                case "popup": extensions.click(one)
+                case "install": controller.askInstall(Question(title: String(format: L("Add “%@”?"), one.name), accept: L("Add Extension"), image: one.icon, powers: Powers(one.manifest))) { _ in }
+                default: controller.showPanel(.extensions)
+                }
+            }
         default: break
         }
     }

@@ -22,6 +22,7 @@ final class SolenBrowser: NSObject, SolenUI {
     func start(withAddress address: String?) {
         model.restore()
         if let address { model.open(address) } else if model.tabs.isEmpty { model.open("") }
+        model.extensions.refresh()
     }
 
     func openAddress(_ address: String) { model.open(address) }
@@ -30,8 +31,8 @@ final class SolenBrowser: NSObject, SolenUI {
         model.adopt(tab, after: opener)
     }
 
-    func tabDidChange(_ tab: any SolenTab) { model.changed(tab) }
-    func tabDidClose(_ tab: any SolenTab) { model.closed(tab) }
+    func tabDidChange(_ tab: any SolenTab) { if !model.extensions.pageChanged(tab) { model.changed(tab) } }
+    func tabDidClose(_ tab: any SolenTab) { if !model.extensions.pageClosed(tab) { model.closed(tab) } }
 
     func tab(_ tab: any SolenTab, setFullscreen fullscreen: Bool) {
         controller.setFullscreen(fullscreen, for: tab)
@@ -67,10 +68,18 @@ final class SolenBrowser: NSObject, SolenUI {
     }
 
     func tab(_ tab: any SolenTab, menuForLink link: String?, image: String?) -> [UIMenuElement] {
-        controller.menu(link: link, image: image, isPrivate: tab.isPrivate)
+        controller.menu(link: link, image: image, isPrivate: tab.isPrivate) + (model.tab(of: tab).map { controller.extensionMenu(link: link, image: image, tab: $0) } ?? [])
     }
 
     func downloadDidFinish(_ path: String) {
         controller.showNote(L("Downloaded") + ": " + (path as NSString).lastPathComponent)
+        model.extensions.downloaded(path)
     }
+
+    @objc(extensionCall:arguments:from:tab:userGesture:completion:)
+    func extensionCall(_ name: String, arguments: String, from extensionId: String, tab tabId: Int, userGesture: Bool, completion: @escaping (String?, String?) -> Void) {
+        model.extensions.call(Call(name, arguments, from: extensionId, tab: tabId, gesture: userGesture, completion))
+    }
+
+    func extensionsDidChange() { model.extensions.refresh() }
 }

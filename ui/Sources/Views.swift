@@ -201,7 +201,7 @@ private struct TabCard: View {
 
 // MARK: Panels
 
-enum Panel { case bookmarks, history, downloads, settings }
+enum Panel { case bookmarks, history, downloads, extensions, settings }
 
 struct PanelView: View {
     @ObservedObject var model: Model
@@ -262,6 +262,7 @@ struct PanelView: View {
             .onAppear(perform: readFiles)
             .quickLookPreview($shownFile, in: files)
             .navigationTitle(L("Downloads"))
+        case .extensions: ExtensionList(extensions: model.extensions)
         case .settings:
             Form {
                 Picker(L("Search Engine"), selection: Binding(get: { model.searchEngine }, set: { model.searchEngine = $0; model.objectWillChange.send() })) {
@@ -289,8 +290,7 @@ struct PanelView: View {
     }
 
     private func readFiles() {
-        let folder = URL.documentsDirectory.appending(path: "Downloads")
-        files = ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey])) ?? [])
+        files = ((try? FileManager.default.contentsOfDirectory(at: DownloadFolder.url, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey])) ?? [])
             .filter { $0.pathExtension != "crdownload" }.sorted { date(of: $0) > date(of: $1) }
     }
 

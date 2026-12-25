@@ -16,7 +16,7 @@ ENTITLEMENTS = {"com.apple.developer.kernel.increased-memory-limit": True, "get-
 LANGUAGES = ["en", "tr"]
 START_PAGE = "about:blank"  # The interface shows its own start page.
 SYSTEM = {
-    "/usr/lib/libSystem.B.dylib": "getenv snprintf dprintf rename open dup2 close usleep read sysctlbyname os_proc_available_memory clock_gettime_nsec_np pthread_create strstr strlen strncmp dlsym mach_task_self_ mach_vm_region memset bzero memcpy __stack_chk_fail __stack_chk_guard _dyld_image_count _dyld_get_image_header _dyld_get_image_name",
+    "/usr/lib/libSystem.B.dylib": "getenv snprintf dprintf rename open dup2 close usleep lseek ftruncate read sysctlbyname os_proc_available_memory clock_gettime_nsec_np pthread_create strstr strlen strncmp dlsym mach_task_self_ mach_vm_region memset bzero memcpy __stack_chk_fail __stack_chk_guard _dyld_image_count _dyld_get_image_header _dyld_get_image_name",
     "/usr/lib/libobjc.A.dylib": "objc_msgSend sel_registerName",
     "/System/Library/Frameworks/Foundation.framework/Foundation": "NSSetUncaughtExceptionHandler",
     "/System/Library/Frameworks/Metal.framework/Metal": "MTLCreateSystemDefaultDevice",

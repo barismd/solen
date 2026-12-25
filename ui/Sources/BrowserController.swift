@@ -124,7 +124,7 @@ final class BrowserController: UIViewController {
         shownPage?.frame = pageArea.bounds
         startPage.view.frame = pageArea.frame
         suggestions.view.frame = isWide
-            ? CGRect(x: safe.minX + 80, y: bar.frame.maxY, width: safe.width - 160, height: min(CGFloat(suggestions.rootView.pages.count) * 60, pageArea.frame.height))
+            ? CGRect(x: safe.minX + 80, y: bar.frame.maxY, width: safe.width - 160, height: min(CGFloat(suggestions.rootView.pages.count) * 68, pageArea.frame.height))
             : CGRect(x: 0, y: 0, width: view.bounds.width, height: bar.frame.minY)
         findBar?.frame = addressBar.convert(addressBar.bounds, to: bar)
     }

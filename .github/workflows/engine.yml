@@ -11,7 +11,7 @@ on:
 permissions:
   contents: read
   actions: read
-concurrency: { group: engine, cancel-in-progress: false }
+concurrency: { group: "engine-${{ github.ref }}", cancel-in-progress: false }
 env:
   SOLEN_TARGET: ${{ inputs.target }}
   SOLEN_MINUTES: ${{ inputs.minutes }}

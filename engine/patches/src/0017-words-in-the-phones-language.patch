@@ -115,10 +115,18 @@ index 98c49f8163..5c6359e55d 100644
    return GetContentsPath().Append("Info.plist");
  }
 diff --git a/content/shell/app/shell_main_delegate.cc b/content/shell/app/shell_main_delegate.cc
-index 5d8b70445e..453c6a1aae 100644
+index 5d8b70445e..911b5c246e 100644
 --- a/content/shell/app/shell_main_delegate.cc
 +++ b/content/shell/app/shell_main_delegate.cc
-@@ -321,7 +321,11 @@ void ShellMainDelegate::PreSandboxStartup() {
+@@ -42,6 +42,7 @@
+ #include "content/shell/utility/shell_content_utility_client.h"
+ #include "net/cookies/cookie_monster.h"
+ #include "ui/base/resource/resource_bundle.h"
++#include "ui/base/ui_base_switches.h"
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+ #include "content/web_test/browser/web_test_browser_main_runner.h"  // nogncheck
+@@ -321,15 +322,23 @@ void ShellMainDelegate::PreSandboxStartup() {
    InitializeResourceBundle();
  
  #if BUILDFLAG(IS_IOS)
@@ -131,3 +139,19 @@ index 5d8b70445e..453c6a1aae 100644
    base::apple::ScopedCFTypeRef<CFArrayRef> languages(
        CFLocaleCopyPreferredLanguages());
    if (languages && CFArrayGetCount(languages.get())) {
+     UErrorCode status = U_ZERO_ERROR;
+-    icu::Locale locale = icu::Locale::forLanguageTag(
+-        base::SysCFStringRefToUTF8(static_cast<CFStringRef>(
+-            CFArrayGetValueAtIndex(languages.get(), 0))),
+-        status);
++    const std::string tag = base::SysCFStringRefToUTF8(
++        static_cast<CFStringRef>(CFArrayGetValueAtIndex(languages.get(), 0)));
++    // Blink writes the dates of form fields in this language.
++    base::CommandLine& command_line = *base::CommandLine::ForCurrentProcess();
++    if (!command_line.HasSwitch(switches::kLang)) {
++      command_line.AppendSwitchASCII(switches::kLang, tag);
++    }
++    icu::Locale locale = icu::Locale::forLanguageTag(tag, status);
+     if (U_SUCCESS(status)) {
+       icu::Locale::setDefault(locale, status);
+     }

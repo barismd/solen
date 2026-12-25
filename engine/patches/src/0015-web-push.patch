@@ -112,10 +112,10 @@ index 0000000000..8eb6de892b
 +#endif  // CONTENT_SHELL_BROWSER_SOLEN_PUSH_IOS_H_
 diff --git a/content/shell/browser/solen_push_ios.mm b/content/shell/browser/solen_push_ios.mm
 new file mode 100644
-index 0000000000..6857695a54
+index 0000000000..24ff390158
 --- /dev/null
 +++ b/content/shell/browser/solen_push_ios.mm
-@@ -0,0 +1,560 @@
+@@ -0,0 +1,558 @@
 +// Copyright 2026 The Solen Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -347,8 +347,7 @@ index 0000000000..6857695a54
 +    NSString* key = Key(origin, worker);
 +    if (NSDictionary* found = subscriptions_[key]) {
 +      if (Text(found[kSender]) == sender) {
-+        Finish(found, std::move(callback),
-+               blink::mojom::PushRegistrationStatus::SUCCESS_FROM_CACHE);
++        Finish(found, std::move(callback));
 +        return;
 +      }
 +      Remove(key);
@@ -364,26 +363,27 @@ index 0000000000..6857695a54
 +    }
 +  }
 +
-+  void Finish(NSDictionary* subscription,
-+              RegisterCallback callback,
-+              blink::mojom::PushRegistrationStatus status) {
++  void Finish(NSDictionary* subscription, RegisterCallback callback) {
 +    const std::string channel = Text(subscription[kChannel]);
 +    crypto_.GetEncryptionInfo(
 +        channel, std::string(),
 +        base::BindOnce(
 +            [](std::string id, GURL endpoint, RegisterCallback done,
-+               blink::mojom::PushRegistrationStatus result, std::string p256dh,
-+               std::string auth) {
++               std::string p256dh, std::string auth) {
 +              if (p256dh.empty()) {
 +                Fail(std::move(done), blink::mojom::PushRegistrationStatus::
 +                                          PUBLIC_KEY_UNAVAILABLE);
 +                return;
 +              }
++              // PushMessagingManager takes every other status, also the other
++              // successes, as an error and sends the page no subscription.
 +              std::move(done).Run(id, endpoint, std::nullopt, Bytes(p256dh),
-+                                  Bytes(auth), result);
++                                  Bytes(auth),
++                                  blink::mojom::PushRegistrationStatus::
++                                      SUCCESS_FROM_PUSH_SERVICE);
 +            },
-+            channel, GURL(Text(subscription[kEndpoint])), std::move(callback),
-+            status));
++            channel, GURL(Text(subscription[kEndpoint])),
++            std::move(callback)));
 +  }
 +
 +  bool Remove(NSString* key) {
@@ -571,9 +571,7 @@ index 0000000000..6857695a54
 +    };
 +    subscriptions_[Key(item.origin, item.worker)] = subscription;
 +    Save();
-+    Finish(subscription, std::move(item.callback),
-+           blink::mojom::PushRegistrationStatus::
-+               SUCCESS_NEW_SUBSCRIPTION_FROM_PUSH_SERVICE);
++    Finish(subscription, std::move(item.callback));
 +  }
 +
 +  void Arrived(NSDictionary* message) {

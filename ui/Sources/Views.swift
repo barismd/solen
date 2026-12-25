@@ -122,7 +122,7 @@ private struct StripItem: View {
         HStack(spacing: 8) {
             if tab.isPrivate { Image(systemName: "hand.raised.fill").font(.caption2) } else { Icon(image: tab.icon, name: tab.name, size: 18) }
             Text(tab.name).font(.footnote.weight(selected ? .medium : .regular)).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-            if tab.playing { Image(systemName: "speaker.wave.2.fill").font(.caption2) }
+            if tab.playing { Image(systemName: "play.fill").font(.caption2) }
             Button(L("Close Tab"), systemImage: "xmark") { model.close(tab) }.labelStyle(.iconOnly).font(.caption2).foregroundStyle(.secondary)
         }
         .foregroundStyle(selected ? Color.primary : Color.secondary)

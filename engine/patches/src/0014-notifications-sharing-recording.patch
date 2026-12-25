@@ -239,10 +239,10 @@ index 0000000000..94a7c98866
 +#endif  // CONTENT_SHELL_BROWSER_SOLEN_SERVICES_IOS_H_
 diff --git a/content/shell/browser/solen_services_ios.mm b/content/shell/browser/solen_services_ios.mm
 new file mode 100644
-index 0000000000..8696128487
+index 0000000000..848b70f566
 --- /dev/null
 +++ b/content/shell/browser/solen_services_ios.mm
-@@ -0,0 +1,518 @@
+@@ -0,0 +1,528 @@
 +// Copyright 2026 The Solen Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -497,17 +497,27 @@ index 0000000000..8696128487
 +                                   UNNotificationCategoryOptionCustomDismissAction]];
 +    [center_ setNotificationCategories:categories_];
 +
-+    [center_ addNotificationRequest:
-+                 [UNNotificationRequest
-+                     requestWithIdentifier:base::SysUTF8ToNSString(id)
-+                                   content:content
-+                                   trigger:nil]
-+              withCompletionHandler:^(NSError* error) {
-+                if (error) {
-+                  LOG(ERROR) << "Notification not shown: "
-+                             << base::SysNSStringToUTF8(error.description);
-+                }
-+              }];
++    UNNotificationRequest* request = [UNNotificationRequest
++        requestWithIdentifier:base::SysUTF8ToNSString(id)
++                      content:content
++                      trigger:nil];
++    UNUserNotificationCenter* center = center_;
++    // The site may have its permission from a time when iOS had not asked yet.
++    // If iOS has its answer already, this returns at once.
++    [center
++        requestAuthorizationWithOptions:UNAuthorizationOptionAlert |
++                                        UNAuthorizationOptionSound
++                      completionHandler:^(BOOL granted, NSError* refused) {
++                        [center
++                            addNotificationRequest:request
++                             withCompletionHandler:^(NSError* error) {
++                               if (error) {
++                                 LOG(ERROR) << "Notification not shown: "
++                                            << base::SysNSStringToUTF8(
++                                                   error.description);
++                               }
++                             }];
++                      }];
 +  }
 +
 +  void GetDisplayed(NSString* origin, DisplayedNotificationsCallback callback) {

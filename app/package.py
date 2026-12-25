@@ -16,20 +16,21 @@ ENTITLEMENTS = {"com.apple.developer.kernel.increased-memory-limit": True, "get-
 LANGUAGES = ["en", "tr"]
 START_PAGE = "about:blank"  # The interface shows its own start page.
 SYSTEM = {
-    "/usr/lib/libSystem.B.dylib": "getenv snprintf dprintf rename open dup2 close usleep lseek ftruncate read sysctlbyname os_proc_available_memory clock_gettime_nsec_np pthread_create strstr strlen strncmp dlsym mach_task_self_ mach_vm_region memset bzero memcpy __stack_chk_fail __stack_chk_guard _dyld_image_count _dyld_get_image_header _dyld_get_image_name",
-    "/usr/lib/libobjc.A.dylib": "objc_msgSend sel_registerName",
+    "/usr/lib/libSystem.B.dylib": "getenv snprintf dprintf rename open dup2 close usleep lseek ftruncate read sysctlbyname os_proc_available_memory clock_gettime_nsec_np pthread_create strstr strlen strncmp dlsym mach_task_self_ mach_vm_region memset bzero memcpy __stack_chk_fail __stack_chk_guard _dyld_image_count _dyld_get_image_header _dyld_get_image_name __error fcntl free malloc mkdir mmap munmap unlink write",
+    "/usr/lib/libobjc.A.dylib": "objc_msgSend sel_registerName objc_getClass",
     "/System/Library/Frameworks/Foundation.framework/Foundation": "NSSetUncaughtExceptionHandler",
     "/System/Library/Frameworks/Metal.framework/Metal": "MTLCreateSystemDefaultDevice",
 }
 def run(*a): return subprocess.run([str(x) for x in a], check=True, capture_output=True, text=True).stdout
 def launcher(tmp, engine, out, sdk):
-    run(LLVM / "clang", "-target", f"arm64-apple-ios{MIN}", "-ffreestanding", "-nostdlibinc", "-Wno-incompatible-sysroot", "-Os", "-Wall", "-Werror",
-        f'-DVERSION="{VERSION} engine {ENGINE}"', f'-DSTART_PAGE="{START_PAGE}"', "-c", HERE / "launcher.c", "-o", tmp / "launcher.o")
+    objects = [tmp / f"{n}.o" for n in ("launcher", "signed_code")]
+    for o in objects: run(LLVM / "clang", "-target", f"arm64-apple-ios{MIN}", "-ffreestanding", "-nostdlibinc", "-Wno-incompatible-sysroot", "-Os", "-Wall", "-Werror",
+        f'-DVERSION="{VERSION} engine {ENGINE}"', f'-DSTART_PAGE="{START_PAGE}"', "-c", HERE / f"{o.stem}.c", "-o", o)
     stubs = []
     for i, (name, symbols) in enumerate(SYSTEM.items()):
         stubs.append(tmp / f"{i}.tbd")
         stubs[-1].write_text(f"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-ios ]\ninstall-name: '{name}'\nexports:\n  - targets: [ arm64-ios ]\n    symbols: [ {', '.join('_' + s for s in symbols.split())} ]\n...\n")
-    run(LLVM / "ld64.lld", "-arch", "arm64", "-platform_version", "ios", MIN, sdk, "-adhoc_codesign", "-fixup_chains", "-dead_strip", "-rpath", "@executable_path/Frameworks", "-o", out, tmp / "launcher.o", engine, *stubs)
+    run(LLVM / "ld64.lld", "-arch", "arm64", "-platform_version", "ios", MIN, sdk, "-adhoc_codesign", "-fixup_chains", "-dead_strip", "-rpath", "@executable_path/Frameworks", "-o", out, *objects, engine, *stubs)
 def main(source, ipa, ui=None):
     source = pathlib.Path(source); extra = {p.name for p in source.iterdir()} - set(KEEP + OPTIONAL) - DROP
     assert not extra, f"new files in the engine build, decide what to do with them: {extra}"

@@ -16,6 +16,7 @@ uint32_t _dyld_image_count(void); const Header *_dyld_get_image_header(uint32_t)
 void NSSetUncaughtExceptionHandler(void (*)(void *)); void *objc_msgSend(void *, void *, ...); void *sel_registerName(const char *);
 void *MTLCreateSystemDefaultDevice(void); void *dlsym(void *, const char *);
 extern unsigned mach_task_self_; int mach_vm_region(unsigned, uint64_t *, uint64_t *, int, void *, unsigned *, unsigned *);
+void solen_signed_code_probe(void);
 #define LOG(...) dprintf(2, "[launcher] " __VA_ARGS__)
 
 static uint64_t now_ms(void) { return clock_gettime_nsec_np(8) / 1000000; }
@@ -135,6 +136,6 @@ int main(int argc, char **argv) {
     if (i > start && extra[start] != '#' && !join(args, extra + start)) { args[n++] = extra + start; address |= extra[start] != '-'; }
   }
   if (!address) args[n++] = START_PAGE;
-  for (int i = 1; i < n; i++) LOG("switch %s\n", args[i]);
+  for (int i = 1; i < n; i++) { LOG("switch %s\n", args[i]); if (strstr(args[i], "--solen-sign-probe")) solen_signed_code_probe(); }
   return ContentAppMain(n, args);
 }

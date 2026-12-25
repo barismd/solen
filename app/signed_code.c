@@ -1,0 +1,127 @@
+// Runs machine code that Solen makes on the device, without JIT: the code becomes a library file, is signed with the user's own
+// certificate (the one LiveContainer signs apps with) and is mapped from that file, as iOS does with every library.
+// The certificate is only read when code has to be signed, stays in memory and never leaves the device.
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+typedef const void *Ref;
+int dprintf(int, const char *, ...); int snprintf(char *, size_t, const char *, ...); char *getenv(const char *); void *memcpy(void *, const void *, size_t);
+int open(const char *, int, ...); int close(int); int mkdir(const char *, int); int unlink(const char *); long write(int, const void *, size_t); int fcntl(int, int, ...);
+void *mmap(void *, size_t, int, int, int, long); int munmap(void *, size_t); int *__error(void); uint64_t clock_gettime_nsec_np(int); void *malloc(size_t); void free(void *);
+void *dlsym(void *, const char *); void *objc_msgSend(void *, void *, ...); void *sel_registerName(const char *); void *objc_getClass(const char *);
+#define LOG(...) dprintf(2, "[signed code] " __VA_ARGS__)
+#define FUNCTION(result, name, ...) result (*name)(__VA_ARGS__) = (result (*)(__VA_ARGS__))dlsym((void *)-2, #name)
+#define CONSTANT(name) (*(Ref *)dlsym((void *)-2, #name))
+enum { PAGE = 0x4000 };
+
+static void *send(void *object, const char *name) { return object ? objc_msgSend(object, sel_registerName(name)) : 0; }
+static void *send1(void *object, const char *name, const void *a) { return object ? ((void *(*)(void *, void *, const void *))objc_msgSend)(object, sel_registerName(name), a) : 0; }
+static void *string(const char *s) { return send1(objc_getClass("NSString"), "stringWithUTF8String:", s); }
+
+// iOS accepts the code only under the name of the app that runs, without the team in front ("TEAM.name").
+static void *app_name(void) {
+  FUNCTION(Ref, SecTaskCreateFromSelf, Ref);
+  FUNCTION(Ref, SecTaskCopyValueForEntitlement, Ref, Ref, Ref *);
+  if (!SecTaskCreateFromSelf || !SecTaskCopyValueForEntitlement) return 0;
+  const char *name = send((void *)SecTaskCopyValueForEntitlement(SecTaskCreateFromSelf(0), string("application-identifier"), 0), "UTF8String");
+  while (name && *name && *name != '.') name++;
+  return name && *name ? string(name + 1) : 0;
+}
+// The signer for this start of the app, or null.
+static Ref make_signer(void) {
+  void *shared = objc_getClass("LCSharedUtils");
+  if (!shared) { LOG("not inside LiveContainer\n"); return 0; }
+  void *defaults = send1(send(objc_getClass("NSUserDefaults"), "alloc"), "initWithSuiteName:", send(shared, "appGroupID"));
+  void *data = send1(defaults, "objectForKey:", string("LCCertificateData"));
+  if (!data) data = send1(send(objc_getClass("NSUserDefaults"), "standardUserDefaults"), "objectForKey:", string("LCCertificateData"));
+  void *password = send(shared, "certificatePassword");
+  LOG("certificate %s, password %s\n", data ? "found" : "missing", password ? "found" : "missing");
+  if (!data) return 0;
+  FUNCTION(int, SecPKCS12Import, Ref, Ref, Ref *);
+  FUNCTION(int, SecCodeSignerCreate, Ref, uint32_t, Ref *);
+  if (!SecPKCS12Import || !SecCodeSignerCreate) { LOG("no signing functions\n"); return 0; }
+  Ref items = 0; int status = -1;
+  for (int i = 0; i < 2 && status; i++) {
+    void *options = send(objc_getClass("NSMutableDictionary"), "dictionary");
+    ((void (*)(void *, void *, Ref, Ref))objc_msgSend)(options, sel_registerName("setObject:forKey:"), i || !password ? string("") : password, CONSTANT(kSecImportExportPassphrase));
+    Ref *memory = dlsym((void *)-2, "kSecImportToMemoryOnly");
+    if (memory) ((void (*)(void *, void *, Ref, Ref))objc_msgSend)(options, sel_registerName("setObject:forKey:"), CONSTANT(kCFBooleanTrue), *memory);
+    status = SecPKCS12Import(data, options, &items);
+  }
+  void *identity = send1(send((void *)items, "firstObject"), "objectForKey:", status ? 0 : CONSTANT(kSecImportItemIdentity));
+  if (!identity) { LOG("cannot open the certificate: %d\n", status); return 0; }
+  void *name = app_name(); if (!name) { LOG("the app has no name\n"); return 0; }
+  void *parameters = send(objc_getClass("NSMutableDictionary"), "dictionary");
+  ((void (*)(void *, void *, Ref, Ref))objc_msgSend)(parameters, sel_registerName("setObject:forKey:"), identity, CONSTANT(kSecCodeSignerIdentity));
+  ((void (*)(void *, void *, Ref, Ref))objc_msgSend)(parameters, sel_registerName("setObject:forKey:"), name, CONSTANT(kSecCodeSignerIdentifier));
+  Ref signer = 0; status = SecCodeSignerCreate(parameters, 0, &signer);
+  if (status) LOG("no signer: %d\n", status);
+  return signer;
+}
+
+// A library with nothing but code, which starts at file offset PAGE.
+static bool write_library(const char *path, const void *code, size_t size) {
+  size_t text = PAGE + ((size + PAGE - 1) & ~(size_t)(PAGE - 1));
+  uint32_t head[PAGE / 4]; for (int i = 0; i < PAGE / 4; i++) head[i] = 0;
+  uint32_t *w = head; const uint32_t start[] = {0xfeedfacf, 0x100000c, 0, 6, 7, 0, 0x100085, 0}; memcpy(w, start, 32); w += 8;
+#define SEGMENT64(name, address, length, offset, bytes, protection, sections) do { w[0] = 0x19; w[1] = 72 + 80 * (sections); memcpy(w + 2, name "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16); \
+    uint64_t v[] = {address, length, offset, bytes}; memcpy(w + 6, v, 32); w[14] = w[15] = protection; w[16] = sections; w[17] = 0; w += 18; } while (0)
+  SEGMENT64("__TEXT", 0, text, 0, text, 5, 1);
+  memcpy(w, "__text\0\0\0\0\0\0\0\0\0\0__TEXT\0\0\0\0\0\0\0\0\0", 32); { uint64_t v[] = {PAGE, size}; memcpy(w + 8, v, 16); } w[12] = PAGE; w[13] = 14; w[16] = 0x80000400; w += 20;
+  SEGMENT64("__LINKEDIT", text, PAGE, text, 16, 1, 0);
+  const uint32_t rest[] = {0xd, 48, 24, 0, 0x10000, 0x10000, 0x6f732f40, 0x2e6e656c, 0x696c7964, 0x62, 0, 0,  // LC_ID_DYLIB "@/solen.dylib"
+                           0x32, 24, 2, 26 << 16, 26 << 16, 0, 2, 24, (uint32_t)text, 0, (uint32_t)text, 16,   // LC_BUILD_VERSION, LC_SYMTAB
+                           0xb, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,                      // LC_DYSYMTAB
+                           0x1b, 24, 0x4c6f5365, 0x4e000000, (uint32_t)size, (uint32_t)clock_gettime_nsec_np(8)};  // LC_UUID
+  memcpy(w, rest, sizeof rest); w += sizeof rest / 4; head[5] = (uint32_t)((w - head - 8) * 4);
+  int fd = open(path, 0x601, 0700); if (fd < 0) return false;  // O_WRONLY | O_CREAT | O_TRUNC
+  static const char zero[PAGE]; size_t pad = text - PAGE - size;
+  bool ok = write(fd, head, PAGE) == PAGE && write(fd, code, size) == (long)size && write(fd, zero, pad) == (long)pad && write(fd, zero, 16) == 16;
+  close(fd); return ok;
+}
+static bool sign(Ref signer, const char *path) {
+  FUNCTION(int, SecStaticCodeCreateWithPathAndAttributes, Ref, uint32_t, Ref, Ref *);
+  FUNCTION(int, SecCodeSignerAddSignatureWithErrors, Ref, Ref, uint32_t, Ref *);
+  FUNCTION(void, CFRelease, Ref);
+  Ref code = 0, error = 0;
+  int status = SecStaticCodeCreateWithPathAndAttributes(send1(objc_getClass("NSURL"), "fileURLWithPath:", string(path)), 0, send(objc_getClass("NSDictionary"), "dictionary"), &code);
+  if (!status) status = SecCodeSignerAddSignatureWithErrors(signer, code, 0, &error);
+  if (status) LOG("not signed: %d %s\n", status, error ? (const char *)send(send((void *)error, "description"), "UTF8String") : "");
+  if (code) CFRelease(code);
+  return !status;
+}
+// Maps the code of a signed library to `address` (null: anywhere).
+static void *map_library(const char *path, void *address, size_t size) {
+  int fd = open(path, 0); if (fd < 0) return 0;
+  uint32_t *head = mmap(0, PAGE, 1, 2, fd, 0), *c = head + 8, offset = 0, bytes = 0;
+  for (uint32_t i = 0; i < head[4]; i++, c += c[1] / 4) if (c[0] == 0x1d) { offset = c[2]; bytes = c[3]; }
+  munmap(head, PAGE);
+  struct { long start; void *blob; size_t size, struct_size; char hash[20]; int type; } signature = {0, (void *)(uintptr_t)offset, bytes, 0, {0}, 0};
+  int added = fcntl(fd, 97, &signature), why = added ? *__error() : 0;  // F_ADDFILESIGS_RETURN
+  char message[512] = ""; struct { long start; size_t size; void *text; } check = {0, sizeof message, message};
+  int valid = fcntl(fd, 98, &check);  // F_CHECK_LV: may this app load the file?
+  void *p = mmap(address, size, 5, address ? 0x12 : 2, fd, PAGE);  // PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED
+  LOG("signature %u bytes, added %d (%d), covers %ld, library check %d %s, mapped %p (%d)\n", bytes, added, why, signature.start, valid, message, p, p == (void *)-1 ? *__error() : 0);
+  close(fd); return p == (void *)-1 ? 0 : p;
+}
+void solen_signed_code_probe(void) {
+  uint64_t t[6]; t[0] = clock_gettime_nsec_np(8);
+  Ref signer = make_signer(); if (!signer) return;
+  char path[1024]; snprintf(path, sizeof path, "%s/Library/Caches/solen-code", getenv("HOME")); mkdir(path, 0700);
+  snprintf(path, sizeof path, "%s/Library/Caches/solen-code/probe.dylib", getenv("HOME"));
+  for (int round = 0; round < 4; round++) {
+    size_t size = round < 2 ? 64 : round == 2 ? 4 << 20 : 32 << 20;
+    uint32_t *code = malloc(size); for (size_t i = 0; i < size / 4; i++) code[i] = 0xd503201f + (round > 1 ? ((uint32_t)i & 0xffff) << 5 & 0 : 0);
+    code[size / 4 - 2] = 0x52800540 + (uint32_t)round * 32; code[size / 4 - 1] = 0xd65f03c0;  // mov w0, 42 + round; ret
+    unlink(path); t[1] = clock_gettime_nsec_np(8);
+    if (!write_library(path, code, size)) { LOG("cannot write %d\n", *__error()); return; }
+    t[2] = clock_gettime_nsec_np(8); bool ok = sign(signer, path); t[3] = clock_gettime_nsec_np(8); if (!ok) return;
+    void *place = mmap(0, size + PAGE, 3, 0x1002, -1, 0);  // Ordinary memory first, as the engine would have it.
+    int (*run)(void) = (int (*)(void))map_library(path, place, size); t[4] = clock_gettime_nsec_np(8);
+    if (!run) return;
+    LOG("calling\n"); run = (int (*)(void))((char *)run + size - 8); int result = run(); t[5] = clock_gettime_nsec_np(8);
+    LOG("RESULT %d for %zu bytes: write %llu us, sign %llu us, map %llu us, run %llu us, signer %llu us\n", result, size, (t[2] - t[1]) / 1000, (t[3] - t[2]) / 1000, (t[4] - t[3]) / 1000, (t[5] - t[4]) / 1000, (t[1] - t[0]) / 1000);
+    free(code);
+  }
+}

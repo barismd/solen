@@ -109,7 +109,7 @@ extension Tab {
 
     /// The whole page as a PDF file made of pictures; the engine itself has no printing on iOS.
     /// `known`: a page has only one debugger, so one that an extension uses serves here too.
-    func pdf(with known: Debugger?) async -> Data? {
+    @MainActor func pdf(with known: Debugger?) async -> Data? {
         guard let page, let debugger = known ?? Debugger(page) else { return nil }
         defer { if known == nil { debugger.end() } }
         guard let sizes = await debugger.send("Page.getLayoutMetrics"),
@@ -362,7 +362,7 @@ struct TransferRow: View {
 /// The HTML format that every desktop browser reads and writes.
 enum BookmarkFile {
     static func read(_ text: String) -> [Page] {
-        text.matches(of: #/(?i)<a\s[^>]*?href="([^"]+)"[^>]*>(.*?)</a>/#).compactMap { found in
+        text.matches(of: #/(?i)<a\s[^>]*?href="([^"]+)"[^>]*>(.*?)</a>/#).compactMap { found -> Page? in
             let address = plain(String(found.1))
             guard address.hasPrefix("http") else { return nil }
             let title = plain(found.2.replacing(#/<[^>]*>/#, with: ""))

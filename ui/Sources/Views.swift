@@ -1,3 +1,4 @@
+import QuickLook
 import SwiftUI
 
 struct Icon: View {
@@ -207,6 +208,7 @@ struct PanelView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var search = ""
     @State private var files: [URL] = []
+    @State private var shownFile: URL?
     @State private var confirming = false
 
     var body: some View {
@@ -236,7 +238,18 @@ struct PanelView: View {
         case .downloads:
             List {
                 ForEach(files, id: \.self) { file in
-                    ShareLink(item: file) { Label(file.lastPathComponent, systemImage: "doc") }
+                    Button { shownFile = file } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "doc").font(.title3).foregroundStyle(.tint)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(file.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                                Text(details(of: file)).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 0)
+                            ShareLink(item: file).labelStyle(.iconOnly).buttonStyle(.borderless)
+                        }
+                    }
+                    .foregroundStyle(.primary)
                 }
                 .onDelete { offsets in
                     for index in offsets { try? FileManager.default.removeItem(at: files[index]) }
@@ -245,6 +258,7 @@ struct PanelView: View {
             }
             .overlay { if files.isEmpty { ContentUnavailableView(L("No downloads"), systemImage: "arrow.down.circle") } }
             .onAppear(perform: readFiles)
+            .quickLookPreview($shownFile, in: files)
             .navigationTitle(L("Downloads"))
         case .settings:
             Form {
@@ -274,6 +288,14 @@ struct PanelView: View {
 
     private func readFiles() {
         let folder = URL.documentsDirectory.appending(path: "Downloads")
-        files = ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []).filter { $0.pathExtension != "crdownload" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        files = ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey])) ?? [])
+            .filter { $0.pathExtension != "crdownload" }.sorted { date(of: $0) > date(of: $1) }
+    }
+
+    private func date(of file: URL) -> Date { (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast }
+
+    private func details(of file: URL) -> String {
+        let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        return size.formatted(.byteCount(style: .file)) + " · " + date(of: file).formatted(date: .abbreviated, time: .shortened)
     }
 }

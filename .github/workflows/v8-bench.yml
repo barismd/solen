@@ -1,0 +1,52 @@
+name: V8 bench
+# Runs JetStream 3 in V8's own shell on an Apple Silicon Mac: what do V8 switches, patches and tiers cost or bring without an iPad?
+# First "build" makes the shell and keeps it as an artifact; later runs take it with "from_run".
+on:
+  workflow_dispatch:
+    inputs:
+      from_run: { description: "Run whose d8 is used; empty builds a new one", default: "" }
+      configs: { description: "name=switches; name=switches; ...", default: "jitless=--jitless --wasm-jitless" }
+      tests: { description: "Regular expression of test names", default: "." }
+      seconds: { description: "Time limit of one test", default: "240" }
+permissions:
+  contents: read
+  actions: read
+concurrency: { group: "v8-bench-${{ github.run_id }}" }
+jobs:
+  build:
+    if: inputs.from_run == ''
+    runs-on: macos-26
+    timeout-minutes: 340
+    env: { DEPOT_TOOLS_METRICS: 0, DEPOT_TOOLS_UPDATE: 0 }
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          mkdir -p "$RUNNER_TEMP/w" && cd "$RUNNER_TEMP/w"
+          git clone -q --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git
+          export PATH="$PWD/depot_tools:$PATH"; depot_tools/ensure_bootstrap
+          rev="$(curl -sf "https://chromium.googlesource.com/chromium/src/+/refs/tags/$(cat "$GITHUB_WORKSPACE/engine/VERSION")/DEPS?format=TEXT" | base64 -d | sed -n "s/.*'v8_revision': '\(.*\)'.*/\1/p")"
+          echo "V8 $rev"
+          printf 'solutions = [{"name": "v8", "url": "https://chromium.googlesource.com/v8/v8.git", "managed": False, "custom_deps": {}}]\ntarget_os = ["mac"]\n' > .gclient
+          gclient sync --no-history --shallow -D --revision "v8@$rev" > sync.log 2>&1 || { tail -40 sync.log; exit 1; }
+          cd v8; for p in "$GITHUB_WORKSPACE"/engine/patches/v8/*.patch; do git apply --whitespace=nowarn "$p"; done
+          mkdir -p out/b; cp "$GITHUB_WORKSPACE/engine/d8.gn" out/b/args.gn
+          n=third_party/ninja/ninja; [ -x "$n" ] || { brew install ninja > /dev/null; n=ninja; }
+          buildtools/mac/gn gen out/b && "$n" -C out/b d8 | tail -15
+          mkdir "$RUNNER_TEMP/d8"; cp out/b/d8 "$RUNNER_TEMP/d8/"; cp out/b/*.bin out/b/*.dat "$RUNNER_TEMP/d8/" 2>/dev/null || true; ls -la "$RUNNER_TEMP/d8"
+      - uses: actions/upload-artifact@v4
+        with: { name: d8, path: "${{ runner.temp }}/d8", retention-days: 60 }
+  bench:
+    needs: build
+    if: always() && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: macos-26
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with: { name: d8, path: "${{ runner.temp }}/d8", run-id: "${{ inputs.from_run || github.run_id }}", github-token: "${{ github.token }}" }
+      - run: git clone -q --depth 1 https://github.com/WebKit/JetStream.git "$RUNNER_TEMP/JetStream"
+      - run: python3 engine/v8_bench.py "$RUNNER_TEMP/d8/d8" "$RUNNER_TEMP/JetStream" "$RUNNER_TEMP/out"
+        env: { CONFIGS: "${{ inputs.configs }}", TESTS: "${{ inputs.tests }}", SECONDS_PER_TEST: "${{ inputs.seconds }}" }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: results, path: "${{ runner.temp }}/out", retention-days: 60 }

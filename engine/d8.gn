@@ -1,0 +1,10 @@
+# V8's shell for v8-bench.yml: the choices of args.gn and release.gn that concern V8.
+target_cpu="arm64"
+is_debug=false
+is_official_build=false
+symbol_level=0
+use_siso=false
+v8_enable_sandbox=false
+cppgc_enable_caged_heap=false
+v8_enable_drumbrake=true
+v8_drumbrake_bounds_checks=true

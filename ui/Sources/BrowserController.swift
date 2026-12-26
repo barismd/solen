@@ -373,27 +373,36 @@ final class BrowserController: UIViewController {
         func item(_ name: String, _ symbol: String, on: Bool = false, _ action: @escaping () -> Void) -> UIAction {
             UIAction(title: L(name), image: UIImage(systemName: symbol), state: on ? .on : .off) { _ in action() }
         }
+        /// Three beside each other with their names, so that everything fits without scrolling.
+        func row(_ items: [UIMenuElement]) -> UIMenu {
+            let row = UIMenu(options: .displayInline, children: items)
+            row.preferredElementSize = .medium
+            return row
+        }
+        var first = [item("New Tab", "plus.square") { [model] in model.open("") }, item("New Private Tab", "hand.raised") { [model] in model.open("", isPrivate: true) }]
         var page: [UIMenuElement] = []
         if !tab.address.isEmpty {
+            first.append(item("Share", "square.and.arrow.up") { [weak self] in self?.share() })
             let marked = model.isBookmarked(tab.address)
-            page = [
-                item("Share", "square.and.arrow.up") { [weak self] in self?.share() },
-                item(marked ? "Remove Bookmark" : "Add Bookmark", marked ? "bookmark.slash" : "bookmark") { [model] in model.toggleBookmark(tab) },
-                item("Find on Page", "magnifyingglass") { [weak self] in self?.beginFind() },
-                item("Desktop Site", "desktopcomputer", on: tab.page?.desktopSite == true) { tab.page?.desktopSite.toggle() },
-            ]
-            if !tab.isPrivate { page.insert(item("Add to Reading List", "eyeglasses") { [model] in model.addReading(tab.name, tab.address) }, at: 2) }
+            if tab.playing { page.append(item("Picture in Picture", "pip.enter") { tab.page?.enterPictureInPicture() }) }
+            page.append(item(marked ? "Remove Bookmark" : "Add Bookmark", marked ? "bookmark.slash" : "bookmark") { [model] in model.toggleBookmark(tab) })
+            if !tab.isPrivate { page.append(item("Add to Reading List", "eyeglasses") { [model] in model.addReading(tab.name, tab.address) }) }
+            page.append(item("Find on Page", "magnifyingglass") { [weak self] in self?.beginFind() })
             page += pageTools(tab)
-            if !tab.isPrivate { page.append(item("Open with WebKit", "safari", on: tab.webKit) { [model] in model.switchEngine(tab) }) }
-            if tab.playing { page.insert(item("Picture in Picture", "pip.enter") { tab.page?.enterPictureInPicture() }, at: 0) }
+            var more = [item("Desktop Site", "desktopcomputer", on: tab.page?.desktopSite == true) { tab.page?.desktopSite.toggle() }]
+            if tab.page?.responds(to: #selector(getter: SolenTab.zoom)) == true { more.append(item("Website Settings", "slider.horizontal.3") { [weak self] in self?.showSite(tab) }) }
+            if tab.canPrint {
+                more.append(item("Print or Save as PDF", "printer") { [weak self] in self?.printPage(tab) })
+                more.append(item("Save Page", "square.and.arrow.down") { [weak self] in self?.savePage(tab) })
+                more.append(item("Developer Tools", "hammer") { [weak self] in self?.toggleTools() })
+            }
+            if !tab.isPrivate { more.append(item("Open with WebKit", "safari", on: tab.webKit) { [model] in model.switchEngine(tab) }) }
+            page.append(UIMenu(title: L("More Tools"), image: UIImage(systemName: "ellipsis.circle"), children: more))
         }
         return [
-            UIMenu(options: .displayInline, children: [
-                item("New Tab", "plus") { [model] in model.open("") },
-                item("New Private Tab", "hand.raised") { [model] in model.open("", isPrivate: true) },
-            ]),
+            row(first),
             UIMenu(options: .displayInline, children: page),
-            UIMenu(options: .displayInline, children: [
+            row([
                 item("Bookmarks", "book") { [weak self] in self?.showPanel(.bookmarks) },
                 item("Reading List", "list.bullet.rectangle") { [weak self] in self?.showPanel(.reading) },
                 item("History", "clock") { [weak self] in self?.showPanel(.history) },
@@ -422,15 +431,9 @@ final class BrowserController: UIViewController {
                 item("Actual Size", "1.magnifyingglass", .keepsMenuPresented) { tab.setZoom(1) },
                 item("Larger", "textformat.size.larger", .keepsMenuPresented) { tab.changeZoom(by: 1) },
             ])
-            row.preferredElementSize = .medium
+            row.preferredElementSize = .small
             tools.append(row)
         }
-        if tab.canPrint {
-            tools.append(item("Print or Save as PDF", "printer") { [weak self] in self?.printPage(tab) })
-            tools.append(item("Save Page", "square.and.arrow.down") { [weak self] in self?.savePage(tab) })
-            tools.append(item("Developer Tools", "hammer") { [weak self] in self?.toggleTools() })
-        }
-        if tab.page?.responds(to: #selector(getter: SolenTab.zoom)) == true { tools.append(item("Website Settings", "slider.horizontal.3") { [weak self] in self?.showSite(tab) }) }
         return tools
     }
 

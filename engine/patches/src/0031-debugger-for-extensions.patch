@@ -1,0 +1,54 @@
+diff --git a/solen/extensions/api/BUILD.gn b/solen/extensions/api/BUILD.gn
+index ed281bb..90dc6f3 100644
+--- a/solen/extensions/api/BUILD.gn
++++ b/solen/extensions/api/BUILD.gn
+@@ -19,6 +19,7 @@ action("generate_schemas") {
+     "//chrome/common/extensions/api/commands.json",
+     "//chrome/common/extensions/api/content_settings.json",
+     "//chrome/common/extensions/api/context_menus.json",
++    "//chrome/common/extensions/api/debugger.json",
+     "//chrome/common/extensions/api/downloads.webidl",
+     "//chrome/common/extensions/api/downloads_internal.webidl",
+     "//chrome/common/extensions/api/extension.json",
+diff --git a/solen/extensions/api/_api_features.json b/solen/extensions/api/_api_features.json
+index 8ea1f16..2bc062b 100644
+--- a/solen/extensions/api/_api_features.json
++++ b/solen/extensions/api/_api_features.json
+@@ -37,6 +37,10 @@
+     "dependencies": ["permission:contextMenus"],
+     "contexts": ["privileged_extension"]
+   },
++  "debugger": {
++    "dependencies": ["permission:debugger"],
++    "contexts": ["privileged_extension"]
++  },
+   "downloads": {
+     "dependencies": ["permission:downloads"],
+     "contexts": ["privileged_extension"]
+diff --git a/solen/extensions/api/_permission_features.json b/solen/extensions/api/_permission_features.json
+index 0a771a4..483cdd9 100644
+--- a/solen/extensions/api/_permission_features.json
++++ b/solen/extensions/api/_permission_features.json
+@@ -32,6 +32,7 @@
+     "channel": "stable",
+     "extension_types": ["extension", "legacy_packaged_app"]
+   },
++  "debugger": {"channel": "stable", "extension_types": ["extension"]},
+   "downloads": {"channel": "stable", "extension_types": ["extension"]},
+   "downloads.open": {"channel": "stable", "extension_types": ["extension"]},
+   "downloads.shelf": {"channel": "stable", "extension_types": ["extension"]},
+diff --git a/solen/extensions/solen_extensions_api_provider.cc b/solen/extensions/solen_extensions_api_provider.cc
+index 2ac2a16..a81fdda 100644
+--- a/solen/extensions/solen_extensions_api_provider.cc
++++ b/solen/extensions/solen_extensions_api_provider.cc
+@@ -28,6 +28,10 @@ constexpr APIPermissionInfo::InitInfo kPermissions[] = {
+     {APIPermissionID::kBrowsingData, "browsingData"},
+     {APIPermissionID::kContentSettings, "contentSettings"},
+     {APIPermissionID::kContextMenus, "contextMenus"},
++    {APIPermissionID::kDebugger, "debugger",
++     APIPermissionInfo::kFlagImpliesFullURLAccess |
++         APIPermissionInfo::kFlagCannotBeOptional |
++         APIPermissionInfo::kFlagRequiresManagementUIWarning},
+     {APIPermissionID::kDownloads, "downloads"},
+     {APIPermissionID::kDownloadsOpen, "downloads.open"},
+     {APIPermissionID::kDownloadsShelf, "downloads.shelf"},

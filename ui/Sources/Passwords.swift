@@ -3,7 +3,7 @@ import SwiftUI
 import UIKit
 
 /// Sign-ins that the user saved. They stay in the Keychain of this device; iOS itself asks for Face ID, Touch ID or the passcode before it gives out a password.
-struct Login: Identifiable, Hashable {
+struct Login: Identifiable, Hashable, Codable {
     let host, user: String
     var id: String { host + "\n" + user }
 }
@@ -23,35 +23,40 @@ enum Passwords {
         return parts.count == 4 && host.allSatisfy { $0.isNumber || $0 == "." } && (parts[0] == 10 || parts[0] == 127 || (parts[0] == 192 && parts[1] == 168) || (parts[0] == 172 && (16...31).contains(parts[1])))
     }
 
-    private static func query(_ login: Login?) -> [CFString: Any] {
-        var query: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: service]
-        query[kSecAttrAccount] = login?.id
-        return query
-    }
+    private static func query(_ login: Login) -> [CFString: Any] { [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: login.id] }
 
-    /// Names only; this needs no Face ID.
+    // iOS asks for Face ID even for the name of a protected entry, so the names have an entry of their own.
+    private static let names: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: "solen.password-names", kSecAttrAccount: "all"]
+
     static func all() -> [Login] {
-        var query = query(nil), found: CFTypeRef?
-        query[kSecMatchLimit] = kSecMatchLimitAll
-        query[kSecReturnAttributes] = true
-        guard SecItemCopyMatching(query as CFDictionary, &found) == errSecSuccess, let items = found as? [[CFString: Any]] else { return [] }
-        return items.compactMap { item in
-            let parts = (item[kSecAttrAccount] as? String ?? "").split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
-            return parts.count == 2 ? Login(host: parts[0], user: parts[1]) : nil
-        }.sorted { ($0.host, $0.user) < ($1.host, $1.user) }
+        var found: CFTypeRef?
+        guard SecItemCopyMatching(names.merging([kSecReturnData: true]) { $1 } as CFDictionary, &found) == errSecSuccess, let data = found as? Data else { return [] }
+        return (try? JSONDecoder().decode([Login].self, from: data)) ?? []
     }
 
-    @discardableResult static func save(_ login: Login, _ password: String) -> Bool {
-        remove(login)
-        var item = query(login)
-        item[kSecValueData] = Data(password.utf8)
+    private static func keep(_ logins: [Login]) {
+        guard let data = try? JSONEncoder().encode(logins.sorted { ($0.host, $0.user) < ($1.host, $1.user) }) else { return }
+        SecItemDelete(names as CFDictionary)
+        SecItemAdd(names.merging([kSecValueData: data, kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]) { $1 } as CFDictionary, nil)
+    }
+
+    @discardableResult static func save(_ login: Login, _ password: String) -> Bool { save([login: password]) == 1 }
+
+    static func save(_ passwords: [Login: String]) -> Int {
         // Without a passcode there is nothing iOS could ask for, and nothing is saved.
-        guard let guarded = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .userPresence, nil) else { return false }
-        item[kSecAttrAccessControl] = guarded
-        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+        guard let guarded = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .userPresence, nil) else { return 0 }
+        let saved = passwords.filter { login, password in
+            SecItemDelete(query(login) as CFDictionary)
+            return SecItemAdd(query(login).merging([kSecValueData: Data(password.utf8), kSecAttrAccessControl: guarded]) { $1 } as CFDictionary, nil) == errSecSuccess
+        }
+        keep(Array(Set(all()).union(saved.keys)))
+        return saved.count
     }
 
-    static func remove(_ login: Login) { SecItemDelete(query(login) as CFDictionary) }
+    static func remove(_ gone: [Login]) {
+        gone.forEach { SecItemDelete(query($0) as CFDictionary) }
+        keep(all().filter { !gone.contains($0) })
+    }
 
     /// iOS asks the user first. `context` lets one answer serve several passwords.
     static func read(_ login: Login, _ context: LAContext = LAContext()) async -> String? {
@@ -75,10 +80,12 @@ enum Passwords {
         guard let names = rows.first?.map({ $0.lowercased() }) else { return 0 }
         func column(_ wanted: [String]) -> Int? { names.firstIndex { wanted.contains($0) } }
         guard let site = column(["url", "website", "login_uri", "web site"]), let user = column(["username", "login_username", "user name", "login name"]), let password = column(["password", "login_password"]) else { return 0 }
-        return rows.dropFirst().filter { row in
-            guard row.count > max(site, user, password), !row[password].isEmpty, let host = host(of: row[site].contains("://") ? row[site].replacingOccurrences(of: "http://", with: "https://") : "https://" + row[site]) else { return false }
-            return save(Login(host: host, user: row[user]), row[password])
-        }.count
+        var passwords: [Login: String] = [:]
+        for row in rows.dropFirst() {
+            guard row.count > max(site, user, password), !row[password].isEmpty, let host = host(of: row[site].contains("://") ? row[site].replacingOccurrences(of: "http://", with: "https://") : "https://" + row[site]) else { continue }
+            passwords[Login(host: host, user: row[user])] = row[password]
+        }
+        return save(passwords)
     }
 
     static func table(_ text: String) -> [[String]] {
@@ -224,7 +231,7 @@ struct PasswordList: View {
                     }
                 }
                 .onDelete { offsets in
-                    offsets.map { found[$0] }.forEach(Passwords.remove)
+                    Passwords.remove(offsets.map { found[$0] })
                     logins = Passwords.all()
                 }
             } footer: { if !logins.isEmpty { Text(L("Passwords stay on this device, protected by its passcode.")) } }

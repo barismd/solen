@@ -1,3 +1,61 @@
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index 87a24c4..6937e8a 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -52,6 +52,7 @@
+ #include "components/viz/common/frame_sinks/copy_output_result.h"
+ #include "content/public/common/isolated_world_ids.h"
+ #include "content/public/common/stop_find_action.h"
++#include "content/public/common/url_constants.h"
+ #include "content/shell/browser/shell.h"
+ #include "content/shell/browser/shell_browser_context.h"
+ #include "content/shell/browser/shell_content_browser_client.h"
+@@ -77,6 +78,7 @@
+ #include "ui/gfx/geometry/size.h"
+ #include "ui/gfx/native_ui_types.h"
+ #include "url/gurl.h"
++#include "url/origin.h"
+ #include "url/scheme_host_port.h"
+ 
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+@@ -783,6 +785,37 @@ class SolenDebugger : public DevToolsAgentHostClient {
+       }
+     });
+   }
++  // Extensions talk through this connection, so it has the limits that Chrome
++  // sets for them: no local files, no other targets, and only websites, but not
++  // the store that installs extensions.
++  bool IsTrusted() override { return false; }
++  bool MayReadLocalFiles() override { return false; }
++  bool MayWriteLocalFiles() override { return false; }
++  bool AllowUnsafeOperations() override { return false; }
++  bool MayAttachToURL(const GURL& url, bool is_webui) override {
++    const GURL origin =
++        url.SchemeIsBlob() ? url::Origin::Create(url).GetURL() : url;
++    if (origin.SchemeIsHTTPOrHTTPS()) {
++      return origin.host() != "chromewebstore.google.com" &&
++             !(origin.host() == "chrome.google.com" &&
++               origin.path().starts_with("/webstore"));
++    }
++    return !is_webui &&
++           (origin.is_empty() || origin.SchemeIs(url::kAboutScheme) ||
++            origin.SchemeIs(url::kDataScheme) ||
++            origin == GURL(kUnreachableWebDataURL));
++  }
++  bool MayAttachToRenderFrameHost(RenderFrameHost* frame) override {
++    bool allowed = true;
++    frame->ForEachRenderFrameHostWithAction(
++        [this, &allowed](RenderFrameHost* inner) {
++          allowed = MayAttachToURL(inner->GetLastCommittedURL(),
++                                   /*is_webui=*/false);
++          return allowed ? RenderFrameHost::FrameIterationAction::kContinue
++                         : RenderFrameHost::FrameIterationAction::kStop;
++        });
++    return allowed;
++  }
+   void AgentHostClosed(DevToolsAgentHost* host) override {
+     attached_ = false;
+     Receive receive = receive_;
 diff --git a/extensions/renderer/resources/BUILD.gn b/extensions/renderer/resources/BUILD.gn
 index 43d0f50..237f74d 100644
 --- a/extensions/renderer/resources/BUILD.gn

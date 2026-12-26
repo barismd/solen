@@ -73,19 +73,24 @@ struct Suggestions: View {
     var searches: [String] = []
     let open: (String) -> Void
     let search: (String) -> Void
+    var height: CGFloat { CGFloat(searches.count * 44 + pages.count * 58) }
     var body: some View {
         List {
             ForEach(searches, id: \.self) { text in
                 Button { search(text) } label: {
-                    HStack(spacing: 12) { Image(systemName: "magnifyingglass").foregroundStyle(.secondary).frame(width: 30); Text(text).lineLimit(1).foregroundStyle(Color.primary) }.frame(height: 30)
+                    HStack(spacing: 12) { Image(systemName: "magnifyingglass").foregroundStyle(.secondary).frame(width: 30); Text(text).lineLimit(1).foregroundStyle(Color.primary) }.frame(height: 44)
                 }
             }
+            .listRowBackground(Color.clear).listRowInsets(.init(top: 0, leading: 16, bottom: 0, trailing: 16))
             ForEach(pages) { page in
-                Button { open(page.address) } label: { PageRow(page: page).frame(height: 38) }
+                Button { open(page.address) } label: { PageRow(page: page).frame(height: 58) }
             }
+            .listRowBackground(Color.clear).listRowInsets(.init(top: 0, leading: 16, bottom: 0, trailing: 16))
         }
         .listStyle(.plain)
-        .background(.background)
+        .environment(\.defaultMinListRowHeight, 0)
+        .scrollContentBackground(.hidden)
+        .background(.thickMaterial)
     }
 }
 

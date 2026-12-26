@@ -163,7 +163,7 @@ final class BrowserController: UIViewController {
         startPage.view.frame = pageArea.frame
         failure?.view.frame = pageArea.frame
         suggestions.view.frame = isWide
-            ? CGRect(x: safe.minX + 80, y: bar.frame.maxY, width: safe.width - 160, height: min(CGFloat(suggestions.rootView.pages.count) * 68, pageArea.frame.height))
+            ? CGRect(x: safe.minX + 80, y: bar.frame.maxY, width: safe.width - 160, height: min(suggestions.rootView.height, view.bounds.height - keyboard - bar.frame.maxY - 12))
             : CGRect(x: 0, y: 0, width: view.bounds.width, height: bar.frame.minY)
         findBar?.frame = addressBar.convert(addressBar.bounds, to: bar)
     }
@@ -270,23 +270,26 @@ final class BrowserController: UIViewController {
 
     private func edited(_ text: String?) {
         asking?.cancel()
-        suggestions.rootView.searches = []
-        if model.extensions.typed(text) { return suggest([]) }
+        // The last ones stay until there are new ones, so that the list does not jump.
+        if text?.isEmpty != false || model.current?.isPrivate == true { suggestions.rootView.searches = [] }
+        if model.extensions.typed(text) { suggestions.rootView.searches = []; return suggest([]) }
         suggest(text.map(model.suggestions))
         guard let text, !text.isEmpty else { return }
         asking = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(150))
             guard !Task.isCancelled, let found = await self?.model.searches(for: text), !Task.isCancelled, let self else { return }
             suggestions.rootView.searches = found
-            if !found.isEmpty { suggestions.view.isHidden = false; startPage.view.isHidden = true; view.setNeedsLayout() }
+            suggest(suggestions.rootView.pages)
         }
     }
 
     /// Pages below the text in the address field; nil ends it.
     func suggest(_ found: [Page]?) {
         let pages = found ?? []
-        suggestions.view.isHidden = found == nil || (isWide && pages.isEmpty)
         suggestions.rootView.pages = pages
+        suggestions.view.isHidden = found == nil || (isWide && pages.isEmpty && suggestions.rootView.searches.isEmpty)
+        suggestions.view.layer.cornerRadius = isWide ? 22 : 0
+        suggestions.view.clipsToBounds = true
         startPage.view.isHidden = model.current?.address.isEmpty == false || !suggestions.view.isHidden
         view.setNeedsLayout()
         UIView.animate(withDuration: 0.2) { self.view.layoutIfNeeded() }

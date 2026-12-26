@@ -180,7 +180,7 @@ final class BrowserController: UIViewController {
             }
         }
         if let tools, let panel = tools.navigationController, panel.parent === self {
-            panel.view.isHidden = !isWide || fullscreen || model.current !== tools.tab
+            panel.view.isHidden = !isWide || fullscreen || model.current !== tools.examined
             if !panel.view.isHidden {
                 let height = (pageArea.frame.height * 0.5).rounded()
                 pageArea.frame.size.height -= height

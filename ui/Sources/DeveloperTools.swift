@@ -3,7 +3,7 @@ import UIKit
 /// Chrome's developer tools for one tab. The Chromium project serves their pages for each version of the engine; what they ask
 /// and hear goes through this app. No network port is open for it.
 final class DeveloperTools: UIViewController {
-    let tab: Tab
+    let examined: Tab
     /// The page of the tools, and the connections to it and to the page they examine.
     private let tools: any SolenTab, inner: Debugger, outer: Debugger
     private let extensions: Extensions
@@ -14,7 +14,7 @@ final class DeveloperTools: UIViewController {
         guard let page = tab.page, model.extensions.debuggers[tab.number] == nil, !tab.printing, let outer = Debugger(page) else { return nil }
         let tools = model.engine.openTab("about:blank", private: false)
         guard let inner = Debugger(tools) else { outer.end(); tools.close(); return nil }
-        (self.tab, self.tools, self.inner, self.outer, extensions) = (tab, tools, inner, outer, model.extensions)
+        (examined, self.tools, self.inner, self.outer, extensions) = (tab, tools, inner, outer, model.extensions)
         super.init(nibName: nil, bundle: nil)
         // Nobody else may take the connection; printing shares it.
         extensions.debuggers[tab.number] = ("", outer)
@@ -81,7 +81,7 @@ final class DeveloperTools: UIViewController {
     func end(_ problem: String? = nil) {
         guard !ended else { return }
         ended = true
-        if extensions.debuggers[tab.number]?.debugger === outer { extensions.debuggers[tab.number] = nil }
+        if extensions.debuggers[examined.number]?.debugger === outer { extensions.debuggers[examined.number] = nil }
         inner.onEvent = { _ in }
         outer.onEvent = { _ in }
         inner.end()

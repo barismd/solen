@@ -515,7 +515,7 @@ final class BrowserController: UIViewController {
         func isFrom(_ other: (any SolenTab)?) -> Bool { page == nil || (page as AnyObject?) === (other as AnyObject?) }
     }
     private var questions: [Asked] = []
-    private var asking: Asked?
+    private var onScreen: Asked?
 
     /// One question at a time. A question of a `page` waits until its tab is shown, and `withdrawn` is called instead of
     /// `done` when the page goes away before there is an answer.
@@ -528,7 +528,7 @@ final class BrowserController: UIViewController {
         }
         let finish = { [weak self, weak alert] (accepted: Bool) in
             done(accepted, alert?.textFields?.map { $0.text ?? "" } ?? [])
-            self?.asking = nil
+            self?.onScreen = nil
             self?.askNext()
         }
         alert.addAction(UIAlertAction(title: refuse ?? (fields ? L("Cancel") : L("Don't Allow")), style: .cancel) { _ in finish(false) })
@@ -538,9 +538,9 @@ final class BrowserController: UIViewController {
     }
 
     func askNext() {
-        guard asking == nil, let next = questions.firstIndex(where: { $0.isFrom(model.current?.page) }) else { return }
+        guard onScreen == nil, let next = questions.firstIndex(where: { $0.isFrom(model.current?.page) }) else { return }
         let one = questions.remove(at: next)
-        asking = one
+        onScreen = one
         top.present(one.alert, animated: true)
     }
 
@@ -551,10 +551,10 @@ final class BrowserController: UIViewController {
         let old = questions.filter(gone)
         questions.removeAll(where: gone)
         old.forEach { $0.withdraw() }
-        guard let one = asking, gone(one) else { return }
+        guard let one = onScreen, gone(one) else { return }
         one.withdraw()
         let next = { [weak self] in
-            self?.asking = nil
+            self?.onScreen = nil
             self?.askNext()
         }
         if let below = one.alert.presentingViewController { below.dismiss(animated: true, completion: next) } else { next() }

@@ -28,6 +28,8 @@ final class DeveloperTools: UIViewController {
         inner.onEvent = { [weak self] event in
             guard let (name, values) = event else { self?.end(); return }
             if name == "Runtime.bindingCalled", let text = values["payload"] as? String { self?.outer.post(text) }
+            // Whoever is in there controls the examined page, so no other website may get in, not even in a frame.
+            if name == "Page.frameNavigated", let address = (values["frame"] as? [String: Any])?["url"] as? String, !address.hasPrefix(Self.home), !address.hasPrefix("about:") { self?.end() }
         }
         Task { [weak self] in await self?.open() }
     }
@@ -40,9 +42,11 @@ final class DeveloperTools: UIViewController {
         inner.tell("Runtime.enable")
         inner.tell("Runtime.addBinding", ["name": "solenSend"])
         inner.tell("Page.addScriptToEvaluateOnNewDocument", ["source": Self.socket])
-        let answer = await inner.send("Page.navigate", ["url": "https://chrome-devtools-frontend.appspot.com/serve_rev/\(revision)/inspector.html?ws=solen"], within: 60)
+        let answer = await inner.send("Page.navigate", ["url": Self.home + "serve_rev/\(revision)/inspector.html?ws=solen"], within: 60)
         if answer?["frameId"] == nil || answer?["errorText"] != nil { end(L("The developer tools need the internet when they are opened for the first time.")) }
     }
+
+    private static let home = "https://chrome-devtools-frontend.appspot.com/"
 
     /// The tools believe that they speak with a browser far away. Its screen is not shown, because the page itself is here.
     private static let socket = """

@@ -75,6 +75,7 @@ final class BrowserController: UIViewController {
             offer.view.isHidden = logins.isEmpty
             view.setNeedsLayout()
         }
+        watcher.onProblem = { [weak self] in self?.showNote($0) }
         watcher.onSave = { [weak self] login, save in
             guard let self, !refused.contains(login) else { return }
             ask(L("Save Password?"), login.user.isEmpty ? login.host : login.user + "\n" + login.host, accept: L("Save"), refuse: L("Not Now")) { [weak self] accepted, _ in
@@ -411,6 +412,7 @@ final class BrowserController: UIViewController {
     func showSite(_ tab: Tab) { top.present(UIHostingController(rootView: SiteSettings(model: model, tab: tab)), animated: true) }
 
     private func printPage(_ tab: Tab) {
+        guard !tab.printing else { return }
         showNote(L("Preparing the page…"))
         Task { [weak self] in
             guard let data = await tab.pdf(with: self?.model.extensions.debuggers[tab.number]?.debugger), let self else { self?.showNote(L("The page could not be printed.")); return }

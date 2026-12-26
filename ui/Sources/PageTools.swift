@@ -37,9 +37,11 @@ extension Tab {
         let now = Self.zooms.indices.min { abs(Self.zooms[$0] - zoom) < abs(Self.zooms[$1] - zoom) } ?? 5
         setZoom(Self.zooms[min(max(now + steps, 0), Self.zooms.count - 1)])
     }
-    /// The engine remembers sizes only until it ends.
+    /// Chromium remembers sizes only until it ends, WebKit has one for the whole tab.
     func restoreZoom() {
-        guard !isPrivate, let wanted = Self.zoomOfHost[host], let zoom, abs(zoom - wanted) > 0.01 else { return }
+        guard let page, let zoom, !address.isEmpty, zoomed?.page != ObjectIdentifier(page) || zoomed?.host != host else { return }
+        zoomed = (ObjectIdentifier(page), host)
+        guard let wanted = (isPrivate ? nil : Self.zoomOfHost[host]) ?? (webKit ? 1 : nil), abs(zoom - wanted) > 0.01 else { return }
         (page as? NSObject)?.setValue(wanted, forKey: "zoom")
     }
     static func forgetZooms() { zoomOfHost = [:] }
@@ -110,26 +112,29 @@ extension Tab {
     /// The whole page as a PDF file made of pictures; the engine itself has no printing on iOS.
     /// `known`: a page has only one debugger, so one that an extension uses serves here too.
     @MainActor func pdf(with known: Debugger?) async -> Data? {
-        guard let page, let debugger = known ?? Debugger(page) else { return nil }
-        defer { if known == nil { debugger.end() } }
-        guard let sizes = await debugger.send("Page.getLayoutMetrics"),
+        guard !printing, let page, let debugger = known ?? Debugger(page) else { return nil }
+        printing = true
+        defer { printing = false; if known == nil { debugger.end() } }
+        guard let sizes = await debugger.send("Page.getLayoutMetrics", within: 20),
               let content = (sizes["cssContentSize"] ?? sizes["contentSize"]) as? [String: Any],
               let width = content["width"] as? Double, let height = content["height"] as? Double, width > 0, height > 0 else { return nil }
         let paper = CGRect(x: 0, y: 0, width: 595, height: 842), margin = 28.0
         let area = paper.insetBy(dx: margin, dy: margin), step = width * area.height / area.width
-        var images: [(UIImage, Double)] = []
-        for index in 0..<min(Int((height / step).rounded(.up)), 80) {
+        // Kept as JPEG: hundreds of open pictures would not fit into memory.
+        var images: [(Data, Double)] = []
+        for index in 0..<Int((height / step).rounded(.up)) {
             let top = Double(index) * step, part = min(step, height - top)
             guard part > 2 else { break }
-            let answer = await debugger.send("Page.captureScreenshot", ["format": "jpeg", "quality": 82, "captureBeyondViewport": true, "clip": ["x": 0, "y": top, "width": width, "height": part, "scale": 1]])
-            guard let text = answer?["data"] as? String, let data = Data(base64Encoded: text), let image = UIImage(data: data) else { break }
-            images.append((image, part / step))
+            let answer = await debugger.send("Page.captureScreenshot", ["format": "jpeg", "quality": 82, "captureBeyondViewport": true, "clip": ["x": 0, "y": top, "width": width, "height": part, "scale": 1]], within: 20)
+            // Better nothing than a page that ends too early without a word.
+            guard let text = answer?["data"] as? String, let data = Data(base64Encoded: text) else { return nil }
+            images.append((data, part / step))
         }
         guard !images.isEmpty else { return nil }
         return UIGraphicsPDFRenderer(bounds: paper).pdfData { context in
-            for (image, part) in images {
+            for (data, part) in images {
                 context.beginPage()
-                image.draw(in: CGRect(x: area.minX, y: area.minY, width: area.width, height: area.height * part))
+                autoreleasepool { UIImage(data: data)?.draw(in: CGRect(x: area.minX, y: area.minY, width: area.width, height: area.height * part)) }
             }
         }
     }
@@ -149,15 +154,15 @@ final class Debugger {
         guard attached == true else { return nil }
     }
 
-    @MainActor func send(_ method: String, _ parameters: [String: Any] = [:]) async -> [String: Any]? {
+    /// Extensions may wait as long as they like; printing passes `within`, so that a page that hangs does not leave the user waiting.
+    @MainActor func send(_ method: String, _ parameters: [String: Any] = [:], within seconds: Double? = nil) async -> [String: Any]? {
         last += 1
         let id = last
         guard let data = try? JSONSerialization.data(withJSONObject: ["id": id, "method": method, "params": parameters]), let text = String(data: data, encoding: .utf8) else { return nil }
         return await withCheckedContinuation { done in
             waiting[id] = done
             (page as AnyObject).perform(NSSelectorFromString("sendToDebugger:"), with: text)
-            // A page that hangs must not leave the user waiting.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in self?.waiting.removeValue(forKey: id)?.resume(returning: nil) }
+            if let seconds { DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.waiting.removeValue(forKey: id)?.resume(returning: nil) } }
         }
     }
 
@@ -180,10 +185,12 @@ final class Debugger {
 @MainActor final class PageTranslation: ObservableObject {
     @Published fileprivate(set) var configuration: TranslationSession.Configuration?
     private(set) weak var tab: Tab?
-    private var address = ""
+    private var address: Substring = ""
     var onProblem: (String) -> Void = { _ in }
 
-    func isOn(_ tab: Tab) -> Bool { self.tab === tab && address == tab.address }
+    func isOn(_ tab: Tab) -> Bool { self.tab === tab && address == Self.document(tab) }
+    /// Without the part behind #, which changes within a page.
+    private static func document(_ tab: Tab) -> Substring { tab.address.prefix { $0 != "#" } }
 
     func start(_ tab: Tab) async {
         guard let sample = await tab.run("document.body ? document.body.innerText.slice(0, 4000) : ''") as? String else { return }
@@ -194,7 +201,7 @@ final class Debugger {
         guard from.languageCode != to.languageCode else { return onProblem(L("The page is already in your language.")) }
         guard await LanguageAvailability().status(from: from, to: to) != .unsupported else { return onProblem(L("iOS cannot translate this language.")) }
         self.tab = tab
-        address = tab.address
+        address = Self.document(tab)
         let wanted = TranslationSession.Configuration(source: from, target: to)
         if configuration == wanted { configuration?.invalidate() } else { configuration = wanted }
     }

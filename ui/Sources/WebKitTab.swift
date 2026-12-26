@@ -70,7 +70,8 @@ final class WebKitTab: NSObject, SolenTab, WKNavigationDelegate, WKUIDelegate, W
     }
     var loading: Bool { web.isLoading }
     var progress: Double { web.estimatedProgress }
-    var canGoBack: Bool { web.canGoBack }
+    /// Behind an address that could not be opened there is still the last page.
+    var canGoBack: Bool { web.canGoBack || (failed != nil && web.url != nil) }
     var canGoForward: Bool { web.canGoForward }
     var secure: Bool { web.url?.scheme == "https" && web.hasOnlySecureContent }
     private(set) var playing = false
@@ -86,7 +87,7 @@ final class WebKitTab: NSObject, SolenTab, WKNavigationDelegate, WKUIDelegate, W
         web.load(URLRequest(url: url))
     }
 
-    func goBack() { web.goBack() }
+    func goBack() { if failed != nil, web.url != nil { failure = 0; failed = nil; changed() } else { web.goBack() } }
     func goForward() { web.goForward() }
     func reload() { crashed = false; if let failed { web.load(URLRequest(url: failed)) } else { web.reload() } }
     func stop() { web.stopLoading() }
@@ -115,6 +116,15 @@ final class WebKitTab: NSObject, SolenTab, WKNavigationDelegate, WKUIDelegate, W
     }
 
     func leaveFullscreen() { web.closeAllMediaPresentations {} }
+
+    /// The data of normal WebKit tabs: all of it, only the newer part, or that of one website.
+    static func clear(since date: Date = .distantPast, host: String? = nil, _ done: @escaping () -> Void) {
+        let store = WKWebsiteDataStore.default(), kinds = WKWebsiteDataStore.allWebsiteDataTypes()
+        guard let host else { return store.removeData(ofTypes: kinds, modifiedSince: date, completionHandler: done) }
+        store.fetchDataRecords(ofTypes: kinds) { records in
+            store.removeData(ofTypes: kinds, for: records.filter { host == $0.displayName || host.hasSuffix("." + $0.displayName) }, completionHandler: done)
+        }
+    }
 
     var zoom: Double { get { web.pageZoom } set { web.pageZoom = newValue } }
 

@@ -215,6 +215,7 @@
 "Use the password for %@" = "%@ parolasını kullan";
 "Save Password?" = "Parola Kaydedilsin mi?";
 "Save" = "Kaydet";
+"The password could not be saved." = "Parola kaydedilemedi.";
 "Show Password" = "Parolayı Göster";
 "Hide Password" = "Parolayı Gizle";
 "No passwords yet" = "Henüz parola yok";

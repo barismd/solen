@@ -40,11 +40,13 @@ enum Passwords {
         SecItemAdd(names.merging([kSecValueData: data, kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]) { $1 } as CFDictionary, nil)
     }
 
-    @discardableResult static func save(_ login: Login, _ password: String) -> Bool { save([login: password]) == 1 }
+    /// Without a passcode iOS keeps nothing that only its owner may read.
+    static var arePossible: Bool { LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) }
+
+    static func save(_ login: Login, _ password: String) -> Bool { save([login: password]) == 1 }
 
     static func save(_ passwords: [Login: String]) -> Int {
-        // Without a passcode there is nothing iOS could ask for, and nothing is saved.
-        guard let guarded = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .userPresence, nil) else { return 0 }
+        guard arePossible, let guarded = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .userPresence, nil) else { return 0 }
         let saved = passwords.filter { login, password in
             SecItemDelete(query(login) as CFDictionary)
             return SecItemAdd(query(login).merging([kSecValueData: Data(password.utf8), kSecAttrAccessControl: guarded]) { $1 } as CFDictionary, nil) == errSecSuccess
@@ -111,77 +113,103 @@ enum Passwords {
     private struct Typed: Equatable { let host, user, password: String }
     private weak var tab: Tab?
     private var address = ""
+    /// The document that showed the form. The address of the tab alone is no proof: it can name a page that never opened.
+    private var origin = ""
     private var typed: Typed?
+    /// Many websites ask for the name on one page and for the password on the next.
+    private var lastUser: (host: String, name: String)?
     private var watching: Task<Void, Never>?
     /// The sign-ins that fit the form on the page; empty if there is none.
     var onOffer: ([Login]) -> Void = { _ in }
     /// Ask whether to save; the answer runs the closure.
     var onSave: (Login, @escaping () -> Void) -> Void = { _, _ in }
+    var onProblem: (String) -> Void = { _ in }
 
     /// Another page is in front, or it finished loading.
     func look(at tab: Tab?) {
         if tab === self.tab, tab?.address == address, watching != nil { return }
         watching?.cancel()
         watching = nil
-        if self.tab !== tab { typed = nil } else { settle() }
+        if self.tab !== tab { typed = nil; lastUser = nil } else { settle() }
         self.tab = tab
         address = tab?.address ?? ""
+        origin = ""
         onOffer([])
-        guard let tab, tab.canRunScripts, !tab.loading, let host = Passwords.host(of: address) else { return }
+        guard let tab, tab.canRunScripts, !tab.loading, tab.failure == 0, !tab.crashed, let host = Passwords.host(of: address) else { return }
         watching = Task { [weak self] in
             var offered = false, misses = 0
             while !Task.isCancelled {
-                guard let form = await tab.run(Self.find) as? [String: Any] else { return }
+                let form = await tab.run(Self.find) as? [String: Any] ?? [:]
                 guard let self, !Task.isCancelled else { return }
-                if form["there"] as? Bool == true {
+                let origin = form["origin"] as? String ?? ""
+                if form["there"] as? Bool == true, Passwords.host(of: origin) == host, tab.failure == 0 {
                     misses = 0
+                    self.origin = origin
                     if !offered { offered = true; onOffer(Passwords.all().filter { $0.host == host }) }
-                    if let password = form["password"] as? String, !password.isEmpty, form["filled"] as? Bool != true { typed = Typed(host: host, user: form["user"] as? String ?? "", password: password) }
+                    note(form, host)
                 } else {
                     // The form is gone without a new address: the page signed in by itself.
                     if offered { offered = false; onOffer([]); settle() }
                     misses += 1
                 }
-                // Pages without a form are asked less and less.
-                try? await Task.sleep(for: .seconds(misses == 0 ? 0.8 : min(Double(misses) * 2, 15)))
+                // Pages without a form are asked less and less, a field with a password often.
+                try? await Task.sleep(for: .seconds(typed != nil || form["busy"] as? Bool == true ? 0.2 : misses == 0 ? 0.8 : min(Double(misses) * 2, 15)))
             }
         }
     }
 
+    private func note(_ form: [String: Any], _ host: String) {
+        if let user = form["user"] as? String, !user.isEmpty { lastUser = (host, user) }
+        let password = form["password"] as? String ?? ""
+        // Solen filled it, or the user emptied it. A page that empties it by itself is signing in.
+        if form["filled"] as? Bool == true || (password.isEmpty && form["emptied"] as? Bool == true) { typed = nil; return }
+        guard !password.isEmpty else { return }
+        // While keys are pressed nothing counts; a part of a password would be worse than none.
+        typed = form["busy"] as? Bool == true ? nil : Typed(host: host, user: lastUser.flatMap { $0.host == host ? $0.name : nil } ?? "", password: password)
+    }
+
     private func settle() {
-        guard let typed, let tab, !tab.isPrivate else { self.typed = nil; return }
+        guard let typed, let tab, !tab.isPrivate, Passwords.arePossible else { self.typed = nil; return }
         self.typed = nil
-        let login = Login(host: typed.host, user: typed.user)
-        onSave(login) { Passwords.save(login, typed.password) }
+        onSave(Login(host: typed.host, user: typed.user)) { [weak self] in
+            if !Passwords.save(Login(host: typed.host, user: typed.user), typed.password) { self?.onProblem(L("The password could not be saved.")) }
+        }
     }
 
     func fill(_ login: Login) async {
-        guard let tab, Passwords.host(of: tab.address) == login.host, let password = await Passwords.read(login),
-              // The page may have changed while iOS asked.
-              Passwords.host(of: tab.address) == login.host,
-              let data = try? JSONSerialization.data(withJSONObject: [login.user, password]), let values = String(data: data, encoding: .utf8) else { return }
+        guard let tab, Passwords.host(of: origin) == login.host, let password = await Passwords.read(login),
+              // The page may have changed while iOS asked; the script itself looks at the document it is in.
+              tab === self.tab, Passwords.host(of: origin) == login.host,
+              let data = try? JSONSerialization.data(withJSONObject: [origin, login.user, password]), let values = String(data: data, encoding: .utf8) else { return }
+        typed = nil
         _ = await tab.run("(\(Self.put))(...\(values))")
     }
 
+    // With several password fields a page changes a password: the new one counts, not the current one.
     private static let field = """
-    const seen = e => { const box = e.getBoundingClientRect(); return box.width > 20 && box.height > 8 && getComputedStyle(e).visibility !== 'hidden'; };
-      const secret = [...document.querySelectorAll('input[type=password]')].find(e => seen(e) && !e.disabled);
+    const seen = e => { const box = e.getBoundingClientRect(); return box.width > 20 && box.height > 8 && !e.disabled && getComputedStyle(e).visibility !== 'hidden'; };
+      const secrets = [...document.querySelectorAll('input[type=password]')].filter(seen), others = secrets.filter(e => !/current-password/.test(e.autocomplete));
+      const twice = secrets.find((e, i) => e.value && secrets.some((o, k) => k > i && o.value === e.value));
+      const secret = secrets.length < 2 ? secrets[0] : others.find(e => /new-password/.test(e.autocomplete)) ?? twice ?? (secrets.length > 2 ? secrets[1] : others.at(-1) ?? secrets[0]);
       const names = [...(secret?.form ?? document).querySelectorAll('input')].filter(e => ['text', 'email', 'tel', 'url', ''].includes(e.type) && seen(e));
       const before = secret ? names.filter(e => e.compareDocumentPosition(secret) & 4) : [];
       const name = names.find(e => /username|email/.test(e.autocomplete)) ?? before.at(-1);
     """
     private static let find = """
     (() => { \(field)
-      if (!secret && !(name && /username/.test(name.autocomplete))) return { there: false };
-      if (name?.value) globalThis.solenUser = name.value;
-      return { there: true, user: name?.value || globalThis.solenUser || '', password: secret?.value ?? '', filled: globalThis.solenFilled === secret?.value };
+      if (!globalThis.solenKeys) { globalThis.solenKeys = { at: -1e9 }; addEventListener('input', e => { if (e.isTrusted && e.target?.type === 'password') solenKeys = { at: performance.now(), empty: !e.target.value }; }, true); }
+      const origin = location.origin;
+      if (!secret && !(name && /username/.test(name.autocomplete))) return { there: false, origin };
+      const password = secret?.value ?? '';
+      return { there: true, origin, user: name?.value ?? '', password, filled: !!password && globalThis.solenFilled === password, busy: performance.now() - solenKeys.at < 150, emptied: solenKeys.empty === true };
     })()
     """
     private static let put = """
-    (user, password) => { \(field)
+    (origin, user, password) => { if (location.origin !== origin) return; \(field)
+      const target = secrets.find(e => /current-password/.test(e.autocomplete)) ?? secrets[0];
       const set = (e, value) => { if (!e) return; e.focus(); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(e, value);
         for (const kind of ['input', 'change']) e.dispatchEvent(new Event(kind, { bubbles: true })); };
-      if (user) set(name, user); globalThis.solenUser = user; globalThis.solenFilled = password; set(secret, password); }
+      if (user) set(name, user); globalThis.solenFilled = password; set(target, password); }
     """
 }
 

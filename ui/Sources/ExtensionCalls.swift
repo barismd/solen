@@ -115,7 +115,7 @@ extension Extensions {
             let tab = tabs[index], active = tab === model.active
             func differs(_ key: String, _ value: Bool) -> Bool { (wanted[key] as? Bool).map { $0 != value } ?? false }
             if differs("active", active) || differs("highlighted", active) || differs("audible", tab.playing) || differs("discarded", tab.page == nil) || differs("pinned", false) { return false }
-            if differs("muted", false) || differs("frozen", false) || differs("autoDiscardable", true) || differs("currentWindow", true) || differs("lastFocusedWindow", true) { return false }
+            if differs("muted", tab.page?.muted ?? false) || differs("frozen", false) || differs("autoDiscardable", true) || differs("currentWindow", true) || differs("lastFocusedWindow", true) { return false }
             if let status = wanted["status"] as? String, status != self.status(of: tab) { return false }
             if let wanted = wanted["index"] as? Int, wanted != index { return false }
             if let window, window != -2, window != self.window(of: tab) { return false }
@@ -891,7 +891,7 @@ extension Extensions {
         let source: JSON = ["tabId": number]
         switch call.name {
         case "attach":
-            guard debuggers[number] == nil else { return call.fail("Another debugger is already attached to the tab with id: \(number).") }
+            guard debuggers[number] == nil, !tab.printing else { return call.fail("Another debugger is already attached to the tab with id: \(number).") }
             // As in Chrome, not on other extensions' pages or in the store.
             guard let url = URL(string: tab.address), ["http", "https"].contains(url.scheme), url.host() != "chromewebstore.google.com", let page = tab.page, let debugger = Debugger(page) else { return call.fail("Cannot attach to this target.") }
             debuggers[number] = (one.id, debugger)

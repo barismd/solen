@@ -91,6 +91,9 @@ final class Tab: ObservableObject, Identifiable {
     @Published fileprivate(set) var secure = false
     @Published fileprivate(set) var playing = false
     @Published fileprivate(set) var crashed = false
+    /// For which page and website the size was set.
+    var zoomed: (page: ObjectIdentifier, host: String)?
+    var printing = false
     /// Why there is no page, as one of Chromium's network errors, or zero.
     @Published fileprivate(set) var failure = 0
     @Published fileprivate(set) var canAcceptCertificate = false
@@ -328,7 +331,7 @@ final class Model: ObservableObject {
     }
 
     private func forget(_ tab: Tab) {
-        if !tab.isPrivate, !tab.address.isEmpty { recentlyClosed = [Page(title: tab.name, address: tab.address)] + recentlyClosed.prefix(24) }
+        if !tab.isPrivate, !tab.address.isEmpty { recentlyClosed = [Page(title: tab.name, address: tab.address, webKit: tab.webKit ? true : nil)] + recentlyClosed.prefix(24) }
         extensions.removed(tab)
     }
 
@@ -336,7 +339,8 @@ final class Model: ObservableObject {
     func reopen(_ page: Page? = nil) {
         guard let page = page ?? recentlyClosed.first else { return }
         takeClosed(page)
-        open(page.address, always: true)
+        let tab = add(page.webKit == true ? "" : page.address)
+        if page.webKit == true { switchEngine(tab); load(page.address, in: tab) }
     }
 
     func takeClosed(_ page: Page) { recentlyClosed.removeAll { $0.id == page.id } }
@@ -388,7 +392,7 @@ final class Model: ObservableObject {
         if !tab.isPrivate, let icon = tab.icon, !tab.loading { Icons.keep(icon, for: tab.address) }
         if tab === current { onChange() }
         if tab.address != before.address { save() }
-        if tab.host != URL(string: before.address)?.host() { tab.restoreZoom() }
+        tab.restoreZoom()
         extensions.updated(tab, from: before)
     }
 
@@ -498,7 +502,7 @@ final class Model: ObservableObject {
         Icons.clear()
         save()
         Tab.forgetZooms()
-        engine.clearBrowsingData(done)
+        engine.clearBrowsingData { WebKitTab.clear(done) }
     }
 
     var canClearSite: Bool { engine.responds(to: #selector(SolenEngine.clearBrowsingData(since:host:completion:))) }
@@ -507,11 +511,11 @@ final class Model: ObservableObject {
     func clear(since date: Date, _ done: @escaping () -> Void) {
         removeHistory { $0.date >= date }
         recentlyClosed.removeAll { $0.date >= date }
-        engine.clearBrowsingData?(since: date, host: nil, completion: done)
+        engine.clearBrowsingData?(since: date, host: nil) { WebKitTab.clear(since: date, done) }
     }
 
     func clearSite(_ host: String, _ done: @escaping () -> Void) {
-        engine.clearBrowsingData?(since: nil, host: host, completion: done)
+        engine.clearBrowsingData?(since: nil, host: host) { WebKitTab.clear(host: host, done) }
     }
 
     // MARK: Search suggestions

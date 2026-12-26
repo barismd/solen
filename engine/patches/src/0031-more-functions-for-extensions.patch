@@ -1,0 +1,154 @@
+diff --git a/extensions/renderer/resources/BUILD.gn b/extensions/renderer/resources/BUILD.gn
+index 43d0f50..237f74d 100644
+--- a/extensions/renderer/resources/BUILD.gn
++++ b/extensions/renderer/resources/BUILD.gn
+@@ -128,6 +128,7 @@ generate_grd("build_solen_grdp") {
+     "identity_custom_bindings.js",
+     "omnibox_custom_bindings.js",
+     "page_action_custom_bindings.js",
++    "tts_custom_bindings.js",
+   ]
+ }
+ 
+diff --git a/solen/extensions/api/BUILD.gn b/solen/extensions/api/BUILD.gn
+index ed281bb..e3b1c4f 100644
+--- a/solen/extensions/api/BUILD.gn
++++ b/solen/extensions/api/BUILD.gn
+@@ -19,6 +19,7 @@ action("generate_schemas") {
+     "//chrome/common/extensions/api/commands.json",
+     "//chrome/common/extensions/api/content_settings.json",
+     "//chrome/common/extensions/api/context_menus.json",
++    "//chrome/common/extensions/api/debugger.json",
+     "//chrome/common/extensions/api/downloads.webidl",
+     "//chrome/common/extensions/api/downloads_internal.webidl",
+     "//chrome/common/extensions/api/extension.json",
+@@ -29,12 +30,14 @@ action("generate_schemas") {
+     "//chrome/common/extensions/api/omnibox.json",
+     "//chrome/common/extensions/api/page_action.json",
+     "//chrome/common/extensions/api/privacy.json",
++    "//chrome/common/extensions/api/reading_list.webidl",
+     "//chrome/common/extensions/api/search.idl",
+     "//chrome/common/extensions/api/sessions.json",
+     "//chrome/common/extensions/api/side_panel.idl",
+     "//chrome/common/extensions/api/tab_groups.json",
+     "//chrome/common/extensions/api/tabs.json",
+     "//chrome/common/extensions/api/top_sites.json",
++    "//chrome/common/extensions/api/tts.json",
+     "//chrome/common/extensions/api/web_navigation.json",
+     "//chrome/common/extensions/api/windows.json",
+     "//extensions/common/api/webstore_private.json",
+diff --git a/solen/extensions/api/_api_features.json b/solen/extensions/api/_api_features.json
+index 8ea1f16..1375e0e 100644
+--- a/solen/extensions/api/_api_features.json
++++ b/solen/extensions/api/_api_features.json
+@@ -37,6 +37,10 @@
+     "dependencies": ["permission:contextMenus"],
+     "contexts": ["privileged_extension"]
+   },
++  "debugger": {
++    "dependencies": ["permission:debugger"],
++    "contexts": ["privileged_extension"]
++  },
+   "downloads": {
+     "dependencies": ["permission:downloads"],
+     "contexts": ["privileged_extension"]
+@@ -118,6 +122,10 @@
+     "dependencies": ["permission:privacy"],
+     "contexts": ["privileged_extension"]
+   },
++  "readingList": {
++    "dependencies": ["permission:readingList"],
++    "contexts": ["privileged_extension"]
++  },
+   "search": {
+     "dependencies": ["permission:search"],
+     "contexts": ["privileged_extension"]
+@@ -154,6 +162,10 @@
+     "dependencies": ["permission:topSites"],
+     "contexts": ["privileged_extension"]
+   },
++  "tts": {
++    "dependencies": ["permission:tts"],
++    "contexts": ["privileged_extension"]
++  },
+   "webNavigation": {
+     "dependencies": ["permission:webNavigation"],
+     "contexts": ["privileged_extension"]
+diff --git a/solen/extensions/api/_permission_features.json b/solen/extensions/api/_permission_features.json
+index 0a771a4..48c07bd 100644
+--- a/solen/extensions/api/_permission_features.json
++++ b/solen/extensions/api/_permission_features.json
+@@ -32,6 +32,7 @@
+     "channel": "stable",
+     "extension_types": ["extension", "legacy_packaged_app"]
+   },
++  "debugger": {"channel": "stable", "extension_types": ["extension"]},
+   "downloads": {"channel": "stable", "extension_types": ["extension"]},
+   "downloads.open": {"channel": "stable", "extension_types": ["extension"]},
+   "downloads.shelf": {"channel": "stable", "extension_types": ["extension"]},
+@@ -62,6 +63,11 @@
+     "channel": "stable",
+     "extension_types": ["extension", "legacy_packaged_app"]
+   },
++  "readingList": {
++    "channel": "stable",
++    "extension_types": ["extension"],
++    "min_manifest_version": 3
++  },
+   "scripting": {
+     "channel": "stable",
+     "extension_types": ["extension"],
+@@ -90,6 +96,10 @@
+     "channel": "stable",
+     "extension_types": ["extension", "legacy_packaged_app"]
+   },
++  "tts": {
++    "channel": "stable",
++    "extension_types": ["extension", "legacy_packaged_app"]
++  },
+   "webNavigation": {
+     "channel": "stable",
+     "extension_types": ["extension", "legacy_packaged_app"]
+diff --git a/solen/extensions/solen_extensions_api_provider.cc b/solen/extensions/solen_extensions_api_provider.cc
+index 2ac2a16..391587c 100644
+--- a/solen/extensions/solen_extensions_api_provider.cc
++++ b/solen/extensions/solen_extensions_api_provider.cc
+@@ -28,6 +28,10 @@ constexpr APIPermissionInfo::InitInfo kPermissions[] = {
+     {APIPermissionID::kBrowsingData, "browsingData"},
+     {APIPermissionID::kContentSettings, "contentSettings"},
+     {APIPermissionID::kContextMenus, "contextMenus"},
++    {APIPermissionID::kDebugger, "debugger",
++     APIPermissionInfo::kFlagImpliesFullURLAccess |
++         APIPermissionInfo::kFlagCannotBeOptional |
++         APIPermissionInfo::kFlagRequiresManagementUIWarning},
+     {APIPermissionID::kDownloads, "downloads"},
+     {APIPermissionID::kDownloadsOpen, "downloads.open"},
+     {APIPermissionID::kDownloadsShelf, "downloads.shelf"},
+@@ -42,6 +46,7 @@ constexpr APIPermissionInfo::InitInfo kPermissions[] = {
+     {APIPermissionID::kManagement, "management"},
+     {APIPermissionID::kNotifications, "notifications"},
+     {APIPermissionID::kPrivacy, "privacy"},
++    {APIPermissionID::kReadingList, "readingList"},
+     {APIPermissionID::kScripting, "scripting"},
+     {APIPermissionID::kSearch, "search"},
+     {APIPermissionID::kSessions, "sessions"},
+@@ -49,6 +54,7 @@ constexpr APIPermissionInfo::InitInfo kPermissions[] = {
+     {APIPermissionID::kTab, "tabs"},
+     {APIPermissionID::kTabGroups, "tabGroups"},
+     {APIPermissionID::kTopSites, "topSites"},
++    {APIPermissionID::kTts, "tts", APIPermissionInfo::kFlagCannotBeOptional},
+     {APIPermissionID::kWebNavigation, "webNavigation"},
+ };
+ 
+diff --git a/solen/extensions/solen_extensions_renderer.cc b/solen/extensions/solen_extensions_renderer.cc
+index 804473a..293584d 100644
+--- a/solen/extensions/solen_extensions_renderer.cc
++++ b/solen/extensions/solen_extensions_renderer.cc
+@@ -91,6 +91,7 @@ class SolenRendererAPIProvider
+              IDR_EXTENSIONS_RENDERER_GENERATED_OMNIBOX_CUSTOM_BINDINGS_JS},
+             {"pageAction",
+              IDR_EXTENSIONS_RENDERER_GENERATED_PAGE_ACTION_CUSTOM_BINDINGS_JS},
++            {"tts", IDR_EXTENSIONS_RENDERER_GENERATED_TTS_CUSTOM_BINDINGS_JS},
+         });
+     source_map->RegisterSources(kSources);
+   }

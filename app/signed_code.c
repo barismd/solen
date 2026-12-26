@@ -1,3 +1,4 @@
+// iOS never lets anything else be mapped where signed code was mapped once, not even after munmap(), so every place is used once.
 // Runs machine code that Solen makes on the device, without JIT: the code becomes a library file, is signed with the user's own
 // certificate and is mapped from that file, as iOS does with every library. The user chooses the certificate in the interface:
 // the one LiveContainer signs apps with, which is read where LiveContainer keeps it, or an own one, which is in the Keychain.

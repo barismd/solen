@@ -1,0 +1,330 @@
+diff --git a/src/codegen/signed-code.cc b/src/codegen/signed-code.cc
+index ba72bb9..dea06d6 100644
+--- a/src/codegen/signed-code.cc
++++ b/src/codegen/signed-code.cc
+@@ -62,8 +62,16 @@ struct State {
+   using Pages = std::map<Address, std::unique_ptr<uint8_t[]>>;
+   Pages waiting;  // For the next batch.
+   Pages signing;  // The batch that is being signed; only PublishBatch() changes it.
+-  std::unordered_set<Address> published;
+-  std::unordered_map<Address, uint64_t> pending;  // start -> batch
++  // Published or being signed: they never change again.
++  std::unordered_set<Address> sealed;
++  // Pages that got code since they were last sealed belong to one thread, so
++  // that no other one can hold up their signing.
++  struct Use {
++    int thread;
++    int unfinished;  // Reserved but not registered.
++  };
++  std::unordered_map<Address, Use> used;
++  std::unordered_map<Address, size_t> pending;  // start -> size
+   uint64_t next_batch = 1;
+   bool scheduled = false;
+   std::unordered_map<Isolate*, std::vector<Deferred>> deferred;
+@@ -81,6 +89,11 @@ bool MapForTesting(void* const* destinations, const void* data,
+     base::OS::Sleep(
+         base::TimeDelta::FromMilliseconds(v8_flags.signed_code_delay));
+   }
++  static std::unordered_set<void*>* mapped = new std::unordered_set<void*>;
++  for (size_t i = 0; i < count; i++) {
++    // As iOS does.
++    if (!mapped->insert(destinations[i]).second) return false;
++  }
+ #if V8_OS_DARWIN
+   const size_t size = page_size * count;
+   void* copy = mmap(nullptr, size, PROT_READ | PROT_WRITE,
+@@ -126,7 +139,12 @@ size_t SigningPageSize() {
+ class PublishTask final : public v8::Task {
+  public:
+   explicit PublishTask(void (*publish)()) : publish_(publish) {}
+-  void Run() override { publish_(); }
++  void Run() override {
++    // What is compiled together should share pages, since each page can be
++    // used only once. Next to the time for signing this does not count.
++    base::OS::Sleep(base::TimeDelta::FromMilliseconds(4));
++    publish_();
++  }
+ 
+  private:
+   void (*publish_)();
+@@ -179,6 +197,58 @@ void SignedCode::Initialize(Address base, size_t size,
+   }
+   base_ = base;
+   size_ = size;
++  allocator_ = allocator;
++}
++
++// static
++bool SignedCode::Reserve(Address start, size_t size) {
++  State& state = GetState();
++  const size_t page_size = SigningPageSize();
++  const int thread = base::OS::GetCurrentThreadId();
++  const Address first = RoundDown(start, page_size);
++  base::MutexGuard guard(&state.mutex);
++  for (Address page = first; page < start + size; page += page_size) {
++    if (state.sealed.contains(page)) return false;
++    const auto use = state.used.find(page);
++    if (use != state.used.end() && use->second.thread != thread) return false;
++  }
++  for (Address page = first; page < start + size; page += page_size) {
++    state.used.try_emplace(page, State::Use{thread, 0})
++        .first->second.unfinished++;
++  }
++  return true;
++}
++
++// static
++bool SignedCode::IsSealed(Address start, size_t size) {
++  State& state = GetState();
++  const size_t page_size = SigningPageSize();
++  base::MutexGuard guard(&state.mutex);
++  if (state.sealed.empty()) return false;
++  for (Address page = RoundDown(start, page_size); page < start + size;
++       page += page_size) {
++    if (!state.sealed.contains(page)) return false;
++  }
++  return true;
++}
++
++// static
++void SignedCode::Released(Address chunk, size_t size) {
++  State& state = GetState();
++  const size_t page_size = SigningPageSize();
++  size_t sealed = 0;
++  {
++    base::MutexGuard guard(&state.mutex);
++    for (Address page = chunk; page < chunk + size; page += page_size) {
++      sealed += state.sealed.contains(page) ? page_size : 0;
++      state.used.erase(page);
++    }
++  }
++  if (sealed < size / 2) return;
++  // Fails if another thread was faster, which costs only time.
++  USE(allocator_->AllocatePagesAt(
++      chunk, RoundUp(size, allocator_->AllocatePageSize()),
++      PageAllocator::kNoAccess));
+ }
+ 
+ // static
+@@ -191,25 +261,18 @@ void SignedCode::Register(Address start, size_t size) {
+   bool schedule;
+   {
+     base::MutexGuard guard(&state.mutex);
+-    state.pending[start] = state.next_batch;
++    state.pending[start] = size;
+     pending_.store(state.pending.size(), std::memory_order_release);
+     if (IsRefused()) return;
+     // The bytes are copied here and not by the worker: later the garbage
+-    // collector may have given the page back. Neighbours on the page keep the
+-    // bytes they were published with, whatever was written over them since.
++    // collector may have given the page back.
+     for (Address page = RoundDown(start, page_size); page < start + size;
+          page += page_size) {
++      // Published code cannot be changed; it stays pending for ever.
++      if (state.sealed.contains(page)) return;
++      state.used.at(page).unfinished--;
+       auto& copy = state.waiting[page];
+-      if (!copy) {
+-        copy = std::make_unique<uint8_t[]>(page_size);  // Zeros.
+-        const auto signing = state.signing.find(page);
+-        if (signing != state.signing.end()) {
+-          memcpy(copy.get(), signing->second.get(), page_size);
+-        } else if (state.published.contains(page)) {
+-          memcpy(copy.get(), reinterpret_cast<void*>(page | kTwinOffset),
+-                 page_size);
+-        }
+-      }
++      if (!copy) copy = std::make_unique<uint8_t[]>(page_size);  // Zeros.
+       const Address from = std::max(page, start);
+       const Address to = std::min(page + page_size, start + size);
+       memcpy(copy.get() + (from - page), reinterpret_cast<void*>(from),
+@@ -249,7 +312,22 @@ void SignedCode::PublishBatch() {
+         state.scheduled = false;
+         return;
+       }
+-      state.signing.swap(state.waiting);
++      // Pages where a thread is still writing go with a later batch, which
++      // its Register() starts.
++      for (auto it = state.waiting.begin(); it != state.waiting.end();) {
++        const auto use = state.used.find(it->first);
++        if (use != state.used.end() && use->second.unfinished > 0) {
++          ++it;
++          continue;
++        }
++        if (use != state.used.end()) state.used.erase(use);
++        state.sealed.insert(it->first);
++        state.signing.insert(state.waiting.extract(it++));
++      }
++      if (state.signing.empty()) {
++        state.scheduled = false;
++        return;
++      }
+       number = state.next_batch++;
+     }
+     std::vector<void*> destinations;
+@@ -270,9 +348,11 @@ void SignedCode::PublishBatch() {
+ 
+     base::MutexGuard guard(&state.mutex);
+     if (ok) {
+-      for (const auto& page : state.signing) state.published.insert(page.first);
+-      std::erase_if(state.pending,
+-                    [&](const auto& entry) { return entry.second <= number; });
++      std::erase_if(state.pending, [&](const auto& entry) {
++        const auto [start, size] = entry;
++        const auto next = state.waiting.lower_bound(RoundDown(start, page_size));
++        return next == state.waiting.end() || next->first >= start + size;
++      });
+       pending_.store(state.pending.size(), std::memory_order_release);
+     } else {
+       // What waits stays in `pending`, because it must never run.
+@@ -314,6 +394,12 @@ bool SignedCode::EnsurePublished(Tagged<Code> code) {
+     PrintF("[signed code] waiting for %s\n", CodeKindToString(code->kind()));
+   }
+   PublishBatch();
++  // Another thread may be writing to a page of this code. Only for a moment,
++  // but it could also be waiting for this thread to collect garbage.
++  for (int i = 0; i < 20 && !IsPublished(code) && !IsRefused(); i++) {
++    base::OS::Sleep(base::TimeDelta::FromMicroseconds(200));
++    PublishBatch();
++  }
+   return IsPublished(code);
+ }
+ 
+diff --git a/src/codegen/signed-code.h b/src/codegen/signed-code.h
+index 591455b..36a09ea 100644
+--- a/src/codegen/signed-code.h
++++ b/src/codegen/signed-code.h
+@@ -35,6 +35,10 @@ class SharedFunctionInfo;
+ // place where the code runs. Constants that the garbage collector changes are
+ // loaded by the twin from the writable half.
+ //
++// Once iOS mapped signed code at an address, nothing else can be mapped there
++// until the process ends, not even after munmap(). So a page is published only
++// once: from then on it is sealed and the allocator puts no more code there.
++//
+ // Signing takes milliseconds whatever the size, so changed pages are signed
+ // together on a worker thread and functions keep running in their old tier
+ // until their code is published.
+@@ -63,12 +67,25 @@ class SignedCode final : public AllStatic {
+   static void Initialize(Address base, size_t size,
+                          base::BoundedPageAllocator* allocator);
+ 
++  // Before code is written to `start`, where the allocator found room. False
++  // if a page is sealed or used by another thread; then the code has to go
++  // somewhere else. Otherwise its pages wait for Register().
++  static bool Reserve(Address start, size_t size);
++
+   // The bytes at the writable `start` are final: they go into the next batch.
+   static void Register(Address start, size_t size);
+ 
+-  // Register() and wait.
++  // Register() and wait. False for code that is published already.
+   static bool PublishNow(Address start, size_t size);
+ 
++  // Whether no code can be put anywhere in this memory any more.
++  static bool IsSealed(Address start, size_t size);
++  // The heap gave back a chunk. Keeps it from being used again if most of it
++  // is sealed.
++  static void Released(Address chunk, size_t size);
++  // There is no room left. What is published goes on running.
++  static void Stop() { refused_.store(true, std::memory_order_relaxed); }
++
+   static bool IsPublished(Tagged<Code> code);
+   // Publishes at once if necessary, which takes milliseconds. False if the
+   // system refuses; the code must not run then.
+@@ -96,6 +113,7 @@ class SignedCode final : public AllStatic {
+ 
+   static inline Address base_ = 0;
+   static inline size_t size_ = 0;
++  static inline base::BoundedPageAllocator* allocator_ = nullptr;
+   static inline std::atomic<size_t> pending_{0};
+   static inline std::atomic<bool> refused_{false};
+ };
+diff --git a/src/heap/factory.cc b/src/heap/factory.cc
+index b235214..da0a46c 100644
+--- a/src/heap/factory.cc
++++ b/src/heap/factory.cc
+@@ -276,7 +276,7 @@ Tagged<HeapObject> Factory::CodeBuilder::AllocateUninitializedInstructionStream(
+     CHECK(!retry_allocation_or_fail);
+     return {};
+   }
+-  if (retry_allocation_or_fail) {
++  if (retry_allocation_or_fail && !SignedCode::IsEnabled()) {
+     // Only allowed to do `retry_allocation_or_fail` from the main thread.
+     // TODO(leszeks): Remove the retrying allocation, always use TryBuild in
+     // the code builder.
+@@ -293,6 +293,22 @@ Tagged<HeapObject> Factory::CodeBuilder::AllocateUninitializedInstructionStream(
+   // Return null if we cannot allocate the code object.
+   result = heap->AllocateRawWith<HeapAllocator::kLightRetry>(
+       object_size, AllocationType::kCode);
++  if (SignedCode::IsEnabled()) {
++    // Free memory can lie on pages that are sealed. Then it is left behind;
++    // the sweeper does not offer it again.
++    for (int tries = 0;
++         !result.is_null() &&
++         !SignedCode::Reserve(result.address() + InstructionStream::kHeaderSize,
++                              code_desc_.body_size());
++         tries++) {
++      heap->heap()->CreateFillerObjectAt(result.address(), object_size);
++      if (tries == 5000) return {};
++      result = heap->AllocateRawWith<HeapAllocator::kLightRetry>(
++          object_size, AllocationType::kCode);
++    }
++    if (result.is_null()) SignedCode::Stop();
++    CHECK(!retry_allocation_or_fail || !result.is_null());
++  }
+ #if CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+   CHECK_IMPLIES(!result.is_null(),
+                 (result.ptr() & kContiguousReadOnlySpaceMask) != 0);
+diff --git a/src/heap/free-list.cc b/src/heap/free-list.cc
+index a67d749..97400e0 100644
+--- a/src/heap/free-list.cc
++++ b/src/heap/free-list.cc
+@@ -5,6 +5,7 @@
+ #include "src/heap/free-list.h"
+ 
+ #include "src/base/macros.h"
++#include "src/codegen/signed-code.h"
+ #include "src/common/globals.h"
+ #include "src/heap/free-list-inl.h"
+ #include "src/heap/heap.h"
+@@ -205,7 +206,9 @@ size_t FreeList::Free(const Isolate* isolate,
+   page->DecreaseAllocatedBytes(size_in_bytes);
+ 
+   // Blocks have to be a minimum size to hold free list items.
+-  if (size_in_bytes < min_block_size_) {
++  if (size_in_bytes < min_block_size_ ||
++      (SignedCode::Contains(start) &&
++       SignedCode::IsSealed(start, size_in_bytes))) {
+     page->add_wasted_memory(size_in_bytes);
+     return size_in_bytes;
+   }
+diff --git a/src/heap/memory-allocator.cc b/src/heap/memory-allocator.cc
+index f90ce07..fd3c59e 100644
+--- a/src/heap/memory-allocator.cc
++++ b/src/heap/memory-allocator.cc
+@@ -9,6 +9,7 @@
+ 
+ #include "src/base/address-region.h"
+ #include "src/base/macros.h"
++#include "src/codegen/signed-code.h"
+ #include "src/common/globals.h"
+ #include "src/execution/isolate.h"
+ #include "src/flags/flags.h"
+@@ -764,6 +765,8 @@ void MemoryAllocator::RecordMemoryChunkDestroyed(const BasePage* metadata) {
+ // static
+ void MemoryAllocator::DeleteMemoryChunk(MutablePage* metadata) {
+   DCHECK(metadata->reserved_memory()->IsReserved());
++  const Address chunk = metadata->ChunkAddress();
++  const size_t size = metadata->size();
+   // The Metadata contains a VirtualMemory reservation and the destructor will
+   // release the MemoryChunk.
+   {
+@@ -775,6 +778,7 @@ void MemoryAllocator::DeleteMemoryChunk(MutablePage* metadata) {
+     }
+   }
+   free(metadata);
++  if (SignedCode::Contains(chunk)) SignedCode::Released(chunk, size);
+ }
+ 
+ void MemoryAllocator::UpdateAllocatedSpaceLimits(Address low, Address high,

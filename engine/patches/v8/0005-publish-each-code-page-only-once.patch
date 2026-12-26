@@ -1,5 +1,5 @@
 diff --git a/src/codegen/signed-code.cc b/src/codegen/signed-code.cc
-index ba72bb9..dea06d6 100644
+index ba72bb9..b089f4b 100644
 --- a/src/codegen/signed-code.cc
 +++ b/src/codegen/signed-code.cc
 @@ -62,8 +62,16 @@ struct State {
@@ -41,13 +41,13 @@ index ba72bb9..dea06d6 100644
 +  void Run() override {
 +    // What is compiled together should share pages, since each page can be
 +    // used only once. Next to the time for signing this does not count.
-+    base::OS::Sleep(base::TimeDelta::FromMilliseconds(4));
++    base::OS::Sleep(SignedCode::BatchDelay());
 +    publish_();
 +  }
  
   private:
    void (*publish_)();
-@@ -179,6 +197,58 @@ void SignedCode::Initialize(Address base, size_t size,
+@@ -179,6 +197,79 @@ void SignedCode::Initialize(Address base, size_t size,
    }
    base_ = base;
    size_ = size;
@@ -98,15 +98,36 @@ index ba72bb9..dea06d6 100644
 +      state.used.erase(page);
 +    }
 +  }
-+  if (sealed < size / 2) return;
++  size = RoundUp(size, allocator_->AllocatePageSize());
 +  // Fails if another thread was faster, which costs only time.
-+  USE(allocator_->AllocatePagesAt(
-+      chunk, RoundUp(size, allocator_->AllocatePageSize()),
-+      PageAllocator::kNoAccess));
++  if (sealed >= size / 2 &&
++      allocator_->AllocatePagesAt(chunk, size, PageAllocator::kNoAccess)) {
++    return;
++  }
++  obtained_.fetch_sub(size, std::memory_order_relaxed);
++}
++
++// static
++void SignedCode::Obtained(size_t size) {
++  size = RoundUp(size, allocator_->AllocatePageSize());
++  const size_t now =
++      obtained_.fetch_add(size, std::memory_order_relaxed) + size;
++  // Half of the range are the twins.
++  const size_t room = size_ / 2;
++  if (now > room - std::min(room / 8, size_t{8} * MB)) Stop();
++}
++
++// static
++base::TimeDelta SignedCode::BatchDelay() {
++  const size_t now = obtained_.load(std::memory_order_relaxed);
++  const size_t room = size_ / 2;
++  return base::TimeDelta::FromMilliseconds(now < room / 4   ? 4
++                                           : now < room / 2 ? 10
++                                                            : 25);
  }
  
  // static
-@@ -191,25 +261,18 @@ void SignedCode::Register(Address start, size_t size) {
+@@ -191,25 +282,19 @@ void SignedCode::Register(Address start, size_t size) {
    bool schedule;
    {
      base::MutexGuard guard(&state.mutex);
@@ -122,7 +143,8 @@ index ba72bb9..dea06d6 100644
           page += page_size) {
 +      // Published code cannot be changed; it stays pending for ever.
 +      if (state.sealed.contains(page)) return;
-+      state.used.at(page).unfinished--;
++      const auto use = state.used.find(page);
++      if (use != state.used.end()) use->second.unfinished--;
        auto& copy = state.waiting[page];
 -      if (!copy) {
 -        copy = std::make_unique<uint8_t[]>(page_size);  // Zeros.
@@ -138,7 +160,7 @@ index ba72bb9..dea06d6 100644
        const Address from = std::max(page, start);
        const Address to = std::min(page + page_size, start + size);
        memcpy(copy.get() + (from - page), reinterpret_cast<void*>(from),
-@@ -249,7 +312,22 @@ void SignedCode::PublishBatch() {
+@@ -249,7 +334,22 @@ void SignedCode::PublishBatch() {
          state.scheduled = false;
          return;
        }
@@ -162,7 +184,7 @@ index ba72bb9..dea06d6 100644
        number = state.next_batch++;
      }
      std::vector<void*> destinations;
-@@ -270,9 +348,11 @@ void SignedCode::PublishBatch() {
+@@ -270,9 +370,11 @@ void SignedCode::PublishBatch() {
  
      base::MutexGuard guard(&state.mutex);
      if (ok) {
@@ -177,7 +199,7 @@ index ba72bb9..dea06d6 100644
        pending_.store(state.pending.size(), std::memory_order_release);
      } else {
        // What waits stays in `pending`, because it must never run.
-@@ -314,6 +394,12 @@ bool SignedCode::EnsurePublished(Tagged<Code> code) {
+@@ -314,6 +416,12 @@ bool SignedCode::EnsurePublished(Tagged<Code> code) {
      PrintF("[signed code] waiting for %s\n", CodeKindToString(code->kind()));
    }
    PublishBatch();
@@ -191,7 +213,7 @@ index ba72bb9..dea06d6 100644
  }
  
 diff --git a/src/codegen/signed-code.h b/src/codegen/signed-code.h
-index 591455b..36a09ea 100644
+index 591455b..705c313 100644
 --- a/src/codegen/signed-code.h
 +++ b/src/codegen/signed-code.h
 @@ -35,6 +35,10 @@ class SharedFunctionInfo;
@@ -205,7 +227,7 @@ index 591455b..36a09ea 100644
  // Signing takes milliseconds whatever the size, so changed pages are signed
  // together on a worker thread and functions keep running in their old tier
  // until their code is published.
-@@ -63,12 +67,25 @@ class SignedCode final : public AllStatic {
+@@ -63,12 +67,31 @@ class SignedCode final : public AllStatic {
    static void Initialize(Address base, size_t size,
                           base::BoundedPageAllocator* allocator);
  
@@ -226,20 +248,28 @@ index 591455b..36a09ea 100644
 +  // The heap gave back a chunk. Keeps it from being used again if most of it
 +  // is sealed.
 +  static void Released(Address chunk, size_t size);
++  // The heap got a chunk of `size` for code. Compiling ends before the code
++  // range is full, since some allocations must not fail.
++  static void Obtained(size_t size);
++  // How long to collect code for a batch. The fewer pages are left, the better
++  // they have to be filled.
++  static base::TimeDelta BatchDelay();
 +  // There is no room left. What is published goes on running.
 +  static void Stop() { refused_.store(true, std::memory_order_relaxed); }
 +
    static bool IsPublished(Tagged<Code> code);
    // Publishes at once if necessary, which takes milliseconds. False if the
    // system refuses; the code must not run then.
-@@ -96,6 +113,7 @@ class SignedCode final : public AllStatic {
+@@ -96,7 +119,9 @@ class SignedCode final : public AllStatic {
  
    static inline Address base_ = 0;
    static inline size_t size_ = 0;
 +  static inline base::BoundedPageAllocator* allocator_ = nullptr;
    static inline std::atomic<size_t> pending_{0};
++  static inline std::atomic<size_t> obtained_{0};
    static inline std::atomic<bool> refused_{false};
  };
+ 
 diff --git a/src/heap/factory.cc b/src/heap/factory.cc
 index b235214..da0a46c 100644
 --- a/src/heap/factory.cc
@@ -300,7 +330,7 @@ index a67d749..97400e0 100644
      return size_in_bytes;
    }
 diff --git a/src/heap/memory-allocator.cc b/src/heap/memory-allocator.cc
-index f90ce07..fd3c59e 100644
+index f90ce07..b6615f5 100644
 --- a/src/heap/memory-allocator.cc
 +++ b/src/heap/memory-allocator.cc
 @@ -9,6 +9,7 @@
@@ -311,7 +341,15 @@ index f90ce07..fd3c59e 100644
  #include "src/common/globals.h"
  #include "src/execution/isolate.h"
  #include "src/flags/flags.h"
-@@ -764,6 +765,8 @@ void MemoryAllocator::RecordMemoryChunkDestroyed(const BasePage* metadata) {
+@@ -219,6 +220,7 @@ MemoryAllocator::AllocateUninitializedChunkAt(BaseSpace* space,
+   // Update executable memory size.
+   if (executable == EXECUTABLE) {
+     size_executable_ += reservation.size();
++    if (SignedCode::Contains(base)) SignedCode::Obtained(chunk_size);
+   }
+ 
+   if (heap::ShouldZapGarbage()) {
+@@ -764,6 +766,8 @@ void MemoryAllocator::RecordMemoryChunkDestroyed(const BasePage* metadata) {
  // static
  void MemoryAllocator::DeleteMemoryChunk(MutablePage* metadata) {
    DCHECK(metadata->reserved_memory()->IsReserved());
@@ -320,7 +358,7 @@ index f90ce07..fd3c59e 100644
    // The Metadata contains a VirtualMemory reservation and the destructor will
    // release the MemoryChunk.
    {
-@@ -775,6 +778,7 @@ void MemoryAllocator::DeleteMemoryChunk(MutablePage* metadata) {
+@@ -775,6 +779,7 @@ void MemoryAllocator::DeleteMemoryChunk(MutablePage* metadata) {
      }
    }
    free(metadata);

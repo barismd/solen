@@ -285,7 +285,7 @@ extension BrowserController {
 /// A page of an extension that is not a tab: popup, options or side panel.
 final class ExtensionPage: UIViewController {
     let page: any SolenTab, one: Extension, popup: Bool
-    var isPanel = false, closed = false
+    var isPanel = false, closed = false, scaled = false
     var onClose: () -> Void = {}
     private weak var controller: BrowserController?
 
@@ -323,6 +323,13 @@ final class ExtensionPage: UIViewController {
         guard wanted != preferredContentSize else { return }
         preferredContentSize = wanted
         popoverPresentationController?.adaptiveSheetPresentationController.invalidateDetents()
+        // Engines without patch 0033 open popups at a quarter of their size. Remove this with the next engine.
+        guard !scaled, let debugger = Debugger(page) else { return }
+        scaled = true
+        Task { @MainActor in
+            _ = await debugger.send("Emulation.setPageScaleFactor", ["pageScaleFactor": 1], within: 2)
+            debugger.end()
+        }
     }
 
     override func viewDidDisappear(_ animated: Bool) {

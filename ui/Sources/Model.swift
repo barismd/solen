@@ -181,7 +181,9 @@ final class Tab: ObservableObject, Identifiable {
 
     var name: String { !title.isEmpty ? title : address.isEmpty ? L("New Tab") : host }
     var host: String {
-        guard let host = URL(string: address)?.host() else { return address }
+        let url = URL(string: address)
+        if let url, url.isFileURL { return url.lastPathComponent }
+        guard let host = url?.host() else { return address }
         return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
     }
 
@@ -401,7 +403,7 @@ final class Model: ObservableObject {
 
     private func makePage(_ tab: Tab) -> any SolenTab {
         if tab.webKit, let ui { return WebKitTab(address: tab.address, isPrivate: tab.isPrivate, ui: ui) }
-        return engine.openTab(tab.address.isEmpty ? "about:blank" : tab.address, private: tab.isPrivate)
+        return engine.openTab(tab.address.isEmpty ? "about:blank" : DownloadFolder.current(tab.address), private: tab.isPrivate)
     }
 
     /// Opens the same address with the other engine. Both keep their own cookies.

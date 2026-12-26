@@ -152,9 +152,9 @@ struct PanelView: View {
             List {
                 ForEach(model.transfers) { transfer in TransferRow(transfer: transfer) { model.act($0, on: transfer) } }
                 ForEach(files, id: \.self) { file in
-                    Button { shownFile = file } label: {
+                    Button { if file.pathExtension == "mhtml" { open(file.absoluteString) } else { shownFile = file } } label: {
                         HStack(spacing: 12) {
-                            Image(systemName: "doc").font(.title3).foregroundStyle(.tint)
+                            Image(systemName: file.pathExtension == "mhtml" ? "doc.richtext" : "doc").font(.title3).foregroundStyle(.tint)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(file.lastPathComponent).lineLimit(1).truncationMode(.middle)
                                 Text(details(of: file)).font(.caption).foregroundStyle(.secondary)

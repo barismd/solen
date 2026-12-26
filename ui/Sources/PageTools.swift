@@ -107,6 +107,20 @@ extension Tab {
     })()
     """
 
+    // MARK: Saving
+
+    /// The page as it is now, with its pictures, as one file that opens without the internet.
+    @MainActor func saved(with known: Debugger?) async -> URL? {
+        guard !printing, let page, let debugger = known ?? Debugger(page) else { return nil }
+        printing = true
+        defer { printing = false; if known == nil { debugger.end() } }
+        guard let text = await debugger.send("Page.captureSnapshot", ["format": "mhtml"], within: 60)?["data"] as? String else { return nil }
+        let title = name.components(separatedBy: CharacterSet(charactersIn: "/\\:?*\"<>|").union(.controlCharacters)).joined(separator: " ").trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        let file = DownloadFolder.file((title.isEmpty ? "Solen" : String(title.prefix(60))) + ".mhtml")
+        do { try Data(text.utf8).write(to: file, options: .atomic) } catch { return nil }
+        return file
+    }
+
     // MARK: Paper
 
     /// The whole page as a PDF file made of pictures; the engine itself has no printing on iOS.

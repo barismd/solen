@@ -268,3 +268,5 @@
 "Developer Tools" = "Geliştirici Araçları";
 "The developer tools could not be opened." = "Geliştirici araçları açılamadı.";
 "The developer tools need the internet when they are opened for the first time." = "Geliştirici araçları ilk açılışta internet ister.";
+"Save Page" = "Sayfayı Kaydet";
+"The page could not be saved." = "Sayfa kaydedilemedi.";

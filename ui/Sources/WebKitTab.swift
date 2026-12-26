@@ -4,6 +4,12 @@ import WebKit
 enum DownloadFolder {
     static let url = URL.documentsDirectory.appending(path: "Downloads")
 
+    /// iOS moves the app's folder with every update, so a saved page has a new address then.
+    static func current(_ address: String) -> String {
+        guard let old = URL(string: address), old.isFileURL, old.deletingLastPathComponent().lastPathComponent == url.lastPathComponent else { return address }
+        return url.appending(path: old.lastPathComponent).absoluteString
+    }
+
     /// A place for the file that is not taken yet.
     static func file(_ suggested: String) -> URL {
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)

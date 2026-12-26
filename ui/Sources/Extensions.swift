@@ -218,7 +218,8 @@ func glob(_ pattern: String, _ text: String, single: Bool = false) -> Bool {
 /// Chrome's match patterns: <scheme>://<host>/<path>.
 func matches(_ pattern: String, _ address: String) -> Bool {
     guard let url = URLComponents(string: address), let scheme = url.scheme?.lowercased() else { return false }
-    if pattern == "<all_urls>" { return ["http", "https", "file", "ftp", "ws", "wss"].contains(scheme) }
+    // Files of this device are not for extensions, as in Chrome.
+    if pattern == "<all_urls>" { return ["http", "https", "ftp", "ws", "wss"].contains(scheme) }
     guard let split = pattern.range(of: "://") else { return false }
     let wanted = pattern[..<split.lowerBound], rest = pattern[split.upperBound...]
     guard wanted == "*" ? scheme == "http" || scheme == "https" : wanted == scheme else { return false }

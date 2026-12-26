@@ -418,6 +418,7 @@ final class BrowserController: UIViewController {
         }
         if tab.canPrint {
             tools.append(item("Print or Save as PDF", "printer") { [weak self] in self?.printPage(tab) })
+            tools.append(item("Save Page", "square.and.arrow.down") { [weak self] in self?.savePage(tab) })
             tools.append(item("Developer Tools", "hammer") { [weak self] in self?.toggleTools() })
         }
         if tab.page?.responds(to: #selector(getter: SolenTab.zoom)) == true { tools.append(item("Website Settings", "slider.horizontal.3") { [weak self] in self?.showSite(tab) }) }
@@ -425,6 +426,15 @@ final class BrowserController: UIViewController {
     }
 
     func showSite(_ tab: Tab) { top.present(UIHostingController(rootView: SiteSettings(model: model, tab: tab)), animated: true) }
+
+    private func savePage(_ tab: Tab) {
+        guard !tab.printing else { return }
+        Task { [weak self] in
+            let file = await tab.saved(with: self?.model.extensions.debuggers[tab.number]?.debugger)
+            if file != nil { self?.downloaded = true }
+            self?.showNote(file.map { L("Downloaded") + ": " + $0.lastPathComponent } ?? L("The page could not be saved."))
+        }
+    }
 
     private func printPage(_ tab: Tab) {
         guard !tab.printing else { return }
@@ -572,6 +582,7 @@ final class BrowserController: UIViewController {
             key("i", [.command, .alternate], "Developer Tools", #selector(keyTools)),
             key("t", [.command, .shift], "Reopen Closed Tab", #selector(keyReopen)),
             key("p", .command, "Print or Save as PDF", #selector(keyPrint)),
+            key("s", .command, "Save Page", #selector(keySave)),
             key("+", .command, "Larger", #selector(keyLarger)),
             key("-", .command, "Smaller", #selector(keySmaller)),
             key("0", .command, "Actual Size", #selector(keyActualSize)),
@@ -595,6 +606,7 @@ final class BrowserController: UIViewController {
     @objc private func keyTools() { toggleTools() }
     @objc private func keyFind() { if model.current?.address.isEmpty == false { beginFind() } }
     @objc private func keyReopen() { model.reopen() }
+    @objc private func keySave() { if let tab = model.current, tab.canPrint, !tab.address.isEmpty { savePage(tab) } }
     @objc private func keyPrint() { if let tab = model.current, tab.canPrint, !tab.address.isEmpty { printPage(tab) } }
     @objc private func keyLarger() { model.current?.changeZoom(by: 1) }
     @objc private func keySmaller() { model.current?.changeZoom(by: -1) }

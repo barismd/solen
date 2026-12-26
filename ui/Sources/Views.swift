@@ -7,9 +7,9 @@ struct Icon: View {
     var size: CGFloat = 24
     var body: some View {
         if let image {
-            // Icons made for a dark tab strip are white; the tile keeps them visible.
+            // Some icons are white, others black, both without a background; the tile keeps them visible.
             Image(uiImage: image).resizable().scaledToFit().frame(width: size, height: size)
-                .background(Color(.systemGray4)).clipShape(.rect(cornerRadius: size / 4))
+                .background(Icons.isDark(image) ? Color.white : Color(.systemGray4)).clipShape(.rect(cornerRadius: size / 4))
         } else {
             Text(name.first.map { String($0).uppercased() } ?? "•")
                 .font(.system(size: size * 0.55, weight: .semibold, design: .rounded))

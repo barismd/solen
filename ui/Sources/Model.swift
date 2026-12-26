@@ -75,6 +75,26 @@ enum Icons {
         }
     }
 
+    private static let shades = NSMapTable<UIImage, NSNumber>.weakToStrongObjects()
+    /// Dark signs on a transparent ground.
+    static func isDark(_ image: UIImage) -> Bool {
+        if let known = shades.object(forKey: image) { return known.boolValue }
+        let side = 16
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        if let picture = image.cgImage {
+            CGContext(data: &pixels, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?
+                .draw(picture, in: CGRect(x: 0, y: 0, width: side, height: side))
+        }
+        var light = 0, cover = 0
+        for index in stride(from: 0, to: pixels.count, by: 4) {
+            light += (Int(pixels[index]) * 3 + Int(pixels[index + 1]) * 6 + Int(pixels[index + 2])) / 10
+            cover += Int(pixels[index + 3])
+        }
+        let isDark = cover > 0 && cover < side * side * 235 && light * 100 < cover * 30
+        shades.setObject(NSNumber(value: isDark), forKey: image)
+        return isDark
+    }
+
     static func clear() {
         memory.removeAllObjects()
         try? FileManager.default.removeItem(at: folder)

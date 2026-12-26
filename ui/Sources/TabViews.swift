@@ -19,6 +19,7 @@ struct TabStrip: View {
                     .animation(.snappy, value: model.groups)
                 }
                 .onChange(of: model.current?.id) { _, id in withAnimation { reader.scrollTo(id) } }
+                .onAppear { DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { reader.scrollTo(model.current?.id) } }
             }
             Button(L("New Tab"), systemImage: "plus") { model.open("") }
                 .labelStyle(.iconOnly).foregroundStyle(Color.primary).frame(width: 44, height: 40)

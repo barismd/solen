@@ -229,6 +229,7 @@ final class BrowserController: UIViewController {
         forwardButton.isEnabled = tab.canGoForward
         let extensionID = tab.address.hasPrefix("chrome-extension:") ? URL(string: tab.address)?.host() : nil
         addressBar.show(tab, of: extensionID.flatMap(model.extensions.find))
+        askNext()
         watcher.look(at: tab)
         view.setNeedsLayout()
         overrideUserInterfaceStyle = tab.isPrivate ? .dark : .unspecified
@@ -506,25 +507,57 @@ final class BrowserController: UIViewController {
     }
 
     /// Alerts wait for each other instead of getting lost.
-    private var questions: [() -> Void] = []
+    private struct Asked {
+        let page: (any SolenTab)?
+        let host: String?
+        let alert: UIAlertController
+        let withdraw: () -> Void
+        func isFrom(_ other: (any SolenTab)?) -> Bool { page == nil || (page as AnyObject?) === (other as AnyObject?) }
+    }
+    private var questions: [Asked] = []
+    private var asking: Asked?
 
-    func ask(_ title: String, _ message: String, accept: String, refuse: String? = nil, fields: Bool = false, done: @escaping (Bool, [String]) -> Void) {
-        questions.append { [self] in
-            let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
-            if fields {
-                alert.addTextField { $0.placeholder = L("User Name"); $0.textContentType = .username; $0.autocapitalizationType = .none }
-                alert.addTextField { $0.placeholder = L("Password"); $0.textContentType = .password; $0.isSecureTextEntry = true }
-            }
-            let finish = { [self] (accepted: Bool) in
-                done(accepted, alert.textFields?.map { $0.text ?? "" } ?? [])
-                questions.removeFirst()
-                questions.first?()
-            }
-            alert.addAction(UIAlertAction(title: refuse ?? (fields ? L("Cancel") : L("Don't Allow")), style: .cancel) { _ in finish(false) })
-            alert.addAction(UIAlertAction(title: accept, style: .default) { _ in finish(true) })
-            top.present(alert, animated: true)
+    /// One question at a time. A question of a `page` waits until its tab is shown, and `withdrawn` is called instead of
+    /// `done` when the page goes away before there is an answer.
+    func ask(_ title: String, _ message: String, accept: String, refuse: String? = nil, fields: Bool = false, of page: (any SolenTab)? = nil,
+             withdrawn: @escaping () -> Void = {}, done: @escaping (Bool, [String]) -> Void) {
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        if fields {
+            alert.addTextField { $0.placeholder = L("User Name"); $0.textContentType = .username; $0.autocapitalizationType = .none }
+            alert.addTextField { $0.placeholder = L("Password"); $0.textContentType = .password; $0.isSecureTextEntry = true }
         }
-        if questions.count == 1 { questions[0]() }
+        let finish = { [weak self, weak alert] (accepted: Bool) in
+            done(accepted, alert?.textFields?.map { $0.text ?? "" } ?? [])
+            self?.asking = nil
+            self?.askNext()
+        }
+        alert.addAction(UIAlertAction(title: refuse ?? (fields ? L("Cancel") : L("Don't Allow")), style: .cancel) { _ in finish(false) })
+        alert.addAction(UIAlertAction(title: accept, style: .default) { _ in finish(true) })
+        questions.append(Asked(page: page, host: page.flatMap { URL(string: $0.address)?.host() }, alert: alert, withdraw: withdrawn))
+        askNext()
+    }
+
+    func askNext() {
+        guard asking == nil, let next = questions.firstIndex(where: { $0.isFrom(model.current?.page) }) else { return }
+        let one = questions.remove(at: next)
+        asking = one
+        top.present(one.alert, animated: true)
+    }
+
+    /// The page went to another website or its tab was closed.
+    func withdrawQuestions(of page: any SolenTab, closed: Bool = false) {
+        let host = URL(string: page.address)?.host()
+        func gone(_ one: Asked) -> Bool { one.page != nil && one.isFrom(page) && (closed || one.host != host) }
+        let old = questions.filter(gone)
+        questions.removeAll(where: gone)
+        old.forEach { $0.withdraw() }
+        guard let one = asking, gone(one) else { return }
+        one.withdraw()
+        let next = { [weak self] in
+            self?.asking = nil
+            self?.askNext()
+        }
+        if let below = one.alert.presentingViewController { below.dismiss(animated: true, completion: next) } else { next() }
     }
 
     func menu(link: String?, image: String?, isPrivate: Bool) -> [UIMenuElement] {

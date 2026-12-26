@@ -40,8 +40,14 @@ final class SolenBrowser: NSObject, SolenUI {
         model.adopt(tab, after: opener)
     }
 
-    func tabDidChange(_ tab: any SolenTab) { if !model.extensions.pageChanged(tab) { model.changed(tab) } }
-    func tabDidClose(_ tab: any SolenTab) { if !model.extensions.pageClosed(tab) { model.closed(tab) } }
+    func tabDidChange(_ tab: any SolenTab) {
+        controller.withdrawQuestions(of: tab)
+        if !model.extensions.pageChanged(tab) { model.changed(tab) }
+    }
+    func tabDidClose(_ tab: any SolenTab) {
+        controller.withdrawQuestions(of: tab, closed: true)
+        if !model.extensions.pageClosed(tab) { model.closed(tab) }
+    }
 
     func tab(_ tab: any SolenTab, setFullscreen fullscreen: Bool) {
         controller.setFullscreen(fullscreen, for: tab)
@@ -60,7 +66,9 @@ final class SolenBrowser: NSObject, SolenUI {
             "local-fonts": "wants to see the installed fonts", "storage-access": "wants to use its data inside another website", "local-network": "wants to find and use devices on your local network",
         ]
         guard let question = questions[name].map(L) else { return completion(false) }
-        controller.ask(host, question, accept: L("Allow")) { [model] allowed, _ in
+        // Pages of extensions are not among the tabs.
+        let page = model.tab(of: tab) == nil ? nil : tab
+        controller.ask(host, question, accept: L("Allow"), of: page, withdrawn: { completion(false) }) { [model] allowed, _ in
             model.setPermission(name, origin, tab.isPrivate, allowed ? .allowed : .denied)
             completion(allowed)
         }

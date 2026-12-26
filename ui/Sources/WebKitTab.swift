@@ -114,7 +114,7 @@ final class WebKitTab: NSObject, SolenTab, WKNavigationDelegate, WKUIDelegate, W
             guard let self, let data = try? JSONEncoder().encode([text]), let words = String(data: data, encoding: .utf8) else { return }
             runScript("((document.body?.innerText ?? '').toLowerCase().split(\(words)[0].toLowerCase()).length - 1)") { [weak self] answer in
                 guard let self else { return }
-                ui?.tab?(self, didFindMatch: 0, of: found.matchFound ? max(answer.flatMap { Int($0) } ?? 1, 1) : 0)
+                ui?.tab?(self, didFindMatch: 0, of: found.matchFound ? max(Int(answer) ?? 1, 1) : 0)
             }
         }
     }

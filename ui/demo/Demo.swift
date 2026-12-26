@@ -55,7 +55,11 @@ final class DemoScene: UIResponder, UIWindowSceneDelegate {
         let sites = [("Wikipedia", "https://en.wikipedia.org/wiki/Blink_(browser_engine)"), ("GitHub", "https://github.com/"), ("MDN Web Docs", "https://developer.mozilla.org/"),
                      ("BBC", "https://www.bbc.com/"), ("OpenStreetMap", "https://www.openstreetmap.org/"), ("Hacker News", "https://news.ycombinator.com/")]
         let pages = sites.map { Page(title: $0.0, address: $0.1) }
-        for name in ["bookmarks", "history"] { try? JSONEncoder().encode(pages).write(to: folder.appending(path: name + ".json")) }
+        let trips = Page(title: "Trips", address: "")
+        var kept = pages + [trips, Page(title: "OpenStreetMap", address: "https://www.openstreetmap.org/#map=6", folder: trips.id)]
+        for (name, pages) in [("history", pages), ("bookmarks", kept)] { try? JSONEncoder().encode(pages).write(to: folder.appending(path: name + ".json")) }
+        kept = pages.enumerated().map { var page = $1; page.read = $0 > 2; return page }
+        try? JSONEncoder().encode(kept).write(to: folder.appending(path: "reading.json"))
         try? JSONEncoder().encode([Page]()).write(to: folder.appending(path: "session.json"))
 
         browser = SolenBrowser(engine: engine)
@@ -79,6 +83,14 @@ final class DemoScene: UIResponder, UIWindowSceneDelegate {
             for site in sites.prefix(3).reversed() { model.open(site.1, always: true) }
         }
         switch environment["SCENE"] {
+        case "groups":
+            let first = model.makeGroup(), second = model.makeGroup()
+            model.change(model.groups[0]) { $0.title = "Reading" }
+            model.put(Array(model.tabs.prefix(2)), in: first)
+            for site in sites.suffix(2) { model.add(site.1, shown: false) }
+            model.put(Array(model.tabs.suffix(2)), in: second)
+            after(8) { if environment["LANDSCAPE"] != "1" { controller.showTabs() } }
+        case "reading": after(6) { controller.showPanel(.reading) }
         case "tabs":
             // Each page needs to be on screen once to have a picture.
             for (index, tab) in model.tabs.enumerated() { after(Double(index) * 5 + 4) { model.select(tab) } }

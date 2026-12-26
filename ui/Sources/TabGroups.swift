@@ -1,0 +1,119 @@
+import SwiftUI
+
+/// A named, coloured group of tabs that lie side by side.
+struct TabGroup: Codable, Identifiable, Hashable {
+    var id = Int.random(in: 1...Int(Int32.max))
+    var title = ""
+    var color = "blue"
+    var collapsed = false
+
+    /// The names that chrome.tabGroups uses.
+    static let colors: [(String, Color)] = [
+        ("grey", .gray), ("blue", .blue), ("red", .red), ("yellow", .yellow), ("green", .green), ("pink", .pink), ("purple", .purple), ("cyan", .cyan), ("orange", .orange),
+    ]
+    var tint: Color { Self.colors.first { $0.0 == color }?.1 ?? .gray }
+    var shownTitle: String { title.isEmpty ? L("Unnamed Group") : title }
+
+    /// Menus draw symbols in one colour only.
+    static func dot(_ color: Color, chosen: Bool = false) -> UIImage {
+        let image = UIImage(systemName: chosen ? "checkmark.circle.fill" : "circle.fill") ?? UIImage()
+        return image.withTintColor(UIColor(color), renderingMode: .alwaysOriginal)
+    }
+}
+
+/// Neighbouring tabs of one group, or without one.
+struct TabRun: Identifiable {
+    let id: String
+    let group: TabGroup?
+    var tabs: [Tab]
+}
+
+extension Model {
+    func group(of tab: Tab) -> TabGroup? { tab.group.flatMap { id in groups.first { $0.id == id } } }
+    func tabs(of group: TabGroup) -> [Tab] { tabs.filter { $0.group == group.id } }
+
+    var runs: [TabRun] {
+        var runs: [TabRun] = [], first = true
+        for tab in tabs {
+            let group = group(of: tab)
+            if !first, let last = runs.last, last.group?.id == group?.id { runs[runs.count - 1].tabs.append(tab) } else {
+                // Named after what lies before, so that a closed tab does not rebuild its neighbours.
+                runs.append(TabRun(id: group.map { "\($0.id)" } ?? "after " + (runs.last?.id ?? ""), group: group, tabs: [tab]))
+            }
+            first = false
+        }
+        return runs
+    }
+
+    /// The number of a new group in the colour that is used least.
+    func makeGroup() -> Int {
+        let used = groups.map(\.color), colors = TabGroup.colors.dropFirst().map(\.0)
+        let group = TabGroup(color: colors.min { a, b in used.filter { $0 == a }.count < used.filter { $0 == b }.count } ?? "blue")
+        changeGroups { $0.append(group) }
+        return group.id
+    }
+
+    func change(_ group: TabGroup, _ change: (inout TabGroup) -> Void) {
+        changeGroups { groups in if let index = groups.firstIndex(where: { $0.id == group.id }) { change(&groups[index]) } }
+    }
+
+    /// Without a group the tabs go behind the one they were in.
+    func put(_ chosen: [Tab], in group: Int?) {
+        reorder { tabs in
+            for tab in chosen {
+                let old = tab.group
+                tab.group = group
+                if group != nil { tab.pinned = false }
+                guard let near = tabs.lastIndex(where: { $0 !== tab && $0.group != nil && $0.group == group ?? old }), let index = tabs.firstIndex(where: { $0 === tab }) else { continue }
+                tabs.remove(at: index)
+                tabs.insert(tab, at: near + (index < near ? 0 : 1))
+            }
+        }
+    }
+
+    func pin(_ tab: Tab, _ pinned: Bool) {
+        reorder { _ in
+            tab.pinned = pinned
+            if pinned { tab.group = nil }
+        }
+    }
+
+    /// The dragged tab takes the place of the other one, and joins its group.
+    func drop(_ tab: Tab, on target: Tab) {
+        reorder { tabs in
+            guard let to = tabs.firstIndex(where: { $0 === target }), let from = tabs.firstIndex(where: { $0 === tab }) else { return }
+            tab.group = target.group
+            tab.pinned = target.pinned
+            tabs.insert(tabs.remove(at: from), at: to)
+        }
+    }
+
+    /// Folds or unfolds the group. The shown tab must stay visible, so another one takes its place.
+    func fold(_ group: TabGroup, _ wanted: Bool? = nil) {
+        let folded = wanted ?? !group.collapsed
+        if folded, current?.group == group.id {
+            let hidden = Set(groups.filter(\.collapsed).map(\.id) + [group.id])
+            let index = tabs.firstIndex { $0 === current } ?? 0
+            let left = tabs.indices.filter { tabs[$0].group.map { !hidden.contains($0) } ?? true }
+            if let next = left.min(by: { abs($0 - index) < abs($1 - index) }) { select(tabs[next]) } else { open("", always: true) }
+        }
+        change(group) { $0.collapsed = folded }
+    }
+
+    func openTab(in group: TabGroup) {
+        let tab = add("")
+        put([tab], in: group.id)
+        if group.collapsed { fold(group, false) }
+    }
+
+    func duplicate(_ tab: Tab) {
+        let copy = add(tab.webKit ? "" : tab.address, isPrivate: tab.isPrivate, at: tabs.firstIndex { $0 === tab }.map { $0 + 1 })
+        if tab.webKit, !tab.isPrivate { switchEngine(copy) }
+        if tab.webKit { load(tab.address, in: copy) }
+    }
+
+    func closeOthers(than tab: Tab) {
+        select(tab)
+        tabs.filter { $0 !== tab && !$0.pinned && $0.isPrivate == tab.isPrivate }.forEach(close)
+    }
+}

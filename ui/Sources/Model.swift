@@ -7,6 +7,14 @@ struct Page: Codable, Identifiable, Hashable {
     var address: String
     var date = Date()
     var webKit: Bool?
+    // Of a bookmark: the folder it is in. An entry without an address is a folder itself.
+    var folder: UUID?
+    var isFolder: Bool { address.isEmpty }
+    // Of the reading list.
+    var read: Bool?
+    // Of an open tab.
+    var group: Int?
+    var pinned: Bool?
 }
 
 enum SearchEngine: String, CaseIterable, Identifiable {
@@ -101,6 +109,8 @@ final class Tab: ObservableObject, Identifiable {
     /// Drawn by Apple's engine, see WebKitTab. Private tabs always are: Chromium runs in one process here, where
     /// private and other pages would share their storage.
     fileprivate(set) var webKit = false
+    @Published var group: Int?
+    @Published var pinned = false
     fileprivate var lastShown = Date.distantPast
 
     init(title: String = "", address: String = "", isPrivate: Bool = false, webKit: Bool = false, page: (any SolenTab)? = nil) {
@@ -139,6 +149,13 @@ final class Tab: ObservableObject, Identifiable {
     private var iconText: (icon: UIImage, text: String)?
     var lastAccessed: Double { lastShown == .distantPast ? 0 : (lastShown.timeIntervalSince1970 * 1000).rounded() }
 
+    func setMuted(_ muted: Bool) {
+        guard page?.muted != nil else { return }
+        objectWillChange.send()
+        // Swift cannot set an optional property of a protocol.
+        (page as? NSObject)?.setValue(muted, forKey: "muted")
+    }
+
     var name: String { !title.isEmpty ? title : address.isEmpty ? L("New Tab") : host }
     var host: String {
         guard let host = URL(string: address)?.host() else { return address }
@@ -176,6 +193,11 @@ final class Model: ObservableObject {
     private(set) var recentlyClosed: [Page] = []
     @Published private(set) var bookmarks: [Page] { didSet { extensions.bookmarksChanged(from: oldValue) } }
     @Published private(set) var history: [Page]
+    /// Newest first.
+    @Published private(set) var reading: [Page] { didSet { extensions.readingChanged(from: oldValue) } }
+    @Published private(set) var groups: [TabGroup] { didSet { extensions.groupsChanged(from: oldValue) } }
+    /// The tab under the finger.
+    weak var dragged: Tab?
     /// The current tab or its state changed.
     var onChange: () -> Void = {}
     private(set) lazy var extensions = Extensions(model: self)
@@ -188,11 +210,13 @@ final class Model: ObservableObject {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         bookmarks = Self.read(folder.appending(path: "bookmarks.json"))
         history = Self.read(folder.appending(path: "history.json"))
+        reading = Self.read(folder.appending(path: "reading.json"))
+        groups = Self.read(folder.appending(path: "groups.json"))
     }
 
-    private static func read(_ url: URL) -> [Page] {
+    private static func read<Item: Decodable>(_ url: URL) -> [Item] {
         guard let data = try? Data(contentsOf: url) else { return [] }
-        return (try? JSONDecoder().decode([Page].self, from: data)) ?? []
+        return (try? JSONDecoder().decode([Item].self, from: data)) ?? []
     }
 
     /// Several changes in a row are written once.
@@ -202,13 +226,14 @@ final class Model: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [self] in
             saving = false
             let open = tabs.filter { !$0.isPrivate && !$0.address.isEmpty && !$0.address.hasPrefix("solen:") }
-            let session = open.map { Page(title: $0.title, address: $0.address, webKit: $0.webKit ? true : nil) }
+            let session = open.map { Page(title: $0.title, address: $0.address, webKit: $0.webKit ? true : nil, group: $0.group, pinned: $0.pinned ? true : nil) }
             UserDefaults.standard.set(open.firstIndex { $0 === current } ?? 0, forKey: "currentTab")
-            let files = [("bookmarks", bookmarks), ("history", history), ("session", session)]
+            let groups = groups.filter { group in open.contains { $0.group == group.id } }
+            let files: [(String, any Encodable)] = [("bookmarks", bookmarks), ("history", history), ("reading", reading), ("session", session), ("groups", groups)]
             let folder = folder
             DispatchQueue.global(qos: .utility).async {
-                for (name, pages) in files {
-                    try? JSONEncoder().encode(pages).write(to: folder.appending(path: name + ".json"), options: .atomic)
+                for (name, items) in files {
+                    try? JSONEncoder().encode(items).write(to: folder.appending(path: name + ".json"), options: .atomic)
                 }
             }
         }
@@ -217,7 +242,14 @@ final class Model: ObservableObject {
     // MARK: Tabs
 
     func restore() {
-        tabs = Self.read(folder.appending(path: "session.json")).map { Tab(title: $0.title, address: $0.address, webKit: $0.webKit == true) }
+        let pages: [Page] = Self.read(folder.appending(path: "session.json"))
+        tabs = pages.map { page in
+            let tab = Tab(title: page.title, address: page.address, webKit: page.webKit == true)
+            tab.pinned = page.pinned == true
+            tab.group = page.group.flatMap { id in groups.contains { $0.id == id } ? id : nil }
+            return tab
+        }
+        tidy()
         let index = UserDefaults.standard.integer(forKey: "currentTab")
         if !tabs.isEmpty { select(tabs[min(max(index, 0), tabs.count - 1)]) }
     }
@@ -226,7 +258,7 @@ final class Model: ObservableObject {
     func openInBackground(_ address: String, isPrivate: Bool) {
         let index = tabs.firstIndex { $0 === current }.map { $0 + 1 } ?? tabs.count
         let tab = Tab(address: address, isPrivate: isPrivate)
-        tabs.insert(tab, at: index)
+        insert(tab, at: index, after: current)
         extensions.created(tab)
         save()
     }
@@ -245,23 +277,57 @@ final class Model: ObservableObject {
         let tab = Tab(address: address, isPrivate: isPrivate)
         tab.page = makePage(tab)
         tab.lastShown = .now
-        tabs.insert(tab, at: min(max(index ?? tabs.count, 0), tabs.count))
+        insert(tab, at: index ?? tabs.count)
         extensions.created(tab, shown: shown)
         if shown { select(tab) } else { tab.page?.setShown(false); save() }
         return tab
     }
 
-    func move(_ tab: Tab, to index: Int) {
-        guard let old = tabs.firstIndex(where: { $0 === tab }) else { return }
-        tabs.remove(at: old)
-        tabs.insert(tab, at: min(max(index, 0), tabs.count))
+    /// A tab opened from one of a group, or between two of them, belongs to the group.
+    private func insert(_ tab: Tab, at index: Int, after opener: Tab? = nil) {
+        let index = min(max(index, 0), tabs.count)
+        let near = opener?.group ?? (index > 0 && index < tabs.count && tabs[index - 1].group == tabs[index].group ? tabs[index].group : nil)
+        if let near, tabs.contains(where: { $0.group == near && $0.isPrivate == tab.isPrivate }) { tab.group = near }
+        tabs.insert(tab, at: index)
+        tidy()
+    }
+
+    /// Pinned tabs come first, the tabs of a group stay together, and a group without tabs is gone.
+    private func tidy() {
+        let loose = tabs.filter { !$0.pinned }
+        var seen = Set<Int>()
+        let sorted = tabs.filter(\.pinned) + loose.flatMap { tab -> [Tab] in
+            guard let group = tab.group else { return [tab] }
+            return seen.insert(group).inserted ? loose.filter { $0.group == group } : []
+        }
+        if sorted.map(\.id) != tabs.map(\.id) { tabs = sorted }
+        if !groups.allSatisfy({ seen.contains($0.id) }) { groups.removeAll { !seen.contains($0.id) } }
+    }
+
+    /// Every change of the order, the groups or the pins by hand or by an extension.
+    func reorder(_ change: (inout [Tab]) -> Void) {
+        let old = extensions.arrangement
+        objectWillChange.send()
+        change(&tabs)
+        tidy()
+        extensions.arranged(from: old)
         save()
+    }
+
+    func changeGroups(_ change: (inout [TabGroup]) -> Void) { change(&groups); save() }
+
+    func move(_ tab: Tab, to index: Int) {
+        reorder { tabs in
+            guard let old = tabs.firstIndex(where: { $0 === tab }) else { return }
+            tabs.remove(at: old)
+            tabs.insert(tab, at: min(max(index, 0), tabs.count))
+        }
     }
 
     func adopt(_ page: any SolenTab, after opener: any SolenTab) {
         let tab = Tab(isPrivate: page.isPrivate, webKit: page is WebKitTab, page: page)
-        let index = tabs.firstIndex { $0.page === opener }.map { $0 + 1 } ?? tabs.count
-        tabs.insert(tab, at: index)
+        let index = tabs.firstIndex { $0.page === opener }
+        insert(tab, at: index.map { $0 + 1 } ?? tabs.count, after: index.map { tabs[$0] })
         tab.update()
         extensions.created(tab, shown: true)
         select(tab)
@@ -272,6 +338,7 @@ final class Model: ObservableObject {
         if isNew { leave() }
         wake(tab)
         current = tab
+        if let group = group(of: tab), group.collapsed { change(group) { $0.collapsed = false } }
         if !tab.isPrivate { lastActive = tab }
         tab.lastShown = .now
         tab.page?.setShown(true)
@@ -331,7 +398,7 @@ final class Model: ObservableObject {
     }
 
     private func forget(_ tab: Tab) {
-        if !tab.isPrivate, !tab.address.isEmpty { recentlyClosed = [Page(title: tab.name, address: tab.address, webKit: tab.webKit ? true : nil)] + recentlyClosed.prefix(24) }
+        if !tab.isPrivate, !tab.address.isEmpty { recentlyClosed = [Page(title: tab.name, address: tab.address, webKit: tab.webKit ? true : nil, group: tab.group)] + recentlyClosed.prefix(24) }
         extensions.removed(tab)
     }
 
@@ -341,6 +408,7 @@ final class Model: ObservableObject {
         takeClosed(page)
         let tab = add(page.webKit == true ? "" : page.address)
         if page.webKit == true { switchEngine(tab); load(page.address, in: tab) }
+        if groups.contains(where: { $0.id == page.group }) { put([tab], in: page.group) }
     }
 
     func takeClosed(_ page: Page) { recentlyClosed.removeAll { $0.id == page.id } }
@@ -350,19 +418,28 @@ final class Model: ObservableObject {
         tabs.remove(at: index)
         if tab === current {
             current = nil
-            if tabs.isEmpty { open("") } else { select(tabs[min(index, tabs.count - 1)]) }
+            // The neighbour in the same group first.
+            let next = [index, index - 1].first { tabs.indices.contains($0) && tab.group != nil && tabs[$0].group == tab.group } ?? min(index, tabs.count - 1)
+            if tabs.isEmpty { open("") } else { select(tabs[next]) }
         }
         let page = tab.page
         tab.page = nil
         page?.close()
         if tab.isPrivate, !tabs.contains(where: \.isPrivate) { WebKitTab.forgetPrivatePages() }
         forget(tab)
+        tidy()
         save()
     }
 
+    /// Pinned tabs stay.
     func closeAll() {
+        guard !tabs.contains(where: \.pinned) else {
+            if current?.pinned != true, let first = tabs.first { select(first) }
+            return tabs.filter { !$0.pinned }.forEach(close)
+        }
         let old = tabs
         tabs = []
+        groups = []
         current?.page?.setShown(false)
         current = nil
         open("")
@@ -431,8 +508,8 @@ final class Model: ObservableObject {
     func suggestions(for typed: String) -> [Page] {
         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return [] }
-        return (bookmarks + history).lazy
-            .filter { $0.title.localizedCaseInsensitiveContains(text) || $0.address.localizedCaseInsensitiveContains(text) }
+        return (bookmarks + reading + history).lazy
+            .filter { !$0.isFolder }.filter { $0.title.localizedCaseInsensitiveContains(text) || $0.address.localizedCaseInsensitiveContains(text) }
             .distinct(6) { $0.address }
     }
 
@@ -465,8 +542,19 @@ final class Model: ObservableObject {
         save()
     }
 
-    func removeBookmarks(at offsets: IndexSet) { bookmarks.remove(atOffsets: offsets); save() }
-    func moveBookmarks(from: IndexSet, to: Int) { bookmarks.move(fromOffsets: from, toOffset: to); save() }
+
+    func addReading(_ title: String, _ address: String, read: Bool = false) {
+        guard !reading.contains(where: { $0.address == address }) else { return }
+        reading.insert(Page(title: title, address: address, read: read), at: 0)
+        save()
+    }
+    func changeReading(_ page: Page, _ change: (inout Page) -> Void) {
+        guard let index = reading.firstIndex(where: { $0.id == page.id }) else { return }
+        change(&reading[index])
+        save()
+    }
+    func removeReading(_ page: Page) { reading.removeAll { $0.id == page.id }; save() }
+
     func changeBookmarks(_ change: (inout [Page]) -> Void) { change(&bookmarks); save() }
     func removeHistory(_ page: Page) { removeHistory { $0.id == page.id } }
 

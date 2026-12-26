@@ -448,17 +448,62 @@ final class Extensions: ObservableObject {
 
     func bookmarksChanged(from old: [Page]) {
         guard !list.isEmpty else { return }
-        let now = model.bookmarks
-        for change in now.map(\.id).difference(from: old.map(\.id)).inferringMoves() {
-            switch change {
-            case let .remove(index, id, nil): send("bookmarks.onRemoved", [id.uuidString, ["parentId": "1", "index": index, "node": describe(old[index], at: index)] as JSON])
-            case let .insert(index, id, nil): send("bookmarks.onCreated", [id.uuidString, describe(now[index], at: index)])
-            case let .insert(index, id, before?): send("bookmarks.onMoved", [id.uuidString, ["parentId": "1", "index": index, "oldParentId": "1", "oldIndex": before] as JSON])
-            default: break
-            }
+        let now = model.bookmarks, before = Dictionary(old.map { ($0.id, $0) }) { $1 }, after = Dictionary(now.map { ($0.id, $0) }) { $1 }
+        func parent(_ page: Page) -> String { page.folder?.uuidString ?? "1" }
+        // Of a folder only itself is reported, not what was in it.
+        for page in old where after[page.id] == nil && page.folder.map({ after[$0] != nil }) ?? true {
+            send("bookmarks.onRemoved", [page.id.uuidString, ["parentId": parent(page), "index": old.place(of: page), "node": describe(page, at: old.place(of: page))] as JSON])
         }
         for page in now {
-            if let before = old.first(where: { $0.id == page.id }), before != page { send("bookmarks.onChanged", [page.id.uuidString, ["title": page.title, "url": page.address]]) }
+            guard let was = before[page.id] else { send("bookmarks.onCreated", [page.id.uuidString, describe(page, at: now.place(of: page))]); continue }
+            if (was.title, was.address) != (page.title, page.address) { send("bookmarks.onChanged", [page.id.uuidString, (page.isFolder ? ["title": page.title] : ["title": page.title, "url": page.address]) as JSON]) }
+        }
+        var moved = Set(now.filter { page in before[page.id].map { $0.folder != page.folder } ?? false }.map(\.id))
+        func stayed(_ pages: [Page], _ folder: UUID?) -> [UUID] { pages.inside(folder).filter { before[$0.id] != nil && after[$0.id] != nil && !moved.contains($0.id) }.map(\.id) }
+        for folder in Set(now.map(\.folder)) {
+            for case let .insert(_, id, _?) in stayed(now, folder).difference(from: stayed(old, folder)).inferringMoves() { moved.insert(id) }
+        }
+        for page in now where moved.contains(page.id) {
+            guard let was = before[page.id] else { continue }
+            send("bookmarks.onMoved", [page.id.uuidString, ["parentId": parent(page), "index": now.place(of: page), "oldParentId": parent(was), "oldIndex": old.place(of: was)] as JSON])
+        }
+    }
+
+    func readingChanged(from old: [Page]) {
+        guard !list.isEmpty else { return }
+        let now = model.reading
+        for page in old where !now.contains(where: { $0.id == page.id }) { send("readingList.onEntryRemoved", [entry(page)]) }
+        for page in now {
+            guard let was = old.first(where: { $0.id == page.id }) else { send("readingList.onEntryAdded", [entry(page)]); continue }
+            if was != page { send("readingList.onEntryUpdated", [entry(page)]) }
+        }
+    }
+
+    func groupsChanged(from old: [TabGroup]) {
+        guard !list.isEmpty else { return }
+        let now = model.groups
+        for group in old where !now.contains(where: { $0.id == group.id }) { send("tabGroups.onRemoved", [describe(group), ["isWindowClosing": false]]) }
+        for group in now {
+            guard let was = old.first(where: { $0.id == group.id }) else { send("tabGroups.onCreated", [describe(group)]); continue }
+            if was != group { send("tabGroups.onUpdated", [describe(group)]) }
+        }
+    }
+
+    /// The numbers of the tabs in their order, with what can change together with it.
+    var arrangement: [(tab: Int, group: Int?, pinned: Bool)] { list.isEmpty ? [] : tabs.map { ($0.number, $0.group, $0.pinned) } }
+
+    func arranged(from old: [(tab: Int, group: Int?, pinned: Bool)]) {
+        guard !list.isEmpty else { return }
+        let now = arrangement
+        for case let .insert(index, number, before?) in now.map(\.tab).difference(from: old.map(\.tab)).inferringMoves() {
+            send("tabs.onMoved", [number, ["windowId": tabs.first { $0.number == number }.map { window(of: $0) } ?? 1, "fromIndex": before, "toIndex": index]])
+        }
+        for tab in tabs {
+            guard let was = old.first(where: { $0.tab == tab.number }) else { continue }
+            var changes: JSON = [:]
+            if was.group != tab.group { changes["groupId"] = tab.group ?? -1 }
+            if was.pinned != tab.pinned { changes["pinned"] = tab.pinned }
+            if !changes.isEmpty { tell("tabs.onUpdated") { [tab.number, changes, describe(tab, for: $0)] } }
         }
     }
 
@@ -477,8 +522,8 @@ final class Extensions: ObservableObject {
     func describe(_ tab: Tab, for id: String) -> JSON {
         let active = tab === model.active, size = screen?.pageSize ?? .zero
         var info: JSON = [
-            "id": tab.number, "index": tabs.firstIndex { $0 === tab } ?? -1, "groupId": -1, "windowId": window(of: tab), "active": active, "selected": active, "highlighted": active,
-            "pinned": false, "audible": tab.playing, "mutedInfo": ["muted": tab.page?.muted ?? false], "frozen": false, "discarded": tab.page == nil, "autoDiscardable": true,
+            "id": tab.number, "index": tabs.firstIndex { $0 === tab } ?? -1, "groupId": tab.group ?? -1, "windowId": window(of: tab), "active": active, "selected": active, "highlighted": active,
+            "pinned": tab.pinned, "audible": tab.playing, "mutedInfo": ["muted": tab.page?.muted ?? false], "frozen": false, "discarded": tab.page == nil, "autoDiscardable": true,
             "incognito": false, "status": status(of: tab), "width": Int(size.width), "height": Int(size.height), "lastAccessed": tab.lastAccessed,
         ]
         if canSee(tab, id) {

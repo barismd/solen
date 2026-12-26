@@ -364,27 +364,4 @@ struct TransferRow: View {
     }
 }
 
-// MARK: Bookmark files
 
-/// The HTML format that every desktop browser reads and writes.
-enum BookmarkFile {
-    static func read(_ text: String) -> [Page] {
-        text.matches(of: #/(?i)<a\s[^>]*?href="([^"]+)"[^>]*>(.*?)</a>/#).compactMap { found -> Page? in
-            let address = plain(String(found.1))
-            guard address.hasPrefix("http") else { return nil }
-            let title = plain(String(found.2.replacing(#/<[^>]*>/#, with: "")))
-            return Page(title: title.isEmpty ? address : title, address: address)
-        }
-    }
-
-    static func write(_ pages: [Page]) -> URL? {
-        let rows = pages.map { "    <DT><A HREF=\"\(safe($0.address))\" ADD_DATE=\"\(Int($0.date.timeIntervalSince1970))\">\(safe($0.title))</A>" }
-        let text = "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n" + rows.joined(separator: "\n") + "\n</DL><p>\n"
-        let url = URL.temporaryDirectory.appending(path: "Solen Bookmarks.html")
-        return (try? text.write(to: url, atomically: true, encoding: .utf8)).map { url }
-    }
-
-    private static let signs = [("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"), ("\"", "&quot;"), ("'", "&#39;")]
-    private static func safe(_ text: String) -> String { signs.reduce(text) { $0.replacingOccurrences(of: $1.0, with: $1.1) } }
-    private static func plain(_ text: String) -> String { signs.reversed().reduce(text) { $0.replacingOccurrences(of: $1.1, with: $1.0) } }
-}

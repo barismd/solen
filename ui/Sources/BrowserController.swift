@@ -360,6 +360,7 @@ final class BrowserController: UIViewController {
             page = [
                 item("Share", "square.and.arrow.up") { [weak self] in self?.share() },
                 item(marked ? "Remove Bookmark" : "Add Bookmark", marked ? "bookmark.slash" : "bookmark") { [model] in model.toggleBookmark(tab) },
+                item("Add to Reading List", "eyeglasses") { [model] in model.addReading(tab.name, tab.address) },
                 item("Find on Page", "magnifyingglass") { [weak self] in self?.beginFind() },
                 item("Desktop Site", "desktopcomputer", on: tab.page?.desktopSite == true) { tab.page?.desktopSite.toggle() },
             ]
@@ -375,6 +376,7 @@ final class BrowserController: UIViewController {
             UIMenu(options: .displayInline, children: page),
             UIMenu(options: .displayInline, children: [
                 item("Bookmarks", "book") { [weak self] in self?.showPanel(.bookmarks) },
+                item("Reading List", "list.bullet.rectangle") { [weak self] in self?.showPanel(.reading) },
                 item("History", "clock") { [weak self] in self?.showPanel(.history) },
                 item("Downloads", "arrow.down.circle") { [weak self] in self?.showPanel(.downloads) },
             ] + (model.extensions.possible ? [item("Extensions", "puzzlepiece.extension") { [weak self] in self?.showPanel(.extensions) }] : []) + [

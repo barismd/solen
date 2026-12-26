@@ -70,7 +70,8 @@ extension Extensions {
         case "omnibox": omniboxCall(call, one)
         case "browsingData": browsingDataCall(call)
         case "debugger": debuggerCall(call, one)
-        case "tabGroups": call.name == "query" ? call.answer([Any]()) : call.fail("Solen has no tab groups.")
+        case "tabGroups": tabGroupsCall(call)
+        case "readingList": readingListCall(call)
         default: call.unknown()
         }
     }
@@ -86,8 +87,8 @@ extension Extensions {
     }
 
     /// All tabs with these numbers, or an answer.
-    private func group(_ call: Call) -> [Tab]? {
-        let numbers = call.numbers(0), found = numbers.compactMap { number in tabs.first { $0.number == number } }
+    private func found(_ call: Call, _ numbers: [Int]) -> [Tab]? {
+        let found = numbers.compactMap { number in tabs.first { $0.number == number } }
         if let missing = numbers.first(where: { number in !found.contains { $0.number == number } }) { call.fail("No tab with id: \(missing)."); return nil }
         return found
     }
@@ -114,13 +115,13 @@ extension Extensions {
         return tabs.indices.filter { index in
             let tab = tabs[index], active = tab === model.active
             func differs(_ key: String, _ value: Bool) -> Bool { (wanted[key] as? Bool).map { $0 != value } ?? false }
-            if differs("active", active) || differs("highlighted", active) || differs("audible", tab.playing) || differs("discarded", tab.page == nil) || differs("pinned", false) { return false }
+            if differs("active", active) || differs("highlighted", active) || differs("audible", tab.playing) || differs("discarded", tab.page == nil) || differs("pinned", tab.pinned) { return false }
             if differs("muted", tab.page?.muted ?? false) || differs("frozen", false) || differs("autoDiscardable", true) || differs("currentWindow", true) || differs("lastFocusedWindow", true) { return false }
             if let status = wanted["status"] as? String, status != self.status(of: tab) { return false }
             if let wanted = wanted["index"] as? Int, wanted != index { return false }
             if let window, window != -2, window != self.window(of: tab) { return false }
             if let kind = wanted["windowType"] as? String, kind != windows[tab.id]?.kind ?? "normal" { return false }
-            if let group = wanted["groupId"] as? Int, group != -1 { return false }
+            if let group = wanted["groupId"] as? Int, group != tab.group ?? -1 { return false }
             guard patterns != nil || title != nil else { return true }
             guard canSee(tab, id) else { return false }
             if let patterns, !patterns.contains(where: { matches($0, address(of: tab)) }) { return false }
@@ -140,7 +141,9 @@ extension Extensions {
             let wanted = call.object(0)
             guard let address = resolve(wanted["url"] as? String ?? "chrome://newtab", for: one.id) else { return call.fail("Solen does not open this address for an extension.") }
             let shown = wanted["active"] as? Bool ?? wanted["selected"] as? Bool ?? true
-            call.answer(describe(model.add(address, at: place(wanted["index"] as? Int), shown: shown)))
+            let tab = model.add(address, at: place(wanted["index"] as? Int), shown: shown)
+            if wanted["pinned"] as? Bool == true { model.pin(tab, true) }
+            call.answer(describe(tab))
         case "update":
             guard let tab = tab(call) else { return }
             let wanted = call.object(1)
@@ -150,11 +153,11 @@ extension Extensions {
                 tab.page?.load(address.isEmpty ? "about:blank" : address)
             }
             if ["active", "selected", "highlighted"].contains(where: { wanted[$0] as? Bool == true }) { model.select(tab) }
-            if let muted = wanted["muted"] as? Bool, tab.page?.muted != nil { (tab.page as? NSObject)?.setValue(muted, forKey: "muted") }
-            if wanted["pinned"] as? Bool == true { return call.fail("Solen cannot pin tabs.") }
+            if let muted = wanted["muted"] as? Bool { tab.setMuted(muted) }
+            if let pinned = wanted["pinned"] as? Bool, pinned != tab.pinned { model.pin(tab, pinned) }
             call.answer(describe(tab))
         case "remove":
-            guard let found = group(call) else { return }
+            guard let found = found(call, call.numbers(0)) else { return }
             call.answer()
             // The caller may be one of them.
             DispatchQueue.main.async { [model] in found.forEach(model.close) }
@@ -166,13 +169,10 @@ extension Extensions {
             guard let tab = tab(call) else { return }
             call.answer(describe(model.add(tab.address, at: model.tabs.firstIndex { $0 === tab }.map { $0 + 1 })))
         case "move":
-            guard let found = group(call) else { return }
+            guard let found = found(call, call.numbers(0)) else { return }
             var index = call.object(1)["index"] as? Int ?? -1
             for tab in found {
-                let old = tabs.firstIndex { $0 === tab } ?? 0
                 model.move(tab, to: place(index) ?? model.tabs.count)
-                let new = tabs.firstIndex { $0 === tab } ?? 0
-                if new != old { send("tabs.onMoved", [tab.number, ["windowId": window(of: tab), "fromIndex": old, "toIndex": new]]) }
                 if index >= 0 { index += 1 }
             }
             if call.value(0) is [Any] { call.answer(found.map(describe)) } else if let tab = found.first { call.answer(describe(tab)) }
@@ -212,7 +212,58 @@ extension Extensions {
             guard let tab = tab(call) else { return }
             // Only the title is known here.
             call.answer(canSee(tab, one.id) ? NLLanguageRecognizer.dominantLanguage(for: tab.name)?.rawValue ?? "und" : "und")
-        case "ungroup": call.answer()
+        case "group":
+            let wanted = call.object(0)
+            guard let chosen = found(call, wanted["tabIds"] as? [Int] ?? (wanted["tabIds"] as? Int).map { [$0] } ?? []) else { return }
+            if let id = wanted["groupId"] as? Int, !visibleGroups.contains(where: { $0.id == id }) { return call.fail("No group with id: \(id).") }
+            let id = wanted["groupId"] as? Int ?? model.makeGroup()
+            model.put(chosen, in: id)
+            call.answer(id)
+        case "ungroup":
+            guard let chosen = found(call, call.numbers(0)) else { return }
+            model.put(chosen, in: nil)
+            call.answer()
+        default: call.unknown()
+        }
+    }
+
+    // MARK: Tab groups
+
+    /// Extensions do not learn about private tabs.
+    private var visibleGroups: [TabGroup] { model.groups.filter { group in tabs.contains { $0.group == group.id } } }
+    func describe(_ group: TabGroup) -> JSON { ["id": group.id, "title": group.title, "color": group.color, "collapsed": group.collapsed, "windowId": 1, "shared": false] }
+
+    private func tabGroupsCall(_ call: Call) {
+        if call.name == "query" {
+            let wanted = call.object(0)
+            return call.answer(visibleGroups.filter { group in
+                (wanted["title"] as? String).map { glob($0, group.title, single: true) } ?? true && (wanted["color"] as? String).map { $0 == group.color } ?? true
+                    && (wanted["collapsed"] as? Bool).map { $0 == group.collapsed } ?? true && (wanted["shared"] as? Bool) != true
+            }.map(describe))
+        }
+        let id = call.number(0) ?? -1, wanted = call.object(1)
+        func answer() { if let group = model.groups.first(where: { $0.id == id }) { call.answer(describe(group)) } else { call.answer() } }
+        guard let group = visibleGroups.first(where: { $0.id == id }) else { return call.fail("No group with id: \(id).") }
+        switch call.name {
+        case "get": answer()
+        case "update":
+            if let color = wanted["color"] as? String, !TabGroup.colors.contains(where: { $0.0 == color }) { return call.fail("Unknown color.") }
+            model.change(group) {
+                $0.title = wanted["title"] as? String ?? $0.title
+                $0.color = wanted["color"] as? String ?? $0.color
+            }
+            if let collapsed = wanted["collapsed"] as? Bool, collapsed != group.collapsed { model.fold(group, collapsed) }
+            answer()
+        case "move":
+            let index = wanted["index"] as? Int ?? -1, members = model.tabs(of: group)
+            model.reorder { all in
+                all.removeAll { $0.group == id }
+                let others = all.filter { !$0.isPrivate }
+                let place = others.indices.contains(index) ? all.firstIndex { $0 === others[index] } ?? all.count : all.count
+                all.insert(contentsOf: members, at: place)
+            }
+            send("tabGroups.onMoved", [describe(group)])
+            answer()
         default: call.unknown()
         }
     }
@@ -588,59 +639,105 @@ extension Extensions {
     }
 
     func describe(_ page: Page, at index: Int) -> JSON {
-        ["id": page.id.uuidString, "parentId": "1", "index": index, "url": page.address, "title": page.title, "dateAdded": milliseconds(page.date), "syncing": false]
+        var node: JSON = ["id": page.id.uuidString, "parentId": page.folder?.uuidString ?? "1", "index": index, "title": page.title, "dateAdded": milliseconds(page.date), "syncing": false]
+        if !page.isFolder { node["url"] = page.address }
+        return node
     }
 
-    /// Solen's bookmarks are one list. Extensions see it as the bookmarks bar, folder "1" below the root "0".
+    /// Extensions see Solen's bookmarks as the bookmarks bar, folder "1" below the root "0".
     private func bookmarksCall(_ call: Call) {
-        let all = model.bookmarks.enumerated().map { describe($1, at: $0) }
-        let bar: JSON = ["id": "1", "parentId": "0", "index": 0, "title": L("Bookmarks"), "folderType": "bookmarks-bar", "syncing": false]
-        let root: JSON = ["id": "0", "title": "", "syncing": false]
-        func node(_ id: String, full: Bool = false) -> JSON? {
-            switch id {
-            case "0": full ? root.merging(["children": [bar.merging(["children": all]) { $1 }]]) { $1 } : root
-            case "1": full ? bar.merging(["children": all]) { $1 } : bar
-            default: all.first { $0["id"] as? String == id }
-            }
+        let all = model.bookmarks
+        func children(_ folder: UUID?, full: Bool) -> [JSON] { all.inside(folder).enumerated().map { node($1, at: $0, full: full) } }
+        func node(_ page: Page, at index: Int, full: Bool) -> JSON {
+            let own = describe(page, at: index)
+            return full && page.isFolder ? own.merging(["children": children(page.id, full: true)]) { $1 } : own
         }
-        let id = call.text(0) ?? "", index = model.bookmarks.firstIndex { $0.id.uuidString == id }
+        func node(_ id: String, full: Bool = false) -> JSON? {
+            var bar: JSON = ["id": "1", "parentId": "0", "index": 0, "title": L("Bookmarks"), "folderType": "bookmarks-bar", "syncing": false], root: JSON = ["id": "0", "title": "", "syncing": false]
+            if full { bar["children"] = children(nil, full: true); root["children"] = [bar] }
+            return id == "0" ? root : id == "1" ? bar : all.first { $0.id.uuidString == id }.map { node($0, at: all.place(of: $0), full: full) }
+        }
+        /// The folder with this id, nil for the bar, or an answer.
+        func folder(_ id: String?) -> UUID?? {
+            guard let id, id != "1" else { return .some(nil) }
+            if let folder = all.first(where: { $0.isFolder && $0.id.uuidString == id }) { return folder.id }
+            call.fail("Can't find parent bookmark for id.")
+            return nil
+        }
+        func answer(_ page: Page) { call.answer(describe(page, at: model.bookmarks.place(of: page))) }
+        let id = call.text(0) ?? "", found = all.first { $0.id.uuidString == id }
         switch call.name {
         case "get":
-            let ids = call.value(0) as? [String] ?? [id], found = ids.compactMap { node($0) }
-            found.count == ids.count ? call.answer(found) : call.fail("Can't find bookmark for id.")
-        case "getTree": call.answer([node("0", full: true) ?? root])
+            let ids = call.value(0) as? [String] ?? [id], nodes = ids.compactMap { node($0) }
+            nodes.count == ids.count ? call.answer(nodes) : call.fail("Can't find bookmark for id.")
+        case "getTree": call.answer([node("0", full: true) ?? [:]])
         case "getSubTree": if let node = node(id, full: true) { call.answer([node]) } else { call.fail("Can't find bookmark for id.") }
-        case "getChildren": call.answer(id == "0" ? [bar] : id == "1" ? all : [])
-        case "getRecent": call.answer(Array(all.sorted { ($0["dateAdded"] as? Double ?? 0) > ($1["dateAdded"] as? Double ?? 0) }.prefix(max(call.number(0) ?? 0, 0))))
+        case "getChildren":
+            if id == "0" { return call.answer([node("1") ?? [:]]) }
+            guard id == "1" || found != nil else { return call.fail("Can't find bookmark for id.") }
+            call.answer(found?.isFolder == false ? [] : children(found?.id, full: false))
+        case "getRecent": call.answer(all.filter { !$0.isFolder }.sorted { $0.date > $1.date }.prefix(max(call.number(0) ?? 0, 0)).map { describe($0, at: all.place(of: $0)) })
         case "search":
             let wanted = call.object(0), words = (call.text(0) ?? wanted["query"] as? String ?? "").split(separator: " ")
-            call.answer(model.bookmarks.enumerated().filter { _, page in
+            call.answer(all.filter { page in
                 (wanted["url"] as? String).map { $0 == page.address } ?? true && (wanted["title"] as? String).map { $0 == page.title } ?? true
                     && words.allSatisfy { page.title.localizedCaseInsensitiveContains($0) || page.address.localizedCaseInsensitiveContains($0) }
-            }.map { describe($1, at: $0) })
+            }.map { describe($0, at: all.place(of: $0)) })
         case "create":
-            let wanted = call.object(0)
-            guard let address = wanted["url"] as? String, URL(string: address)?.scheme != nil else { return call.fail("Solen has no bookmark folders.") }
-            let page = Page(title: wanted["title"] as? String ?? address, address: address), count = model.bookmarks.count
-            let index = min(max(wanted["index"] as? Int ?? count, 0), count)
-            model.changeBookmarks { $0.insert(page, at: index) }
-            call.answer(describe(page, at: index))
+            let wanted = call.object(0), address = wanted["url"] as? String ?? ""
+            guard address.isEmpty || URL(string: address)?.scheme != nil else { return call.fail("Invalid URL.") }
+            guard let folder = folder(wanted["parentId"] as? String) else { return }
+            let page = Page(title: wanted["title"] as? String ?? address, address: address, folder: folder)
+            model.changeBookmarks { $0.put(page, at: wanted["index"] as? Int) }
+            answer(page)
         case "update":
-            guard let index else { return call.fail("Can't find bookmark for id.") }
+            guard var page = found, let index = all.firstIndex(where: { $0.id == page.id }) else { return call.fail("Can't find bookmark for id.") }
             let wanted = call.object(1)
-            model.changeBookmarks {
-                if let title = wanted["title"] as? String { $0[index].title = title }
-                if let address = wanted["url"] as? String, URL(string: address)?.scheme != nil { $0[index].address = address }
-            }
-            call.answer(describe(model.bookmarks[index], at: index))
+            if let title = wanted["title"] as? String { page.title = title }
+            if !page.isFolder, let address = wanted["url"] as? String, URL(string: address)?.scheme != nil { page.address = address }
+            model.changeBookmarks { $0[index] = page }
+            answer(page)
         case "move":
-            guard let index else { return call.fail("Can't find bookmark for id.") }
-            let last = model.bookmarks.count - 1, wanted = min(max(call.object(1)["index"] as? Int ?? last, 0), last)
-            model.changeBookmarks { $0.insert($0.remove(at: index), at: wanted) }
-            call.answer(describe(model.bookmarks[wanted], at: wanted))
+            guard var page = found else { return call.fail("Can't find bookmark for id.") }
+            let wanted = call.object(1)
+            if let id = wanted["parentId"] as? String {
+                guard let folder = folder(id) else { return }
+                if let folder, all.whole(page.id).contains(folder) { return call.fail("Can't move a folder to itself or its descendant.") }
+                page.folder = folder
+            }
+            model.changeBookmarks { $0.put(page, at: wanted["index"] as? Int) }
+            answer(page)
         case "remove", "removeTree":
-            guard let index else { return call.fail("Can't find bookmark for id.") }
-            model.changeBookmarks { $0.remove(at: index) }
+            guard let page = found else { return call.fail("Can't find bookmark for id.") }
+            if call.name == "remove", !all.inside(page.id).isEmpty { return call.fail("Can't remove non-empty folder (use recursive to force).") }
+            model.changeBookmarks { $0.drop([page.id]) }
+            call.answer()
+        default: call.unknown()
+        }
+    }
+
+    func entry(_ page: Page) -> JSON {
+        ["url": page.address, "title": page.title, "hasBeenRead": page.read == true, "creationTime": milliseconds(page.date), "lastUpdateTime": milliseconds(page.date)]
+    }
+
+    private func readingListCall(_ call: Call) {
+        let wanted = call.object(0), address = wanted["url"] as? String, title = wanted["title"] as? String, read = wanted["hasBeenRead"] as? Bool
+        let known = model.reading.first { $0.address == address }
+        switch call.name {
+        case "query":
+            call.answer(model.reading.filter { page in address.map { $0 == page.address } ?? true && title.map { $0 == page.title } ?? true && read.map { $0 == (page.read == true) } ?? true }.map(entry))
+        case "addEntry":
+            guard let address, URL(string: address)?.scheme?.hasPrefix("http") == true else { return call.fail("URL is not supported.") }
+            guard known == nil else { return call.fail("Duplicate URL.") }
+            model.addReading(title ?? address, address, read: read == true)
+            call.answer()
+        case "updateEntry":
+            guard let known else { return call.fail("URL not found.") }
+            model.changeReading(known) { $0.title = title ?? $0.title; $0.read = read ?? $0.read }
+            call.answer()
+        case "removeEntry":
+            guard let known else { return call.fail("URL not found.") }
+            model.removeReading(known)
             call.answer()
         default: call.unknown()
         }

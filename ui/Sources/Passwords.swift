@@ -1,0 +1,241 @@
+import LocalAuthentication
+import SwiftUI
+import UIKit
+
+/// Sign-ins that the user saved. They stay in the Keychain of this device; iOS itself asks for Face ID, Touch ID or the passcode before it gives out a password.
+struct Login: Identifiable, Hashable {
+    let host, user: String
+    var id: String { host + "\n" + user }
+}
+
+enum Passwords {
+    private static let service = "solen.passwords"
+
+    /// The same for www.example.com and example.com; other subdomains can belong to other people.
+    static func host(of address: String) -> String? {
+        guard let url = URL(string: address), let host = url.host()?.lowercased(), url.scheme == "https" || host == "localhost" else { return nil }
+        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
+
+    private static func query(_ login: Login?) -> [CFString: Any] {
+        var query: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: service]
+        query[kSecAttrAccount] = login?.id
+        return query
+    }
+
+    /// Names only; this needs no Face ID.
+    static func all() -> [Login] {
+        var query = query(nil), found: CFTypeRef?
+        query[kSecMatchLimit] = kSecMatchLimitAll
+        query[kSecReturnAttributes] = true
+        guard SecItemCopyMatching(query as CFDictionary, &found) == errSecSuccess, let items = found as? [[CFString: Any]] else { return [] }
+        return items.compactMap { item in
+            let parts = (item[kSecAttrAccount] as? String ?? "").split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            return parts.count == 2 ? Login(host: parts[0], user: parts[1]) : nil
+        }.sorted { ($0.host, $0.user) < ($1.host, $1.user) }
+    }
+
+    @discardableResult static func save(_ login: Login, _ password: String) -> Bool {
+        remove(login)
+        var item = query(login)
+        item[kSecValueData] = Data(password.utf8)
+        // Without a passcode there is nothing iOS could ask for, and nothing is saved.
+        guard let guarded = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .userPresence, nil) else { return false }
+        item[kSecAttrAccessControl] = guarded
+        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func remove(_ login: Login) { SecItemDelete(query(login) as CFDictionary) }
+
+    /// iOS asks the user first. `context` lets one answer serve several passwords.
+    static func read(_ login: Login, _ context: LAContext = LAContext()) async -> String? {
+        var query = query(login)
+        query[kSecReturnData] = true
+        context.localizedReason = String(format: L("Use the password for %@"), login.host)
+        query[kSecUseAuthenticationContext] = context
+        let wanted = query as CFDictionary
+        return await withCheckedContinuation { done in
+            DispatchQueue.global(qos: .userInitiated).async {
+                var found: CFTypeRef?
+                let result = SecItemCopyMatching(wanted, &found)
+                done.resume(returning: result == errSecSuccess ? (found as? Data).flatMap { String(data: $0, encoding: .utf8) } : nil)
+            }
+        }
+    }
+
+    /// The table that Chrome, Safari, Firefox and password managers export. Returns how many were saved.
+    static func importTable(_ text: String) -> Int {
+        let rows = table(text)
+        guard let names = rows.first?.map({ $0.lowercased() }) else { return 0 }
+        func column(_ wanted: [String]) -> Int? { names.firstIndex { wanted.contains($0) } }
+        guard let site = column(["url", "website", "login_uri", "web site"]), let user = column(["username", "login_username", "user name", "login name"]), let password = column(["password", "login_password"]) else { return 0 }
+        return rows.dropFirst().filter { row in
+            guard row.count > max(site, user, password), !row[password].isEmpty, let host = host(of: row[site].contains("://") ? row[site].replacingOccurrences(of: "http://", with: "https://") : "https://" + row[site]) else { return false }
+            return save(Login(host: host, user: row[user]), row[password])
+        }.count
+    }
+
+    static func table(_ text: String) -> [[String]] {
+        var rows: [[String]] = [], row: [String] = [], cell = "", quoted = false
+        let signs = Array(text.replacingOccurrences(of: "\r\n", with: "\n"))
+        var index = 0
+        while index < signs.count {
+            let sign = signs[index]
+            if quoted {
+                if sign != "\"" { cell.append(sign) } else if index + 1 < signs.count, signs[index + 1] == "\"" { cell.append("\""); index += 1 } else { quoted = false }
+            } else if sign == "\"" { quoted = true } else if sign == "," { row.append(cell); cell = "" } else if sign == "\n" {
+                row.append(cell); rows.append(row); row = []; cell = ""
+            } else { cell.append(sign) }
+            index += 1
+        }
+        if !cell.isEmpty || !row.isEmpty { row.append(cell); rows.append(row) }
+        return rows
+    }
+}
+
+/// Watches the page in front for a sign-in form: offers a saved password, and offers to save what the user typed.
+@MainActor final class LoginWatcher {
+    private struct Typed: Equatable { let host, user, password: String }
+    private weak var tab: Tab?
+    private var address = ""
+    private var typed: Typed?
+    private var watching: Task<Void, Never>?
+    /// The sign-ins that fit the form on the page; empty if there is none.
+    var onOffer: ([Login]) -> Void = { _ in }
+    /// Ask whether to save; the answer runs the closure.
+    var onSave: (Login, @escaping () -> Void) -> Void = { _, _ in }
+
+    /// Another page is in front, or it finished loading.
+    func look(at tab: Tab?) {
+        if tab === self.tab, tab?.address == address, watching != nil { return }
+        watching?.cancel()
+        watching = nil
+        if self.tab !== tab { typed = nil } else { settle() }
+        self.tab = tab
+        address = tab?.address ?? ""
+        onOffer([])
+        guard let tab, tab.canRunScripts, !tab.loading, let host = Passwords.host(of: address) else { return }
+        watching = Task { [weak self] in
+            var offered = false, misses = 0
+            while !Task.isCancelled {
+                guard let form = await tab.run(Self.find) as? [String: Any] else { return }
+                guard let self, !Task.isCancelled else { return }
+                if form["there"] as? Bool == true {
+                    misses = 0
+                    if !offered { offered = true; onOffer(Passwords.all().filter { $0.host == host }) }
+                    if let password = form["password"] as? String, !password.isEmpty, form["filled"] as? Bool != true { typed = Typed(host: host, user: form["user"] as? String ?? "", password: password) }
+                } else {
+                    // The form is gone without a new address: the page signed in by itself.
+                    if offered { offered = false; onOffer([]); settle() }
+                    misses += 1
+                }
+                // Pages without a form are asked less and less.
+                try? await Task.sleep(for: .seconds(misses == 0 ? 0.8 : min(Double(misses) * 2, 15)))
+            }
+        }
+    }
+
+    private func settle() {
+        guard let typed, let tab, !tab.isPrivate else { self.typed = nil; return }
+        self.typed = nil
+        let login = Login(host: typed.host, user: typed.user)
+        onSave(login) { Passwords.save(login, typed.password) }
+    }
+
+    func fill(_ login: Login) async {
+        guard let tab, Passwords.host(of: tab.address) == login.host, let password = await Passwords.read(login),
+              // The page may have changed while iOS asked.
+              Passwords.host(of: tab.address) == login.host,
+              let data = try? JSONSerialization.data(withJSONObject: [login.user, password]), let values = String(data: data, encoding: .utf8) else { return }
+        _ = await tab.run("(\(Self.put))(...\(values))")
+    }
+
+    private static let field = """
+    const seen = e => { const box = e.getBoundingClientRect(); return box.width > 20 && box.height > 8 && getComputedStyle(e).visibility !== 'hidden'; };
+      const secret = [...document.querySelectorAll('input[type=password]')].find(e => seen(e) && !e.disabled);
+      const names = [...(secret?.form ?? document).querySelectorAll('input')].filter(e => ['text', 'email', 'tel', 'url', ''].includes(e.type) && seen(e));
+      const before = secret ? names.filter(e => e.compareDocumentPosition(secret) & 4) : [];
+      const name = names.find(e => /username|email/.test(e.autocomplete)) ?? before.at(-1);
+    """
+    private static let find = """
+    (() => { \(field)
+      if (!secret && !(name && /username/.test(name.autocomplete))) return { there: false };
+      if (name?.value) globalThis.solenUser = name.value;
+      return { there: true, user: name?.value || globalThis.solenUser || '', password: secret?.value ?? '', filled: globalThis.solenFilled === secret?.value };
+    })()
+    """
+    private static let put = """
+    (user, password) => { \(field)
+      const set = (e, value) => { if (!e) return; e.focus(); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(e, value);
+        for (const kind of ['input', 'change']) e.dispatchEvent(new Event(kind, { bubbles: true })); };
+      if (user) set(name, user); globalThis.solenUser = user; globalThis.solenFilled = password; set(secret, password); }
+    """
+}
+
+// MARK: Screens
+
+/// Floats beside the bar while a page asks for a password that Solen knows.
+struct LoginOffer: View {
+    let logins: [Login]
+    let fill: (Login) -> Void
+    var body: some View {
+        if let first = logins.first {
+            Group {
+                if logins.count == 1 { Button { fill(first) } label: { label(first.user) } } else {
+                    Menu { ForEach(logins) { login in Button(login.user.isEmpty ? login.host : login.user) { fill(login) } } } label: { label(L("Passwords")) }
+                }
+            }
+            .buttonStyle(.glass)
+        }
+    }
+    private func label(_ text: String) -> some View { Label(text.isEmpty ? L("Password") : text, systemImage: "key.fill").lineLimit(1).padding(.vertical, 4) }
+}
+
+struct PasswordList: View {
+    @State private var logins = Passwords.all()
+    @State private var search = ""
+    @State private var shown: [Login: String] = [:]
+    @State private var importing = false
+    @State private var note: String?
+    @Environment(\.scenePhase) private var phase
+    private var found: [Login] { search.isEmpty ? logins : logins.filter { $0.host.localizedCaseInsensitiveContains(search) || $0.user.localizedCaseInsensitiveContains(search) } }
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(found) { login in
+                    HStack(spacing: 12) {
+                        Icon(image: Icons.image(for: "https://" + login.host), name: login.host, size: 30)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(login.host).lineLimit(1)
+                            Text(shown[login] ?? login.user).font(shown[login] == nil ? .caption : .caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                        }
+                        Spacer(minLength: 0)
+                        Button(L(shown[login] == nil ? "Show Password" : "Hide Password"), systemImage: shown[login] == nil ? "eye" : "eye.slash") {
+                            if shown[login] != nil { shown[login] = nil } else { Task { shown[login] = await Passwords.read(login) } }
+                        }
+                        .labelStyle(.iconOnly).buttonStyle(.borderless).frame(width: 36, height: 36)
+                    }
+                }
+                .onDelete { offsets in
+                    offsets.map { found[$0] }.forEach(Passwords.remove)
+                    logins = Passwords.all()
+                }
+            } footer: { if !logins.isEmpty { Text(L("Passwords stay on this device, protected by its passcode.")) } }
+        }
+        .searchable(text: $search)
+        .overlay { if logins.isEmpty { ContentUnavailableView(L("No passwords yet"), systemImage: "key", description: Text(L("Solen offers to save a password when you sign in. You can also import the file that another browser exports."))) } }
+        .navigationTitle(L("Passwords"))
+        .toolbar { Button(L("Import from a File"), systemImage: "square.and.arrow.down") { importing = true } }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.commaSeparatedText]) { result in
+            guard let file = try? result.get() else { return }
+            let allowed = file.startAccessingSecurityScopedResource()
+            defer { if allowed { file.stopAccessingSecurityScopedResource() } }
+            let count = (try? Data(contentsOf: file)).map { Passwords.importTable(String(decoding: $0, as: UTF8.self)) } ?? 0
+            logins = Passwords.all()
+            note = count > 0 ? String(format: L("%d passwords imported. Delete the file now; anyone can read it."), count) : L("There are no passwords in this file, or this device has no passcode.")
+        }
+        .alert(note ?? "", isPresented: Binding(get: { note != nil }, set: { if !$0 { note = nil } })) { Button(L("OK")) {} }
+        .onChange(of: phase) { _, now in if now != .active { shown = [:] } }
+    }
+}

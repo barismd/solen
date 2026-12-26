@@ -29,6 +29,9 @@ final class BrowserController: UIViewController {
     private lazy var startPage = UIHostingController(rootView: StartPage(model: model, open: { [weak self] in self?.submit($0) }))
     private lazy var suggestions = UIHostingController(rootView: Suggestions(pages: [], open: { [weak self] in self?.submit($0) }, search: { [weak self] text in self.map { $0.submit($0.model.search(for: text)) } }))
     private var asking: Task<Void, Never>?
+    private let watcher = LoginWatcher()
+    private lazy var offer = UIHostingController(rootView: LoginOffer(logins: [], fill: { [watcher] login in Task { await watcher.fill(login) } }))
+    private var refused: Set<Login> = []
     let translation = PageTranslation()
     private lazy var translator = UIHostingController(rootView: TranslationHost(translation: translation))
     private var findBar: FindBar?
@@ -59,6 +62,24 @@ final class BrowserController: UIViewController {
             addChild(child)
             view.addSubview(child.view)
             child.didMove(toParent: self)
+        }
+        addChild(offer)
+        offer.view.backgroundColor = .clear
+        offer.view.isHidden = true
+        offer.safeAreaRegions = []
+        view.addSubview(offer.view)
+        offer.didMove(toParent: self)
+        watcher.onOffer = { [weak self] logins in
+            guard let self, offer.rootView.logins != logins else { return }
+            offer.rootView = LoginOffer(logins: logins, fill: offer.rootView.fill)
+            offer.view.isHidden = logins.isEmpty
+            view.setNeedsLayout()
+        }
+        watcher.onSave = { [weak self] login, save in
+            guard let self, !refused.contains(login) else { return }
+            ask(L("Save Password?"), login.user.isEmpty ? login.host : login.user + "\n" + login.host, accept: L("Save"), refuse: L("Not Now")) { [weak self] accepted, _ in
+                if accepted { save() } else { self?.refused.insert(login) }
+            }
         }
         translation.onProblem = { [weak self] in self?.showNote($0) }
         addChild(translator)
@@ -165,6 +186,10 @@ final class BrowserController: UIViewController {
         suggestions.view.frame = isWide
             ? CGRect(x: safe.minX + 80, y: bar.frame.maxY, width: safe.width - 160, height: min(suggestions.rootView.height, view.bounds.height - keyboard - bar.frame.maxY - 12))
             : CGRect(x: 0, y: 0, width: view.bounds.width, height: bar.frame.minY)
+        if !offer.view.isHidden {
+            let size = offer.sizeThatFits(in: CGSize(width: 320, height: 60))
+            offer.view.frame = CGRect(x: isWide ? pageArea.frame.maxX - size.width - 16 : (view.bounds.width - size.width) / 2, y: isWide ? bar.frame.maxY + 10 : bar.frame.minY - size.height - 10, width: size.width, height: size.height)
+        }
         findBar?.frame = addressBar.convert(addressBar.bounds, to: bar)
     }
 
@@ -184,6 +209,7 @@ final class BrowserController: UIViewController {
         backButton.isEnabled = tab.canGoBack
         forwardButton.isEnabled = tab.canGoForward
         addressBar.show(tab)
+        watcher.look(at: tab)
         view.setNeedsLayout()
         overrideUserInterfaceStyle = tab.isPrivate ? .dark : .unspecified
         if !tab.crashed { stoppedTab = nil } else if stoppedTab !== tab, presentedViewController == nil {

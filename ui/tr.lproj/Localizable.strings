@@ -211,3 +211,14 @@
 "Last Hour" = "Son 1 Saat";
 "Last 24 Hours" = "Son 24 Saat";
 "Everything" = "Tümü";
+"Passwords" = "Parolalar";
+"Use the password for %@" = "%@ parolasını kullan";
+"Save Password?" = "Parola Kaydedilsin mi?";
+"Save" = "Kaydet";
+"Show Password" = "Parolayı Göster";
+"Hide Password" = "Parolayı Gizle";
+"No passwords yet" = "Henüz parola yok";
+"Solen offers to save a password when you sign in. You can also import the file that another browser exports." = "Bir siteye giriş yaptığında Solen parolayı kaydetmeyi önerir. Başka bir tarayıcının dışa aktardığı dosyayı da içe aktarabilirsin.";
+"Passwords stay on this device, protected by its passcode." = "Parolalar bu cihazda kalır ve cihazın parolasıyla korunur.";
+"%d passwords imported. Delete the file now; anyone can read it." = "%d parola içe aktarıldı. Dosyayı şimdi sil; açan herkes okuyabilir.";
+"There are no passwords in this file, or this device has no passcode." = "Bu dosyada parola yok veya bu cihazın parolası ayarlı değil.";

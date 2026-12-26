@@ -121,6 +121,8 @@ enum Passwords {
     private var watching: Task<Void, Never>?
     /// The sign-ins that fit the form on the page; empty if there is none.
     var onOffer: ([Login]) -> Void = { _ in }
+    /// Whether the page has a form for the user's own details.
+    var onDetails: (Bool) -> Void = { _ in }
     /// Ask whether to save; the answer runs the closure.
     var onSave: (Login, @escaping () -> Void) -> Void = { _, _ in }
     var onProblem: (String) -> Void = { _ in }
@@ -135,6 +137,7 @@ enum Passwords {
         address = tab?.address ?? ""
         origin = ""
         onOffer([])
+        onDetails(false)
         guard let tab, tab.canRunScripts, !tab.loading, tab.failure == 0, !tab.crashed, let host = Passwords.host(of: address) else { return }
         watching = Task { [weak self] in
             var offered = false, misses = 0
@@ -142,6 +145,9 @@ enum Passwords {
                 let form = await tab.run(Self.find) as? [String: Any] ?? [:]
                 guard let self, !Task.isCancelled else { return }
                 let origin = form["origin"] as? String ?? ""
+                let details = form["details"] as? Bool == true && Passwords.host(of: origin) == host && tab.failure == 0
+                if details { self.origin = origin }
+                onDetails(details)
                 if form["there"] as? Bool == true, Passwords.host(of: origin) == host, tab.failure == 0 {
                     misses = 0
                     self.origin = origin
@@ -153,7 +159,7 @@ enum Passwords {
                     misses += 1
                 }
                 // Pages without a form are asked less and less, a field with a password often.
-                try? await Task.sleep(for: .seconds(typed != nil || form["busy"] as? Bool == true ? 0.2 : misses == 0 ? 0.8 : min(Double(misses) * 2, 15)))
+                try? await Task.sleep(for: .seconds(typed != nil || form["busy"] as? Bool == true ? 0.2 : misses == 0 ? 0.8 : details ? 2 : min(Double(misses) * 2, 15)))
             }
         }
     }
@@ -185,6 +191,11 @@ enum Passwords {
         _ = await tab.run("(\(Self.put))(...\(values))")
     }
 
+    func fillDetails() async {
+        guard let tab, !origin.isEmpty, let data = try? JSONSerialization.data(withJSONObject: [origin, Details.saved.values] as [Any]), let values = String(data: data, encoding: .utf8) else { return }
+        _ = await tab.run("(\(Details.put))(...\(values))")
+    }
+
     // With several password fields a page changes a password: the new one counts, not the current one.
     private static let field = """
     const seen = e => { const box = e.getBoundingClientRect(); return box.width > 20 && box.height > 8 && !e.disabled && getComputedStyle(e).visibility !== 'hidden'; };
@@ -197,11 +208,12 @@ enum Passwords {
     """
     private static let find = """
     (() => { \(field)
+      \(Details.fields)
       if (!globalThis.solenKeys) { globalThis.solenKeys = { at: -1e9 }; addEventListener('input', e => { if (e.isTrusted && e.target?.type === 'password') solenKeys = { at: performance.now(), empty: !e.target.value }; }, true); }
-      const origin = location.origin;
-      if (!secret && !(name && /username/.test(name.autocomplete))) return { there: false, origin };
+      const origin = location.origin; let details = false; try { details = !!detailFields(); } catch {}
+      if (!secret && !(name && /username/.test(name.autocomplete))) return { there: false, origin, details };
       const password = secret?.value ?? '';
-      return { there: true, origin, user: name?.value ?? '', password, filled: !!password && globalThis.solenFilled === password, busy: performance.now() - solenKeys.at < 150, emptied: solenKeys.empty === true };
+      return { there: true, origin, details, user: name?.value ?? '', password, filled: !!password && globalThis.solenFilled === password, busy: performance.now() - solenKeys.at < 150, emptied: solenKeys.empty === true };
     })()
     """
     private static let put = """
@@ -217,8 +229,9 @@ enum Passwords {
 
 /// Floats beside the bar while a page asks for a password that Solen knows.
 struct LoginOffer: View {
-    let logins: [Login]
-    let fill: (Login) -> Void
+    var logins: [Login] = []
+    var details = false
+    let fill: (Login?) -> Void
     var body: some View {
         if let first = logins.first {
             Group {
@@ -227,6 +240,8 @@ struct LoginOffer: View {
                 }
             }
             .buttonStyle(.glass)
+        } else if details {
+            Button { fill(nil) } label: { Label(L("Fill In My Details"), systemImage: "person.text.rectangle").lineLimit(1).padding(.vertical, 4) }.buttonStyle(.glass)
         }
     }
     private func label(_ text: String) -> some View { Label(text.isEmpty ? L("Password") : text, systemImage: "key.fill").lineLimit(1).padding(.vertical, 4) }

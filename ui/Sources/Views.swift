@@ -190,6 +190,7 @@ struct PanelView: View {
                     VStack(alignment: .leading, spacing: 2) { Text(L("Search Suggestions")); Text(L("What you type goes to the search engine, except in private tabs.")).font(.caption).foregroundStyle(.secondary) }
                 }
                 NavigationLink { PasswordList() } label: { Label(L("Passwords"), systemImage: "key") }
+                NavigationLink { DetailsEditor() } label: { Label(L("My Details"), systemImage: "person.text.rectangle") }
                 Section {
                     Button(L("Clear History and Website Data"), role: .destructive) { confirming = true }
                         .confirmationDialog(L("This removes history, cookies and stored data, and signs you out of websites."), isPresented: $confirming, titleVisibility: .visible) {

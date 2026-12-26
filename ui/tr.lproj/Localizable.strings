@@ -270,3 +270,17 @@
 "The developer tools need the internet when they are opened for the first time." = "Geliştirici araçları ilk açılışta internet ister.";
 "Save Page" = "Sayfayı Kaydet";
 "The page could not be saved." = "Sayfa kaydedilemedi.";
+"My Details" = "Bilgilerim";
+"Fill In My Details" = "Bilgilerimi Doldur";
+"First Name" = "Ad";
+"Last Name" = "Soyad";
+"Company" = "Şirket";
+"E-Mail" = "E-posta";
+"Phone" = "Telefon";
+"Street and Number" = "Cadde, Sokak ve Numara";
+"Apartment, Floor" = "Daire, Kat";
+"Postal Code" = "Posta Kodu";
+"City or District" = "Şehir veya İlçe";
+"State or Province" = "İl veya Eyalet";
+"Country" = "Ülke";
+"Solen offers to fill these into forms. They stay on this device, and a website gets them only when you tap." = "Solen bunları formlara doldurmayı önerir. Bu aygıtta kalırlar; bir web sitesi onları yalnızca siz dokununca alır.";

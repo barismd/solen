@@ -31,7 +31,7 @@ final class BrowserController: UIViewController {
     private lazy var suggestions = UIHostingController(rootView: Suggestions(pages: [], open: { [weak self] in self?.submit($0) }, search: { [weak self] text in self.map { $0.submit($0.model.search(for: text)) } }))
     private var asking: Task<Void, Never>?
     private let watcher = LoginWatcher()
-    private lazy var offer = UIHostingController(rootView: LoginOffer(logins: [], fill: { [watcher] login in Task { await watcher.fill(login) } }))
+    private lazy var offer = UIHostingController(rootView: LoginOffer { [watcher] login in Task { if let login { await watcher.fill(login) } else { await watcher.fillDetails() } } })
     private var refused: Set<Login> = []
     let translation = PageTranslation()
     private lazy var translator = UIHostingController(rootView: TranslationHost(translation: translation))
@@ -72,9 +72,13 @@ final class BrowserController: UIViewController {
         offer.didMove(toParent: self)
         watcher.onOffer = { [weak self] logins in
             guard let self, offer.rootView.logins != logins else { return }
-            offer.rootView = LoginOffer(logins: logins, fill: offer.rootView.fill)
-            offer.view.isHidden = logins.isEmpty
-            view.setNeedsLayout()
+            offer.rootView.logins = logins
+            showOffer()
+        }
+        watcher.onDetails = { [weak self] there in
+            guard let self, offer.rootView.details != there, !there || Details.saved != Details() else { return }
+            offer.rootView.details = there
+            showOffer()
         }
         watcher.onProblem = { [weak self] in self?.showNote($0) }
         watcher.onSave = { [weak self] login, save in
@@ -201,6 +205,11 @@ final class BrowserController: UIViewController {
             offer.view.frame = CGRect(x: isWide ? pageArea.frame.maxX - size.width - 16 : (view.bounds.width - size.width) / 2, y: isWide ? bar.frame.maxY + 10 : bar.frame.minY - size.height - 10, width: size.width, height: size.height)
         }
         findBar?.frame = addressBar.convert(addressBar.bounds, to: bar)
+    }
+
+    private func showOffer() {
+        offer.view.isHidden = offer.rootView.logins.isEmpty && !offer.rootView.details
+        view.setNeedsLayout()
     }
 
     private func update() {

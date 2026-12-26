@@ -370,8 +370,8 @@ final class BrowserController: UIViewController {
 
     private func menuItems() -> [UIMenuElement] {
         guard let tab = model.current else { return [] }
-        func item(_ name: String, _ symbol: String, on: Bool = false, _ action: @escaping () -> Void) -> UIAction {
-            UIAction(title: L(name), image: UIImage(systemName: symbol), state: on ? .on : .off) { _ in action() }
+        func item(_ name: String, _ symbol: String, on: Bool = false, stays: Bool = false, _ action: @escaping () -> Void) -> UIAction {
+            UIAction(title: L(name), image: UIImage(systemName: symbol), attributes: stays ? .keepsMenuPresented : [], state: on ? .on : .off) { _ in action() }
         }
         /// Three beside each other with their names, so that everything fits without scrolling.
         func row(_ items: [UIMenuElement]) -> UIMenu {
@@ -389,7 +389,18 @@ final class BrowserController: UIViewController {
             if !tab.isPrivate { page.append(item("Add to Reading List", "eyeglasses") { [model] in model.addReading(tab.name, tab.address) }) }
             page.append(item("Find on Page", "magnifyingglass") { [weak self] in self?.beginFind() })
             page += pageTools(tab)
-            var more = [item("Desktop Site", "desktopcomputer", on: tab.page?.desktopSite == true) { tab.page?.desktopSite.toggle() }]
+            var more: [UIMenuElement] = []
+            if tab.zoom != nil {
+                // Without the number: the menu stays open and would show an old one.
+                let sizes = UIMenu(title: L("Page Zoom"), options: .displayInline, children: [
+                    item("Smaller", "textformat.size.smaller", stays: true) { tab.changeZoom(by: -1) },
+                    item("Actual Size", "1.magnifyingglass", stays: true) { tab.setZoom(1) },
+                    item("Larger", "textformat.size.larger", stays: true) { tab.changeZoom(by: 1) },
+                ])
+                sizes.preferredElementSize = .small
+                more.append(sizes)
+            }
+            more.append(item("Desktop Site", "desktopcomputer", on: tab.page?.desktopSite == true) { tab.page?.desktopSite.toggle() })
             if tab.page?.responds(to: #selector(getter: SolenTab.zoom)) == true { more.append(item("Website Settings", "slider.horizontal.3") { [weak self] in self?.showSite(tab) }) }
             if tab.canPrint {
                 more.append(item("Print or Save as PDF", "printer") { [weak self] in self?.printPage(tab) })
@@ -415,24 +426,14 @@ final class BrowserController: UIViewController {
 
     /// What needs more from the engine than showing the page.
     private func pageTools(_ tab: Tab) -> [UIMenuElement] {
-        func item(_ name: String, _ symbol: String, _ attributes: UIMenuElement.Attributes = [], _ action: @escaping () -> Void) -> UIAction {
-            UIAction(title: L(name), image: UIImage(systemName: symbol), attributes: attributes) { _ in action() }
+        func item(_ name: String, _ symbol: String, _ action: @escaping () -> Void) -> UIAction {
+            UIAction(title: L(name), image: UIImage(systemName: symbol)) { _ in action() }
         }
         var tools: [UIMenuElement] = []
         if tab.canRunScripts {
             tools.append(item("Reader", "doc.plaintext") { [weak self] in Task { if await !tab.toggleReader() { self?.showNote(L("There is no article on this page.")) } } })
             let on = translation.isOn(tab)
             tools.append(item(on ? "Show Original" : "Translate Page", "translate") { [translation] in Task { if on { await translation.stop() } else { await translation.start(tab) } } })
-        }
-        if tab.zoom != nil {
-            // Without the number: the menu stays open and would show an old one.
-            let row = UIMenu(title: L("Page Zoom"), options: .displayInline, children: [
-                item("Smaller", "textformat.size.smaller", .keepsMenuPresented) { tab.changeZoom(by: -1) },
-                item("Actual Size", "1.magnifyingglass", .keepsMenuPresented) { tab.setZoom(1) },
-                item("Larger", "textformat.size.larger", .keepsMenuPresented) { tab.changeZoom(by: 1) },
-            ])
-            row.preferredElementSize = .small
-            tools.append(row)
         }
         return tools
     }

@@ -11,7 +11,7 @@ permissions:
 jobs:
   ui:
     runs-on: macos-26
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - run: ui/build.sh "$RUNNER_TEMP/ui"

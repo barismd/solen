@@ -1,9 +1,9 @@
 name: Interface
-# Builds the browser's user interface in a few minutes; started by hand it can also take pictures of it on simulators (half an hour).
+# Builds the browser's user interface in a few minutes; started by hand with `pictures` it also takes pictures of it on simulators (half an hour).
 on:
   workflow_dispatch:
     inputs:
-      pictures: { type: boolean, default: true }
+      pictures: { type: boolean, default: false }
   push:
     paths: ["ui/**", ".github/workflows/ui.yml"]
 permissions:

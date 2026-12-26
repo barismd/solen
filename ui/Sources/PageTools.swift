@@ -10,7 +10,7 @@ extension Tab {
     var canPrint: Bool { page?.responds(to: #selector(SolenTab.attachDebugger(_:))) == true }
 
     /// The value of the script's last expression. The page's own scripts do not notice it.
-    func run(_ script: String) async -> Any? {
+    @MainActor func run(_ script: String) async -> Any? {
         guard canRunScripts, let page else { return nil }
         let text = await withCheckedContinuation { done in page.runScript?(script) { done.resume(returning: $0) } }
         return try? JSONSerialization.jsonObject(with: Data(text.utf8), options: .fragmentsAllowed)
@@ -47,7 +47,7 @@ extension Tab {
     // MARK: Reader
 
     /// Shows only the article, or the page again. False if there is no article.
-    func toggleReader() async -> Bool { await run(Self.reader) as? Bool ?? false }
+    @MainActor func toggleReader() async -> Bool { await run(Self.reader) as? Bool ?? false }
 
     private static let reader = """
     (() => {

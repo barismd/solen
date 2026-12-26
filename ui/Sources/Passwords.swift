@@ -11,10 +11,16 @@ struct Login: Identifiable, Hashable {
 enum Passwords {
     private static let service = "solen.passwords"
 
-    /// The same for www.example.com and example.com; other subdomains can belong to other people.
+    /// The same for www.example.com and example.com; other subdomains can belong to other people. Without encryption only devices at home, such as routers.
     static func host(of address: String) -> String? {
-        guard let url = URL(string: address), let host = url.host()?.lowercased(), url.scheme == "https" || host == "localhost" else { return nil }
+        guard let url = URL(string: address), let host = url.host()?.lowercased(), url.scheme == "https" || (url.scheme == "http" && isNear(host)) else { return nil }
         return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
+
+    private static func isNear(_ host: String) -> Bool {
+        if host == "localhost" || host.hasSuffix(".local") || host.hasSuffix(".localhost") { return true }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        return parts.count == 4 && host.allSatisfy { $0.isNumber || $0 == "." } && (parts[0] == 10 || parts[0] == 127 || (parts[0] == 192 && parts[1] == 168) || (parts[0] == 172 && (16...31).contains(parts[1])))
     }
 
     private static func query(_ login: Login?) -> [CFString: Any] {

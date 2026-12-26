@@ -522,7 +522,7 @@ final class Model: ObservableObject {
     }
 
     /// What the search engine would complete. Nothing is sent for private tabs, addresses or without the user's consent.
-    func searches(for typed: String) async -> [String] {
+    @MainActor func searches(for typed: String) async -> [String] {
         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         guard asksSearchEngine, current?.isPrivate == false, !text.isEmpty, text.count < 100, !text.contains("://"), !text.contains("@"), let url = searchEngine.suggestions(for: text) else { return [] }
         var request = URLRequest(url: url, timeoutInterval: 4)

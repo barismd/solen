@@ -906,7 +906,7 @@ extension Extensions {
             guard let (owner, debugger) = debuggers[number], owner == one.id else { return call.fail("Debugger is not attached to the tab with id: \(number).") }
             if call.name == "detach" { debugger.end(); debuggers[number] = nil; return call.answer() }
             guard let method = call.value(1) as? String else { return call.fail("Invalid command.") }
-            Task {
+            Task { @MainActor in
                 if let result = await debugger.send(method, call.object(2)) { call.answer(result) } else { call.fail("'\(method)' failed.") }
             }
         default: call.unknown()

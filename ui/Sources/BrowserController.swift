@@ -393,9 +393,9 @@ final class BrowserController: UIViewController {
             let on = translation.isOn(tab)
             tools.append(item(on ? "Show Original" : "Translate Page", "translate") { [translation] in Task { if on { await translation.stop() } else { await translation.start(tab) } } })
         }
-        if let zoom = tab.zoom {
-            // Read again whenever the menu opens or one of its buttons was used.
-            let row = UIMenu(title: L("Page Zoom") + " · " + zoom.formatted(.percent.precision(.fractionLength(0))), options: .displayInline, children: [
+        if tab.zoom != nil {
+            // Without the number: the menu stays open and would show an old one.
+            let row = UIMenu(title: L("Page Zoom"), options: .displayInline, children: [
                 item("Smaller", "textformat.size.smaller", .keepsMenuPresented) { tab.changeZoom(by: -1) },
                 item("Actual Size", "1.magnifyingglass", .keepsMenuPresented) { tab.setZoom(1) },
                 item("Larger", "textformat.size.larger", .keepsMenuPresented) { tab.changeZoom(by: 1) },

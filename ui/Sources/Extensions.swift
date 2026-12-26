@@ -177,6 +177,7 @@ struct Powers {
         ("downloads", "arrow.down.circle", "Manage your downloads"), ("notifications", "bell", "Show notifications"), ("clipboardRead", "doc.on.clipboard", "Read what you copy"),
         ("clipboardWrite", "doc.on.clipboard", "Change what you copy"), ("declarativeNetRequest", "shield", "Block content on any page"), ("management", "puzzlepiece.extension", "Manage your extensions"),
         ("geolocation", "location", "Know where you are"), ("privacy", "hand.raised", "Change privacy settings"), ("userScripts", "chevron.left.forwardslash.chevron.right", "Run scripts that you add"),
+        ("readingList", "eyeglasses", "Read and change your reading list"), ("debugger", "ladybug", "Control every page like developer tools"),
     ]
 
     struct Sentence { let symbol, text: String }
@@ -295,6 +296,11 @@ final class Extensions: ObservableObject {
     var flows: [Flow] = []
     /// By the number of the tab: who debugs it.
     var debuggers: [Int: (owner: String, debugger: Debugger)] = [:]
+    private(set) lazy var speech: Speech = {
+        let speech = Speech()
+        speech.onEvent = { [weak self] id, event in self?.send("tts.onEvent", [event], to: id) }
+        return speech
+    }()
     var hint: Page?
     /// The extension whose keyword starts the address field's text.
     var typing: Extension?

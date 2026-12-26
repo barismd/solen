@@ -45,6 +45,12 @@ extension Model {
         return runs
     }
 
+    /// For the overview: first all tabs without a group, then the groups.
+    var sections: [TabRun] {
+        let runs = runs, loose = runs.filter { $0.group == nil }.flatMap(\.tabs)
+        return (loose.isEmpty ? [] : [TabRun(id: "loose", group: nil, tabs: loose)]) + runs.filter { $0.group != nil }
+    }
+
     /// The number of a new group in the colour that is used least.
     func makeGroup() -> Int {
         let used = groups.map(\.color), colors = TabGroup.colors.dropFirst().map(\.0)
@@ -110,6 +116,7 @@ extension Model {
         let copy = add(tab.webKit ? "" : tab.address, isPrivate: tab.isPrivate, at: tabs.firstIndex { $0 === tab }.map { $0 + 1 })
         if tab.webKit, !tab.isPrivate { switchEngine(copy) }
         if tab.webKit { load(tab.address, in: copy) }
+        if tab.group != nil, copy.group == nil { put([copy], in: tab.group) }
     }
 
     func closeOthers(than tab: Tab) {

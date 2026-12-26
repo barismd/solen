@@ -110,7 +110,8 @@ struct BookmarkList: View {
         }
         .overlay { if pages.isEmpty { ContentUnavailableView(L("No bookmarks yet"), systemImage: "bookmark") } }
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            // Inside a folder the left side belongs to the way back.
+            ToolbarItem(placement: folder == nil ? .topBarLeading : .topBarTrailing) {
                 Menu(L("More"), systemImage: "ellipsis") {
                     Button(L("New Folder"), systemImage: "folder.badge.plus") { edited = Page(title: "", address: "", folder: folder?.id) }
                     if folder == nil {
@@ -119,7 +120,7 @@ struct BookmarkList: View {
                     }
                 }
             }
-            ToolbarItem(placement: .topBarTrailing) { EditButton() }
+            ToolbarItem(placement: folder == nil ? .topBarLeading : .topBarTrailing) { EditButton() }
         }
         .sheet(item: $edited) { BookmarkEditor(model: model, page: $0) }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.html]) { result in

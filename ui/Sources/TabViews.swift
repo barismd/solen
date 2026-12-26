@@ -159,7 +159,7 @@ struct TabGrid: View {
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: width == .regular ? 230 : 158, maximum: 320), spacing: 16)], alignment: .leading, spacing: 16) {
                     if search.isEmpty {
-                        ForEach(model.runs) { run in
+                        ForEach(model.sections) { run in
                             Section {
                                 if run.group?.collapsed != true { ForEach(run.tabs, content: card) }
                             } header: {

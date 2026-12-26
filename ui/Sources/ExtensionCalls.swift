@@ -72,6 +72,7 @@ extension Extensions {
         case "debugger": debuggerCall(call, one)
         case "tabGroups": tabGroupsCall(call)
         case "readingList": readingListCall(call)
+        case "tts": speech.call(call)
         default: call.unknown()
         }
     }

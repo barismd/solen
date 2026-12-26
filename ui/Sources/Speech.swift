@@ -3,15 +3,14 @@ import AVFoundation
 /// chrome.tts: reads texts of extensions aloud, one after the other.
 final class Speech: NSObject, AVSpeechSynthesizerDelegate {
     private struct Job { let number: Int?, id: String, length: Int }
-    private let voice = AVSpeechSynthesizer()
+    private lazy var voice: AVSpeechSynthesizer = {
+        let voice = AVSpeechSynthesizer()
+        voice.delegate = self
+        return voice
+    }()
     private var jobs: [ObjectIdentifier: Job] = [:]
     /// The extension and its event.
     var onEvent: (String, JSON) -> Void = { _, _ in }
-
-    override init() {
-        super.init()
-        voice.delegate = self
-    }
 
     static let voices: [JSON] = AVSpeechSynthesisVoice.speechVoices().map {
         ["voiceName": $0.name, "lang": $0.language, "remote": false, "eventTypes": ["start", "end", "word", "interrupted", "cancelled", "pause", "resume"]]

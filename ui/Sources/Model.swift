@@ -314,7 +314,7 @@ final class Model: ObservableObject {
         change(&tabs)
         tidy()
         extensions.arranged(from: old)
-        if let current, let group = group(of: current), group.collapsed { change(group) { $0.collapsed = false } }
+        if let current, let group = group(of: current), group.collapsed { self.change(group) { $0.collapsed = false } }
         save()
     }
 

@@ -76,6 +76,7 @@ final class WebKitTab: NSObject, SolenTab, WKNavigationDelegate, WKUIDelegate, W
     var secure: Bool { web.url?.scheme == "https" && web.hasOnlySecureContent }
     private(set) var playing = false
     private(set) var icon: UIImage?
+    private var iconHost: String?
     var desktopSite: Bool {
         get { web.configuration.defaultWebpagePreferences.preferredContentMode == .desktop }
         set { web.configuration.defaultWebpagePreferences.preferredContentMode = newValue ? .desktop : .mobile; web.reload() }
@@ -161,20 +162,29 @@ final class WebKitTab: NSObject, SolenTab, WKNavigationDelegate, WKUIDelegate, W
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         web.evaluateJavaScript("[...document.querySelectorAll('link[rel~=icon], link[rel=apple-touch-icon]')].pop()?.href ?? location.origin + '/favicon.ico'") { [weak self] found, _ in
             guard let url = (found as? String).flatMap(URL.init(string:)), url.scheme == "https" else { return }
-            let session = URLSession(configuration: .ephemeral)
+            let host = self?.web.url?.host(), session = URLSession(configuration: .ephemeral)
             defer { session.finishTasksAndInvalidate() }
             session.dataTask(with: url) { data, _, _ in
                 guard let data, let image = UIImage(data: data) else { return }
-                DispatchQueue.main.async { self?.icon = image; self?.changed() }
+                DispatchQueue.main.async {
+                    // Another website may be open by now.
+                    guard let self, self.web.url?.host() == host else { return }
+                    self.icon = image; self.iconHost = host; self.changed()
+                }
             }.resume()
         }
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { failure = 0; failed = nil }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if icon != nil, web.url?.host() != iconHost { icon = nil; changed() }
+    }
+
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
         let error = error as NSError
-        guard error.domain == NSURLErrorDomain, error.code != NSURLErrorCancelled else { return }
+        // WebKit's own 101 and 103: an address it cannot show, a port it does not allow. Its 102 is a download.
+        guard error.domain == NSURLErrorDomain ? error.code != NSURLErrorCancelled : error.domain == "WebKitErrorDomain" && [101, 103].contains(error.code) else { return }
         // Chromium's numbers for the reasons that the interface explains.
         failure = switch error.code {
         case NSURLErrorNotConnectedToInternet, NSURLErrorDataNotAllowed: -106

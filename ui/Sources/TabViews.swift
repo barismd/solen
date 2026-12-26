@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct TabStrip: View {
     @ObservedObject var model: Model
@@ -56,7 +57,7 @@ private struct StripItem: View {
 private struct TabSound: View {
     @ObservedObject var tab: Tab
     var body: some View {
-        if tab.page?.muted == true { Image(systemName: "speaker.slash.fill").font(.caption2) } else if tab.playing { Image(systemName: "speaker.wave.2.fill").font(.caption2) }
+        if tab.muted { Image(systemName: "speaker.slash.fill").font(.caption2) } else if tab.playing { Image(systemName: "speaker.wave.2.fill").font(.caption2) }
     }
 }
 
@@ -106,12 +107,12 @@ private struct TabMenu: View {
     var body: some View {
         Button(L("Duplicate"), systemImage: "plus.square.on.square") { model.duplicate(tab) }
         if !tab.isPrivate { Button(L(tab.pinned ? "Unpin" : "Pin"), systemImage: tab.pinned ? "pin.slash" : "pin") { model.pin(tab, !tab.pinned) } }
-        if let muted = tab.page?.muted { Button(L(muted ? "Unmute" : "Mute"), systemImage: muted ? "speaker.wave.2" : "speaker.slash") { tab.setMuted(!muted) } }
+        if tab.canMute { Button(L(tab.muted ? "Unmute" : "Mute"), systemImage: tab.muted ? "speaker.wave.2" : "speaker.slash") { tab.setMuted(!tab.muted) } }
         if !tab.isPrivate, !tab.address.isEmpty { Button(L("Add to Reading List"), systemImage: "eyeglasses") { model.addReading(tab.name, tab.address) } }
         Divider()
         Menu(L("Add to Group"), systemImage: "rectangle.3.group") {
-            Button(L("New Group"), systemImage: "plus") { model.put([tab], in: model.makeGroup()) }
-            ForEach(model.groups.filter { $0.id != tab.group && model.tabs(of: $0).first?.isPrivate == tab.isPrivate }) { group in
+            Button(L("New Group"), systemImage: "plus") { model.put([tab], in: model.makeGroup(isPrivate: tab.isPrivate)) }
+            ForEach(model.groups.filter { $0.id != tab.group && $0.isPrivate == tab.isPrivate }) { group in
                 Button { model.put([tab], in: group.id) } label: { Label { Text(group.shownTitle) } icon: { Image(uiImage: TabGroup.dot(group.tint)) } }
             }
         }
@@ -123,6 +124,7 @@ private struct TabMenu: View {
 }
 
 private struct Movable: ViewModifier {
+    private static let kind = UTType(importedAs: "com.solen.tab", conformingTo: .data)
     let tab: Tab
     let model: Model
     func body(content: Content) -> some View {
@@ -130,10 +132,12 @@ private struct Movable: ViewModifier {
             .contextMenu { TabMenu(model: model, tab: tab) }
             .onDrag {
                 model.dragged = tab
-                // Other apps get the link.
-                return URL(string: tab.address).map { NSItemProvider(object: $0 as NSURL) } ?? NSItemProvider()
+                // Other apps get the link; only this one sees the tab.
+                let provider = URL(string: tab.address).map { NSItemProvider(object: $0 as NSURL) } ?? NSItemProvider()
+                provider.registerDataRepresentation(forTypeIdentifier: Self.kind.identifier, visibility: .ownProcess) { done in done(Data(), nil); return nil }
+                return provider
             }
-            .onDrop(of: [.url, .data], isTargeted: nil) { _ in
+            .onDrop(of: [Self.kind], isTargeted: nil) { _ in
                 guard let dragged = model.dragged, dragged !== tab, dragged.isPrivate == tab.isPrivate else { return false }
                 withAnimation(.snappy) { model.drop(dragged, on: tab) }
                 model.dragged = nil

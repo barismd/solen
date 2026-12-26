@@ -6,6 +6,8 @@ struct TabGroup: Codable, Identifiable, Hashable {
     var title = ""
     var color = "blue"
     var collapsed = false
+    /// Of private tabs; extensions never hear of it.
+    var isPrivate = false
 
     /// The names that chrome.tabGroups uses.
     static let colors: [(String, Color)] = [
@@ -52,9 +54,9 @@ extension Model {
     }
 
     /// The number of a new group in the colour that is used least.
-    func makeGroup() -> Int {
+    func makeGroup(isPrivate: Bool = false) -> Int {
         let used = groups.map(\.color), colors = TabGroup.colors.dropFirst().map(\.0)
-        let group = TabGroup(color: colors.min { a, b in used.filter { $0 == a }.count < used.filter { $0 == b }.count } ?? "blue")
+        let group = TabGroup(color: colors.min { a, b in used.filter { $0 == a }.count < used.filter { $0 == b }.count } ?? "blue", isPrivate: isPrivate)
         changeGroups { $0.append(group) }
         return group.id
     }
@@ -63,10 +65,19 @@ extension Model {
         changeGroups { groups in if let index = groups.firstIndex(where: { $0.id == group.id }) { change(&groups[index]) } }
     }
 
+    /// The place next to this one that is not hidden in a folded group.
+    func nearest(to index: Int, without group: Int? = nil) -> Int? {
+        let hidden = Set(groups.filter { $0.collapsed || $0.id == group }.map(\.id))
+        return tabs.indices.filter { tabs[$0].group.map { !hidden.contains($0) } ?? true }.min { abs($0 - index) < abs($1 - index) }
+    }
+
     /// Without a group the tabs go behind the one they were in.
     func put(_ chosen: [Tab], in group: Int?) {
+        let chosen = chosen.filter { $0.group != group }
+        guard !chosen.isEmpty else { return }
         reorder { tabs in
-            for tab in chosen {
+            // Each goes directly behind the old group, so the last one is first.
+            for tab in group == nil ? chosen.reversed() : chosen {
                 let old = tab.group
                 tab.group = group
                 if group != nil { tab.pinned = false }
@@ -98,16 +109,13 @@ extension Model {
     func fold(_ group: TabGroup, _ wanted: Bool? = nil) {
         let folded = wanted ?? !group.collapsed
         if folded, current?.group == group.id {
-            let hidden = Set(groups.filter(\.collapsed).map(\.id) + [group.id])
-            let index = tabs.firstIndex { $0 === current } ?? 0
-            let left = tabs.indices.filter { tabs[$0].group.map { !hidden.contains($0) } ?? true }
-            if let next = left.min(by: { abs($0 - index) < abs($1 - index) }) { select(tabs[next]) } else { open("", always: true) }
+            if let next = nearest(to: tabs.firstIndex { $0 === current } ?? 0, without: group.id) { select(tabs[next]) } else { open("", always: true) }
         }
         change(group) { $0.collapsed = folded }
     }
 
     func openTab(in group: TabGroup) {
-        let tab = add("")
+        let tab = add("", isPrivate: group.isPrivate)
         put([tab], in: group.id)
         if group.collapsed { fold(group, false) }
     }

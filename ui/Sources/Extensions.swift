@@ -331,6 +331,7 @@ final class Extensions: ObservableObject {
         }
         screen?.closeExtensionPages { find($0)?.enabled != true }
         for (number, one) in debuggers where find(one.owner)?.enabled != true { one.debugger.end(); debuggers[number] = nil }
+        speech.keep { find($0)?.enabled == true }
         changed()
     }
 
@@ -385,6 +386,11 @@ final class Extensions: ObservableObject {
     func updated(_ tab: Tab, from old: Tab.State) {
         guard sees(tab) else { return }
         let now = tab.state
+        if now.address != old.address, let one = debuggers[tab.number], !mayDebug(now.address) {
+            one.debugger.end()
+            debuggers[tab.number] = nil
+            send("debugger.onDetach", [["tabId": tab.number], "target_closed"], to: one.owner)
+        }
         var open: JSON = [:], secret: JSON = [:]
         if now.loading != old.loading || (now.loading && now.address != old.address) { open["status"] = now.loading ? "loading" : "complete" }
         if now.playing != old.playing { open["audible"] = now.playing }
@@ -487,7 +493,8 @@ final class Extensions: ObservableObject {
 
     func groupsChanged(from old: [TabGroup]) {
         guard !list.isEmpty else { return }
-        let now = model.groups
+        // Not a word about private tabs.
+        let now = model.groups.filter { !$0.isPrivate }, old = old.filter { !$0.isPrivate }
         for group in old where !now.contains(where: { $0.id == group.id }) { send("tabGroups.onRemoved", [describe(group), ["isWindowClosing": false]]) }
         for group in now {
             guard let was = old.first(where: { $0.id == group.id }) else { send("tabGroups.onCreated", [describe(group)]); continue }
@@ -529,7 +536,7 @@ final class Extensions: ObservableObject {
         let active = tab === model.active, size = screen?.pageSize ?? .zero
         var info: JSON = [
             "id": tab.number, "index": tabs.firstIndex { $0 === tab } ?? -1, "groupId": tab.group ?? -1, "windowId": window(of: tab), "active": active, "selected": active, "highlighted": active,
-            "pinned": tab.pinned, "audible": tab.playing, "mutedInfo": ["muted": tab.page?.muted ?? false], "frozen": false, "discarded": tab.page == nil, "autoDiscardable": true,
+            "pinned": tab.pinned, "audible": tab.playing, "mutedInfo": ["muted": tab.muted], "frozen": false, "discarded": tab.page == nil, "autoDiscardable": true,
             "incognito": false, "status": status(of: tab), "width": Int(size.width), "height": Int(size.height), "lastAccessed": tab.lastAccessed,
         ]
         if canSee(tab, id) {

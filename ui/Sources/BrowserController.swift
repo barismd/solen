@@ -324,7 +324,8 @@ final class BrowserController: UIViewController {
 
     private func step(_ by: Int) {
         guard let current = model.current, let index = model.tabs.firstIndex(where: { $0 === current }) else { return }
-        if model.tabs.indices.contains(index + by) { model.select(model.tabs[index + by]) } else if by > 0, !current.address.isEmpty { model.open("") }
+        let next = (by > 0 ? Array(model.tabs[(index + 1)...]) : model.tabs[..<index].reversed()).first { model.group(of: $0)?.collapsed != true }
+        if let next { model.select(next) } else if by > 0, !current.address.isEmpty { model.open("") }
     }
 
     func showTabs() {
@@ -360,10 +361,10 @@ final class BrowserController: UIViewController {
             page = [
                 item("Share", "square.and.arrow.up") { [weak self] in self?.share() },
                 item(marked ? "Remove Bookmark" : "Add Bookmark", marked ? "bookmark.slash" : "bookmark") { [model] in model.toggleBookmark(tab) },
-                item("Add to Reading List", "eyeglasses") { [model] in model.addReading(tab.name, tab.address) },
                 item("Find on Page", "magnifyingglass") { [weak self] in self?.beginFind() },
                 item("Desktop Site", "desktopcomputer", on: tab.page?.desktopSite == true) { tab.page?.desktopSite.toggle() },
             ]
+            if !tab.isPrivate { page.insert(item("Add to Reading List", "eyeglasses") { [model] in model.addReading(tab.name, tab.address) }, at: 2) }
             page += pageTools(tab)
             if !tab.isPrivate { page.append(item("Open with WebKit", "safari", on: tab.webKit) { [model] in model.switchEngine(tab) }) }
             if tab.playing { page.insert(item("Picture in Picture", "pip.enter") { tab.page?.enterPictureInPicture() }, at: 0) }

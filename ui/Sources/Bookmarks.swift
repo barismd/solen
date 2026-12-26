@@ -181,7 +181,7 @@ struct BookmarkEditor: View {
     private func save() {
         let old = model.bookmarks.first { $0.id == page.id }
         // An emptied address would turn the bookmark into a folder.
-        if let old, !isFolder { page.address = page.address.isEmpty ? old.address : model.address(for: page.address) }
+        if let old, !isFolder { page.address = page.address.isEmpty || page.address == old.address ? old.address : model.address(for: page.address) }
         model.changeBookmarks { all in
             if let old, old.folder == page.folder, let index = all.firstIndex(where: { $0.id == page.id }) { all[index] = page } else { all.put(page) }
         }

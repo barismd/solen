@@ -41,6 +41,14 @@ final class Speech: NSObject, AVSpeechSynthesizerDelegate {
         }
     }
 
+    /// Extensions that are off or gone fall silent.
+    func keep(_ isWanted: (String) -> Bool) {
+        let left = jobs.filter { isWanted($0.value.id) }
+        guard left.count != jobs.count else { return }
+        // The synthesizer cannot take back single texts.
+        stop("cancelled")
+    }
+
     private func stop(_ reason: String) {
         let old = jobs
         jobs = [:]

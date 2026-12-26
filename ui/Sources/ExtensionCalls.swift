@@ -117,7 +117,7 @@ extension Extensions {
             let tab = tabs[index], active = tab === model.active
             func differs(_ key: String, _ value: Bool) -> Bool { (wanted[key] as? Bool).map { $0 != value } ?? false }
             if differs("active", active) || differs("highlighted", active) || differs("audible", tab.playing) || differs("discarded", tab.page == nil) || differs("pinned", tab.pinned) { return false }
-            if differs("muted", tab.page?.muted ?? false) || differs("frozen", false) || differs("autoDiscardable", true) || differs("currentWindow", true) || differs("lastFocusedWindow", true) { return false }
+            if differs("muted", tab.muted) || differs("frozen", false) || differs("autoDiscardable", true) || differs("currentWindow", true) || differs("lastFocusedWindow", true) { return false }
             if let status = wanted["status"] as? String, status != self.status(of: tab) { return false }
             if let wanted = wanted["index"] as? Int, wanted != index { return false }
             if let window, window != -2, window != self.window(of: tab) { return false }
@@ -231,7 +231,7 @@ extension Extensions {
     // MARK: Tab groups
 
     /// Extensions do not learn about private tabs.
-    private var visibleGroups: [TabGroup] { model.groups.filter { group in tabs.contains { $0.group == group.id } } }
+    private var visibleGroups: [TabGroup] { model.groups.filter { group in !group.isPrivate && tabs.contains { $0.group == group.id } } }
     func describe(_ group: TabGroup) -> JSON { ["id": group.id, "title": group.title, "color": group.color, "collapsed": group.collapsed, "windowId": 1, "shared": false] }
 
     private func tabGroupsCall(_ call: Call) {
@@ -981,6 +981,12 @@ extension Extensions {
 // MARK: chrome.debugger
 
 extension Extensions {
+    /// As in Chrome, not on other extensions' pages or in the store. The engine watches this as well.
+    func mayDebug(_ address: String) -> Bool {
+        guard let url = URL(string: address), ["http", "https"].contains(url.scheme) else { return address.isEmpty || address == "about:blank" }
+        return url.host() != "chromewebstore.google.com" && !address.contains("//chrome.google.com/webstore")
+    }
+
     fileprivate func debuggerCall(_ call: Call, _ one: Extension) {
         if call.name == "getTargets" {
             return call.answer(tabs.map { ["id": String($0.number), "tabId": $0.number, "type": "page", "title": $0.name, "url": address(of: $0), "attached": debuggers[$0.number] != nil] as JSON })
@@ -990,8 +996,7 @@ extension Extensions {
         switch call.name {
         case "attach":
             guard debuggers[number] == nil, !tab.printing else { return call.fail("Another debugger is already attached to the tab with id: \(number).") }
-            // As in Chrome, not on other extensions' pages or in the store.
-            guard let url = URL(string: tab.address), ["http", "https"].contains(url.scheme), url.host() != "chromewebstore.google.com", let page = tab.page, let debugger = Debugger(page) else { return call.fail("Cannot attach to this target.") }
+            guard mayDebug(tab.address), let page = tab.page, let debugger = Debugger(page) else { return call.fail("Cannot attach to this target.") }
             debuggers[number] = (one.id, debugger)
             debugger.onEvent = { [weak self] event in
                 if let (name, values) = event { self?.send("debugger.onEvent", [source, name, values], to: one.id) } else {

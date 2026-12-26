@@ -149,9 +149,12 @@ final class Tab: ObservableObject, Identifiable {
     private var iconText: (icon: UIImage, text: String)?
     var lastAccessed: Double { lastShown == .distantPast ? 0 : (lastShown.timeIntervalSince1970 * 1000).rounded() }
 
+    /// Kept here, because the page may be freed and made again.
+    @Published private(set) var muted = false
+    var canMute: Bool { page?.muted != nil }
     func setMuted(_ muted: Bool) {
-        guard page?.muted != nil else { return }
-        objectWillChange.send()
+        guard canMute else { return }
+        self.muted = muted
         // Swift cannot set an optional property of a protocol.
         (page as? NSObject)?.setValue(muted, forKey: "muted")
     }
@@ -311,6 +314,7 @@ final class Model: ObservableObject {
         change(&tabs)
         tidy()
         extensions.arranged(from: old)
+        if let current, let group = group(of: current), group.collapsed { change(group) { $0.collapsed = false } }
         save()
     }
 
@@ -320,7 +324,11 @@ final class Model: ObservableObject {
         reorder { tabs in
             guard let old = tabs.firstIndex(where: { $0 === tab }) else { return }
             tabs.remove(at: old)
-            tabs.insert(tab, at: min(max(index, 0), tabs.count))
+            let index = min(max(index, 0), tabs.count)
+            // Between two tabs of a group it joins them, away from its own group it leaves it.
+            let near = [index - 1, index].map { tabs.indices.contains($0) ? tabs[$0].group : nil }
+            if near[0] != nil, near[0] == near[1] { tab.group = near[0] } else if let own = tab.group, !near.contains(own), tabs.contains(where: { $0.group == own }) { tab.group = nil }
+            tabs.insert(tab, at: index)
         }
     }
 
@@ -353,6 +361,7 @@ final class Model: ObservableObject {
         guard tab.page == nil else { return }
         let old = tab.number
         tab.page = makePage(tab)
+        if tab.muted { tab.setMuted(true) }
         if tab.number != old { extensions.replaced(old, by: tab) }
     }
 
@@ -419,7 +428,7 @@ final class Model: ObservableObject {
         if tab === current {
             current = nil
             // The neighbour in the same group first.
-            let next = [index, index - 1].first { tabs.indices.contains($0) && tab.group != nil && tabs[$0].group == tab.group } ?? min(index, tabs.count - 1)
+            let next = [index, index - 1].first { tabs.indices.contains($0) && tab.group != nil && tabs[$0].group == tab.group } ?? nearest(to: index) ?? min(index, tabs.count - 1)
             if tabs.isEmpty { open("") } else { select(tabs[next]) }
         }
         let page = tab.page

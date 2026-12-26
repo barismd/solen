@@ -1,5 +1,5 @@
 diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
-index 87a24c4..6937e8a 100644
+index 87a24c4..be1ee17 100644
 --- a/content/shell/browser/solen_tabs_ios.mm
 +++ b/content/shell/browser/solen_tabs_ios.mm
 @@ -52,6 +52,7 @@
@@ -10,7 +10,11 @@ index 87a24c4..6937e8a 100644
  #include "content/shell/browser/shell.h"
  #include "content/shell/browser/shell_browser_context.h"
  #include "content/shell/browser/shell_content_browser_client.h"
-@@ -77,6 +78,7 @@
+@@ -74,9 +75,11 @@
+ #include "third_party/blink/public/mojom/frame/find_in_page.mojom.h"
+ #include "third_party/blink/public/web/blink.h"
+ #include "third_party/skia/include/core/SkBitmap.h"
++#include "ui/gfx/geometry/rect.h"
  #include "ui/gfx/geometry/size.h"
  #include "ui/gfx/native_ui_types.h"
  #include "url/gurl.h"
@@ -18,7 +22,29 @@ index 87a24c4..6937e8a 100644
  #include "url/scheme_host_port.h"
  
  #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
-@@ -783,6 +785,37 @@ class SolenDebugger : public DevToolsAgentHostClient {
+@@ -90,6 +93,7 @@
+ - (void)shellClosed;
+ - (void)changed;
+ - (void)removePage;
++- (void)foundMatch:(NSInteger)match of:(NSInteger)count;
+ @property(nonatomic) BOOL crashed;
+ // The address of a page that was removed because it needed too much memory.
+ @property(nonatomic, copy) NSString* removedAddress;
+@@ -131,6 +135,13 @@ class TabObserver : public WebContentsObserver {
+     tab_.progress = progress;
+     [tab_ changed];
+   }
++  void DidReceiveFindReply(int request_id,
++                           int number_of_matches,
++                           const gfx::Rect& selection_rect,
++                           int active_match_ordinal,
++                           bool final_update) override {
++    [tab_ foundMatch:active_match_ordinal of:number_of_matches];
++  }
+   void TitleWasSet(NavigationEntry* entry) override { [tab_ changed]; }
+   void DidChangeVisibleSecurityState() override { [tab_ changed]; }
+   void DidStartLoading() override { [tab_ changed]; }
+@@ -783,6 +794,37 @@ class SolenDebugger : public DevToolsAgentHostClient {
        }
      });
    }
@@ -56,6 +82,35 @@ index 87a24c4..6937e8a 100644
    void AgentHostClosed(DevToolsAgentHost* host) override {
      attached_ = false;
      Receive receive = receive_;
+@@ -1106,6 +1148,13 @@ class SolenDebugger : public DevToolsAgentHostClient {
+                         /*skip_delay=*/true, [](int) {});
+ }
+ 
++- (void)foundMatch:(NSInteger)match of:(NSInteger)count {
++  id<SolenUI> ui = content::GetUi().ui;
++  if ([ui respondsToSelector:@selector(tab:didFindMatch:of:)]) {
++    [ui tab:self didFindMatch:match of:count];
++  }
++}
++
+ - (void)enterPictureInPicture {
+   if (_shell) {
+     if (auto* session = content::MediaSession::GetIfExists([self contents])) {
+diff --git a/content/shell/browser/solen_ui_api.h b/content/shell/browser/solen_ui_api.h
+index 64a7746..c8c2850 100644
+--- a/content/shell/browser/solen_ui_api.h
++++ b/content/shell/browser/solen_ui_api.h
+@@ -183,6 +183,10 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ - (void)downloadDidChange:(NSDictionary<NSString*, id>*)download;
+ // A page in full screen wants to be seen this way; all orientations end that.
+ - (void)holdOrientations:(UIInterfaceOrientationMask)orientations;
++// While something is searched on the page. `match` counts from 1, 0 is none.
++- (void)tab:(id<SolenTab>)tab
++    didFindMatch:(NSInteger)match
++              of:(NSInteger)count;
+ // A chrome.* function that the interface implements. `extensionId` is empty for
+ // the Chrome Web Store page (webstorePrivate). `tabId`: the calling tab or -1.
+ // `result`: a JSON array of the callback's arguments; nil without an error
 diff --git a/extensions/renderer/resources/BUILD.gn b/extensions/renderer/resources/BUILD.gn
 index 43d0f50..237f74d 100644
 --- a/extensions/renderer/resources/BUILD.gn

@@ -92,11 +92,12 @@ final class AddressBar: UIView, UITextFieldDelegate {
         progress.frame = CGRect(x: 20, y: bounds.height - 4, width: max(0, bounds.width - 40) * fraction, height: 2.5)
     }
 
-    func show(_ tab: Tab?) {
+    /// Pages of an extension show its name, because their address says nothing.
+    func show(_ tab: Tab?, of one: Extension? = nil) {
         address = tab?.address ?? ""
-        label.text = address.isEmpty ? L("Search or enter address") : tab?.host
+        label.text = address.isEmpty ? L("Search or enter address") : one?.name ?? tab?.host
         label.textColor = address.isEmpty ? .placeholderText : .label
-        let icon = tab?.isPrivate == true ? "hand.raised.fill" : tab?.secure == true ? "lock.fill" : address.hasPrefix("file:") ? "doc" : "exclamationmark.triangle"
+        let icon = tab?.isPrivate == true ? "hand.raised.fill" : one != nil ? "puzzlepiece.extension" : tab?.secure == true ? "lock.fill" : address.hasPrefix("file:") ? "doc" : "exclamationmark.triangle"
         lock.image = address.isEmpty && tab?.isPrivate != true ? nil : UIImage(systemName: icon)
         let loading = tab?.loading == true
         reload.setImage(UIImage(systemName: loading ? "xmark" : "arrow.clockwise", withConfiguration: UIImage.SymbolConfiguration(scale: .small)), for: .normal)

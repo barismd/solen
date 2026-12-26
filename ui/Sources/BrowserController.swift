@@ -227,7 +227,8 @@ final class BrowserController: UIViewController {
         showFailure(of: tab)
         backButton.isEnabled = tab.canGoBack
         forwardButton.isEnabled = tab.canGoForward
-        addressBar.show(tab)
+        let extensionID = tab.flatMap { $0.address.hasPrefix("chrome-extension:") ? URL(string: $0.address)?.host() : nil }
+        addressBar.show(tab, of: extensionID.flatMap(model.extensions.find))
         watcher.look(at: tab)
         view.setNeedsLayout()
         overrideUserInterfaceStyle = tab.isPrivate ? .dark : .unspecified

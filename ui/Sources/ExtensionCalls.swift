@@ -73,6 +73,7 @@ extension Extensions {
         case "tabGroups": tabGroupsCall(call)
         case "readingList": readingListCall(call)
         case "tts": speech.call(call)
+        case "fontSettings": fontSettingsCall(call)
         default: call.unknown()
         }
     }
@@ -201,6 +202,10 @@ extension Extensions {
                 call.answer("data:image/\(png ? "png" : "jpeg");base64," + data.base64EncodedString())
             }
         case "getZoom": if let tab = tab(call) { call.answer(tab.zoom ?? 1) }
+        case "setZoomSettings":
+            guard tab(call) != nil else { return }
+            let settings = call.value(1) as? JSON ?? call.value(0) as? JSON
+            settings?["mode"] as? String ?? "automatic" == "automatic" ? call.answer() : call.fail("Solen zooms every page itself.")
         case "getZoomSettings": if tab(call) != nil { call.answer(["mode": "automatic", "scope": "per-origin", "defaultZoomFactor": 1] as JSON) }
         case "setZoom":
             guard let tab = tab(call) else { return }
@@ -823,6 +828,18 @@ extension Extensions {
     }
 
     // MARK: Search, sign-in, address field
+
+    /// The fonts of the device can be listed. The standard fonts and sizes are the engine's and stay as they are.
+    private func fontSettingsCall(_ call: Call) {
+        switch call.name {
+        case "getFontList": call.answer(UIFont.familyNames.sorted().map { ["fontId": $0, "displayName": $0] })
+        case "getFont": call.answer(["fontId": "", "levelOfControl": "not_controllable"])
+        case "getDefaultFontSize": call.answer(["pixelSize": 16, "levelOfControl": "not_controllable"] as JSON)
+        case "getDefaultFixedFontSize": call.answer(["pixelSize": 13, "levelOfControl": "not_controllable"] as JSON)
+        case "getMinimumFontSize": call.answer(["pixelSize": 0, "levelOfControl": "not_controllable"] as JSON)
+        default: call.unknown()
+        }
+    }
 
     private func searchCall(_ call: Call) {
         let wanted = call.object(0)

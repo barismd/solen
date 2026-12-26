@@ -20,7 +20,7 @@ USAGE = dict(NSLocalNetworkUsageDescription="Websites you allow can reach device
              NSPhotoLibraryUsageDescription="You can upload your photos to websites.", NSFaceIDUsageDescription="Protects your saved data.")
 START_PAGE = "about:blank"  # The interface shows its own start page.
 SYSTEM = {
-    "/usr/lib/libSystem.B.dylib": "getenv setenv pthread_mutex_lock pthread_mutex_unlock snprintf dprintf rename open dup2 close usleep lseek ftruncate read sysctlbyname os_proc_available_memory clock_gettime_nsec_np pthread_create pthread_detach strstr strlen strncmp dlsym mach_task_self_ mach_vm_region memset bzero memcpy __stack_chk_fail __stack_chk_guard _dyld_image_count _dyld_get_image_header _dyld_get_image_name __error fcntl free malloc mkdir mmap munmap unlink write",
+    "/usr/lib/libSystem.B.dylib": "getenv setenv unsetenv pthread_mutex_lock pthread_mutex_unlock snprintf dprintf rename open dup2 close usleep lseek ftruncate read sysctlbyname os_proc_available_memory clock_gettime_nsec_np pthread_create pthread_detach strstr strlen strncmp dlsym mach_task_self_ mach_vm_region memset bzero memcpy __stack_chk_fail __stack_chk_guard _dyld_image_count _dyld_get_image_header _dyld_get_image_name __error fcntl free malloc mkdir mmap munmap unlink write",
     "/usr/lib/libobjc.A.dylib": "objc_msgSend sel_registerName objc_getClass objc_release objc_autoreleasePoolPush objc_autoreleasePoolPop",
     "/System/Library/Frameworks/Foundation.framework/Foundation": "NSSetUncaughtExceptionHandler",
     "/System/Library/Frameworks/Metal.framework/Metal": "MTLCreateSystemDefaultDevice",

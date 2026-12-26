@@ -18,7 +18,7 @@ void *MTLCreateSystemDefaultDevice(void); void *dlsym(void *, const char *);
 extern unsigned mach_task_self_; int mach_vm_region(unsigned, uint64_t *, uint64_t *, int, void *, unsigned *, unsigned *);
 bool solen_signing_works(void); bool solen_sign_code(void *const *, const void *, size_t, size_t); void solen_forget_signer(uint64_t); void solen_forget_code(void); extern bool solen_probing;
 int unlink(const char *); long write(int, const void *, size_t);
-int setenv(const char *, const char *, int);
+int setenv(const char *, const char *, int); int unsetenv(const char *);
 bool solen_entitled(const char *); const char *solen_setting(const char *); const char *solen_team(void);
 #define LOG(...) dprintf(2, "[launcher] " __VA_ARGS__)
 
@@ -60,7 +60,7 @@ static void codecs(void) {
 // after three in a row Solen starts without it, so that a fault there can never keep the browser from opening.
 // The engine cannot find out the name of the time zone here, and websites ask for it.
 static void time_zone(void *a, void *b, void *c, const void *d, void *e) {
-  void *class = objc_getClass("NSTimeZone"); if (a) objc_msgSend(class, sel_registerName("resetSystemTimeZone"));
+  void *class = objc_getClass("NSTimeZone"); if (a) { unsetenv("TZ"); objc_msgSend(class, sel_registerName("resetSystemTimeZone")); }  // iOS itself would read TZ.
   void *name = objc_msgSend(objc_msgSend(class, sel_registerName("systemTimeZone")), sel_registerName("name"));
   const char *text = name ? (const char *)objc_msgSend(name, sel_registerName("UTF8String")) : 0;
   if (text) { setenv("TZ", text, 1); LOG("time zone %s\n", text); }

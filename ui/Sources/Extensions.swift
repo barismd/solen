@@ -294,7 +294,7 @@ final class Extensions: ObservableObject {
     var notes: [String: JSON] = [:]
     var downloads: [Download] = []
     var flows: [Flow] = []
-    /// By the number of the tab: who debugs it.
+    /// By the number of the tab: who debugs it. Without an owner it is Solen itself, for the developer tools.
     var debuggers: [Int: (owner: String, debugger: Debugger)] = [:]
     private(set) lazy var speech: Speech = {
         let speech = Speech()
@@ -330,7 +330,7 @@ final class Extensions: ObservableObject {
             keep("version", one.version, for: one.id)
         }
         screen?.closeExtensionPages { find($0)?.enabled != true }
-        for (number, one) in debuggers where find(one.owner)?.enabled != true { one.debugger.end(); debuggers[number] = nil }
+        for (number, one) in debuggers where !one.owner.isEmpty && find(one.owner)?.enabled != true { one.debugger.end(); debuggers[number] = nil }
         speech.keep { find($0)?.enabled == true }
         changed()
     }

@@ -265,3 +265,6 @@
 "Orange" = "Turuncu";
 "Read and change your reading list" = "Okuma listeni okuyup değiştirme";
 "Control every page like developer tools" = "Her sayfayı geliştirici araçları gibi denetleme";
+"Developer Tools" = "Geliştirici Araçları";
+"The developer tools could not be opened." = "Geliştirici araçları açılamadı.";
+"The developer tools need the internet when they are opened for the first time." = "Geliştirici araçları ilk açılışta internet ister.";

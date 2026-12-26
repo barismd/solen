@@ -143,10 +143,13 @@ extension Tab {
 /// Speaks Chromium's DevTools protocol with one page. For the main thread, like all of the engine's interface.
 final class Debugger {
     private let page: any SolenTab
-    private var last = 0
+    /// High, because the developer tools send numbers of their own through `post`.
+    private var last = 1 << 30
     private var waiting: [Int: CheckedContinuation<[String: Any]?, Never>] = [:]
     /// Everything that is not an answer: method and parameters. Nil says that the page is gone.
     var onEvent: ((String, [String: Any])?) -> Void = { _ in }
+    /// Gets all messages as they are, except answers to `send`.
+    var onText: ((String) -> Void)?
 
     init?(_ page: any SolenTab) {
         self.page = page
@@ -156,15 +159,23 @@ final class Debugger {
 
     /// Extensions may wait as long as they like; printing passes `within`, so that a page that hangs does not leave the user waiting.
     @MainActor func send(_ method: String, _ parameters: [String: Any] = [:], within seconds: Double? = nil) async -> [String: Any]? {
-        last += 1
-        let id = last
-        guard let data = try? JSONSerialization.data(withJSONObject: ["id": id, "method": method, "params": parameters]), let text = String(data: data, encoding: .utf8) else { return nil }
-        return await withCheckedContinuation { done in
+        await withCheckedContinuation { done in
+            let id = last + 1
             waiting[id] = done
-            (page as AnyObject).perform(NSSelectorFromString("sendToDebugger:"), with: text)
+            if !tell(method, parameters) { waiting.removeValue(forKey: id)?.resume(returning: nil) }
             if let seconds { DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.waiting.removeValue(forKey: id)?.resume(returning: nil) } }
         }
     }
+
+    /// Without waiting for the answer.
+    @discardableResult func tell(_ method: String, _ parameters: [String: Any] = [:]) -> Bool {
+        last += 1
+        guard let data = try? JSONSerialization.data(withJSONObject: ["id": last, "method": method, "params": parameters]), let text = String(data: data, encoding: .utf8) else { return false }
+        post(text)
+        return true
+    }
+
+    func post(_ text: String) { _ = (page as AnyObject).perform(NSSelectorFromString("sendToDebugger:"), with: text) }
 
     func end() {
         page.detachDebugger?()
@@ -174,8 +185,10 @@ final class Debugger {
 
     private func receive(_ text: String?) {
         guard let text else { end(); return onEvent(nil) }
+        // Most messages are not for here, and some are large.
+        if let onText, waiting.isEmpty { return onText(text) }
         guard let message = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { return }
-        if let id = message["id"] as? Int { waiting.removeValue(forKey: id)?.resume(returning: message["result"] as? [String: Any]) } else if let method = message["method"] as? String { onEvent((method, message["params"] as? [String: Any] ?? [:])) }
+        if let id = message["id"] as? Int, let done = waiting.removeValue(forKey: id) { done.resume(returning: message["result"] as? [String: Any]) } else if let onText { onText(text) } else if let method = message["method"] as? String { onEvent((method, message["params"] as? [String: Any] ?? [:])) }
     }
 }
 

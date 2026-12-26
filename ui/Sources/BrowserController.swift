@@ -16,6 +16,7 @@ final class BrowserController: UIViewController {
     var downloaded = false { didSet { view.setNeedsLayout() } }
     var extensionPages: [ExtensionPage] = []
     var sidePanel: UINavigationController?
+    weak var tools: DeveloperTools?
     var banners: [BannerView] = []
     let addressBar = AddressBar()
     private let backButton = UIButton(configuration: .glass())
@@ -176,6 +177,14 @@ final class BrowserController: UIViewController {
             if !panel.isHidden {
                 pageArea.frame.size.width -= 360
                 panel.frame = CGRect(x: pageArea.frame.maxX, y: pageArea.frame.minY, width: 360, height: pageArea.frame.height)
+            }
+        }
+        if let tools, let panel = tools.navigationController, panel.parent === self {
+            panel.view.isHidden = !isWide || fullscreen || model.current !== tools.tab
+            if !panel.view.isHidden {
+                let height = (pageArea.frame.height * 0.5).rounded()
+                pageArea.frame.size.height -= height
+                panel.view.frame = CGRect(x: pageArea.frame.minX, y: pageArea.frame.maxY, width: pageArea.frame.width, height: height)
             }
         }
         updateExtensions()
@@ -407,7 +416,10 @@ final class BrowserController: UIViewController {
             row.preferredElementSize = .medium
             tools.append(row)
         }
-        if tab.canPrint { tools.append(item("Print or Save as PDF", "printer") { [weak self] in self?.printPage(tab) }) }
+        if tab.canPrint {
+            tools.append(item("Print or Save as PDF", "printer") { [weak self] in self?.printPage(tab) })
+            tools.append(item("Developer Tools", "hammer") { [weak self] in self?.toggleTools() })
+        }
         if tab.page?.responds(to: #selector(getter: SolenTab.zoom)) == true { tools.append(item("Website Settings", "slider.horizontal.3") { [weak self] in self?.showSite(tab) }) }
         return tools
     }
@@ -557,6 +569,7 @@ final class BrowserController: UIViewController {
             key("l", .command, "Search or enter address", #selector(keyAddress)),
             key("r", .command, "Reload", #selector(keyReload)),
             key("f", .command, "Find on Page", #selector(keyFind)),
+            key("i", [.command, .alternate], "Developer Tools", #selector(keyTools)),
             key("t", [.command, .shift], "Reopen Closed Tab", #selector(keyReopen)),
             key("p", .command, "Print or Save as PDF", #selector(keyPrint)),
             key("+", .command, "Larger", #selector(keyLarger)),
@@ -579,6 +592,7 @@ final class BrowserController: UIViewController {
     @objc private func keyClose() { if let tab = model.current { model.close(tab) } }
     @objc private func keyAddress() { addressBar.beginEditing() }
     @objc private func keyReload() { model.current?.page?.reload() }
+    @objc private func keyTools() { toggleTools() }
     @objc private func keyFind() { if model.current?.address.isEmpty == false { beginFind() } }
     @objc private func keyReopen() { model.reopen() }
     @objc private func keyPrint() { if let tab = model.current, tab.canPrint, !tab.address.isEmpty { printPage(tab) } }

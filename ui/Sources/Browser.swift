@@ -83,6 +83,8 @@ final class SolenBrowser: NSObject, SolenUI {
         controller.menu(link: link, image: image, isPrivate: tab.isPrivate) + (model.tab(of: tab).map { controller.extensionMenu(link: link, image: image, tab: $0) } ?? [])
     }
 
+    func tab(_ tab: any SolenTab, didFindMatch match: Int, of count: Int) { controller.found(match, of: count, on: tab) }
+
     func downloadDidChange(_ download: [String: Any]) {
         guard let transfer = Transfer(download) else { return }
         controller.downloaded = true

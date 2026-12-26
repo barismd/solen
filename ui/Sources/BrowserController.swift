@@ -525,6 +525,10 @@ final class BrowserController: UIViewController {
         _ = find.becomeFirstResponder()
     }
 
+    func found(_ match: Int, of count: Int, on page: any SolenTab) {
+        if model.current?.page === page { findBar?.show(match, of: count) }
+    }
+
     private func endFind() {
         guard let find = findBar else { return }
         findBar = nil
@@ -592,9 +596,14 @@ final class FindBar: UIView, UITextFieldDelegate {
     private let search: (String, Bool, Bool) -> Void
     var onDone: () -> Void = {}
 
+    private let matches = UILabel()
+
     init(search: @escaping (String, Bool, Bool) -> Void) {
         self.search = search
         super.init(frame: .zero)
+        matches.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+        matches.setContentHuggingPriority(.required, for: .horizontal)
+        matches.setContentCompressionResistancePriority(.required, for: .horizontal)
         let glass = UIVisualEffectView(effect: UIGlassEffect(style: .regular))
         glass.cornerConfiguration = .capsule()
         glass.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -612,7 +621,7 @@ final class FindBar: UIView, UITextFieldDelegate {
             return button
         }
         let stack = UIStackView(arrangedSubviews: [
-            field,
+            field, matches,
             button("chevron.up", "Previous") { [weak self] in self?.run(forward: false, next: true) },
             button("chevron.down", "Next") { [weak self] in self?.run(forward: true, next: true) },
             button("xmark", "Done") { [weak self] in self?.onDone() },
@@ -624,7 +633,14 @@ final class FindBar: UIView, UITextFieldDelegate {
     }
 
     required init?(coder: NSCoder) { fatalError() }
-    private func run(forward: Bool, next: Bool) { search(field.text ?? "", forward, next) }
+    private func run(forward: Bool, next: Bool) {
+        if field.text?.isEmpty != false { matches.text = nil }
+        search(field.text ?? "", forward, next)
+    }
+    func show(_ match: Int, of count: Int) {
+        matches.text = field.text?.isEmpty != false ? nil : match > 0 ? "\(match)/\(count)" : "\(count)"
+        matches.textColor = count == 0 ? .systemRed : .secondaryLabel
+    }
     override var canBecomeFirstResponder: Bool { true }
     override func becomeFirstResponder() -> Bool { field.becomeFirstResponder() }
     func textFieldShouldReturn(_ textField: UITextField) -> Bool { run(forward: true, next: true); return false }

@@ -109,7 +109,14 @@ final class WebKitTab: NSObject, SolenTab, WKNavigationDelegate, WKUIDelegate, W
         let setup = WKFindConfiguration()
         setup.backwards = !forward
         setup.wraps = true
-        web.find(text, configuration: setup) { _ in }
+        web.find(text, configuration: setup) { [weak self] found in
+            // WebKit does not say how many there are.
+            guard let self, let data = try? JSONEncoder().encode([text]), let words = String(data: data, encoding: .utf8) else { return }
+            runScript("((document.body?.innerText ?? '').toLowerCase().split(\(words)[0].toLowerCase()).length - 1)") { [weak self] answer in
+                guard let self else { return }
+                ui?.tab?(self, didFindMatch: 0, of: found.matchFound ? max(answer.flatMap { Int($0) } ?? 1, 1) : 0)
+            }
+        }
     }
 
     func enterPictureInPicture() {

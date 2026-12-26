@@ -249,6 +249,7 @@ final class Model: ObservableObject {
         tabs = pages.map { page in
             let tab = Tab(title: page.title, address: page.address, webKit: page.webKit == true)
             tab.pinned = page.pinned == true
+            tab.icon = Icons.image(for: page.address)
             tab.group = page.group.flatMap { id in groups.contains { $0.id == id } ? id : nil }
             return tab
         }

@@ -1,0 +1,8 @@
+"NSBluetoothAlwaysUsageDescription" = "用于通过附近设备的通行密钥登录，以及供你允许的网站连接蓝牙设备。";
+"NSCameraUsageDescription" = "供你允许的网站使用相机。";
+"NSFaceIDUsageDescription" = "用于保护你存储的数据。";
+"NSLocalNetworkUsageDescription" = "供你允许的网站访问网络中的设备。";
+"NSLocationWhenInUseUsageDescription" = "供你允许的网站获取你的位置。";
+"NSMicrophoneUsageDescription" = "供你允许的网站使用麦克风。";
+"NSPhotoLibraryAddUsageDescription" = "用于将网站图片存储到你的照片。";
+"NSPhotoLibraryUsageDescription" = "用于将你的照片上传到网站。";

@@ -1,0 +1,276 @@
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios.mm b/content/browser/renderer_host/render_widget_host_view_ios.mm
+index f50ad23267..937aa4c6ba 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios.mm
+@@ -985,6 +985,16 @@ void RenderWidgetHostViewIOS::GestureEventAck(
+         Pull(0, /*released=*/false);
+       }
+       break;
++#if !BUILDFLAG(IS_IOS_TVOS)
++    case blink::WebInputEvent::Type::kGestureLongPress:
++      // Solen: a long press that does something is felt, as on Android and as
++      // in the menus that iOS opens itself.
++      if (ack_result == blink::mojom::InputEventResultState::kConsumed) {
++        [[[UIImpactFeedbackGenerator alloc]
++            initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
++      }
++      break;
++#endif
+     case blink::WebInputEvent::Type::kGesturePinchBegin:
+       may_pull_ = false;
+       Pull(0, /*released=*/false);
+diff --git a/content/browser/web_contents/web_contents_impl.cc b/content/browser/web_contents/web_contents_impl.cc
+index 0411afc986..3b40003faa 100644
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -4161,13 +4161,14 @@ const blink::web_pref::WebPreferences WebContentsImpl::ComputeWebPreferences(
+   }
+ #endif
+ 
+-#if BUILDFLAG(IS_ANDROID)
++// Solen: iOS as Android, because an iPad can ask for the page of a phone.
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
+   bool is_request_android_desktop_site = false;
+ #endif
+ 
+   if (GetController().GetVisibleEntry() &&
+       GetController().GetVisibleEntry()->GetIsOverridingUserAgent()) {
+-#if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
+     // Only ignore viewport meta tag when Request Desktop Site is used, but not
+     // in other situations where embedder changes to arbitrary mobile UA string.
+     is_request_android_desktop_site =
+diff --git a/content/shell/browser/shell_content_browser_client.cc b/content/shell/browser/shell_content_browser_client.cc
+index b18938fb91..e391e65b80 100644
+--- a/content/shell/browser/shell_content_browser_client.cc
++++ b/content/shell/browser/shell_content_browser_client.cc
+@@ -635,6 +635,10 @@ void ShellContentBrowserClient::OverrideWebPreferences(
+   // Solen: there are no tabs yet, and a second window would be invisible. Links
+   // for a new window open in the same page.
+   prefs->supports_multiple_windows = HasSolenUI();
++  // A desktop page is as wide as a desktop, except for the store, which fits.
++  if (IsExtensionStore(web_contents->GetVisibleURL())) {
++    prefs->viewport_meta_enabled = true;
++  }
+ #endif
+ 
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+diff --git a/content/shell/browser/shell_web_contents_view_delegate_ios.mm b/content/shell/browser/shell_web_contents_view_delegate_ios.mm
+index 8ea5988835..98df742852 100644
+--- a/content/shell/browser/shell_web_contents_view_delegate_ios.mm
++++ b/content/shell/browser/shell_web_contents_view_delegate_ios.mm
+@@ -45,6 +45,18 @@ NSString* SystemText(NSString* english) {
+                       table:nil];
+ }
+ 
++// Solen: an address can be thousands of letters long, and the menu gives its
++// title all the room it wants. The same length as in Chrome for iOS.
++NSString* ShortAddress(NSString* address) {
++  constexpr NSUInteger kLongest = 100;
++  if (address.length <= kLongest) {
++    return address;
++  }
++  NSRange whole = [address
++      rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, kLongest)];
++  return [[address substringWithRange:whole] stringByAppendingString:@"…"];
++}
++
+ }  // namespace
+ 
+ // A hidden button used only for creating context menus. The only way to
+@@ -192,8 +204,8 @@ NSString* SystemText(NSString* english) {
+   }
+ 
+   NSString* title =
+-      hasLink ? base::SysUTF16ToNSString(
+-                    url_formatter::FormatUrl(self->_params.link_url))
++      hasLink ? ShortAddress(base::SysUTF16ToNSString(
++                    url_formatter::FormatUrl(self->_params.link_url)))
+               : @"";
+   return [UIMenu menuWithTitle:title children:menuItems];
+ }
+diff --git a/content/shell/browser/solen_tabs_ios.h b/content/shell/browser/solen_tabs_ios.h
+index d0aa1b9049..071cfd6615 100644
+--- a/content/shell/browser/solen_tabs_ios.h
++++ b/content/shell/browser/solen_tabs_ios.h
+@@ -41,6 +41,10 @@ class Shell;
+ class WebContents;
+ struct ContextMenuParams;
+ 
++// The Chrome Web Store offers its button only to computers, but its pages fit on
++// a phone.
++bool IsExtensionStore(const GURL& url);
++
+ // Connects content::Shell, one per tab, to the user interface. Without
+ // SolenUI.framework every function but HasSolenUI() does nothing.
+ bool HasSolenUI();
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index dee6bd9824..807d176920 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -131,6 +131,8 @@
+ - (void)barMoved:(CGFloat)part;
+ // Without loading the page again.
+ - (void)useDesktopSite:(BOOL)desktopSite;
++// Whether this page is asked for as the kind of device that this one is not.
++- (BOOL)isOtherSite:(const GURL&)url;
+ @property(nonatomic) BOOL crashed;
+ // The address of a page that was removed because it needed too much memory.
+ @property(nonatomic, copy) NSString* removedAddress;
+@@ -194,11 +196,23 @@ class TabObserver : public WebContentsObserver {
+   void DidChangeVisibleSecurityState() override { [tab_ changed]; }
+   void DidStartLoading() override { [tab_ changed]; }
+   void DidStopLoading() override { [tab_ changed]; }
++  // What the interface opens says this itself.
++  void DidStartNavigation(NavigationHandle* handle) override {
++    if (handle->IsInPrimaryMainFrame() && !handle->IsSameDocument() &&
++        handle->IsRendererInitiated()) {
++      handle->SetIsOverridingUserAgent([tab_ isOtherSite:handle->GetURL()]);
++    }
++  }
+   void DidFinishNavigation(NavigationHandle* handle) override {
+     if (handle->IsInPrimaryMainFrame() && handle->HasCommitted()) {
+       if (!handle->GetURL().IsAboutBlank()) {
+         tab_.removedAddress = nil;
+       }
++      if (in_store_ != IsExtensionStore(handle->GetURL())) {
++        in_store_ = !in_store_;
++        // The store has the width of the screen also as a desktop page.
++        web_contents()->NotifyPreferencesChanged();
++      }
+       tab_.crashed = tab_.removedAddress != nil;
+       if (!handle->IsSameDocument()) {
+         tab_.failure = handle->IsErrorPage() ? handle->GetNetErrorCode() : 0;
+@@ -313,6 +327,7 @@ class TabObserver : public WebContentsObserver {
+   int players_ = 0;
+   // Counts the pages of this tab.
+   int documents_ = 0;
++  bool in_store_ = false;
+   base::WeakPtrFactory<TabObserver> weak_factory_{this};
+ };
+ 
+@@ -365,6 +380,13 @@ bool HasSolenUI() {
+   return GetUi().ui != nil;
+ }
+ 
++bool IsExtensionStore(const GURL& url) {
++  return url.SchemeIsHTTPOrHTTPS() &&
++         (url.host() == "chromewebstore.google.com" ||
++          (url.host() == "chrome.google.com" &&
++           url.path().starts_with("/webstore")));
++}
++
+ std::u16string SolenText(const std::string& english) {
+   NSString* key = base::SysUTF8ToNSString(english);
+   NSBundle* words = [NSBundle bundleForClass:[(NSObject*)GetUi().ui class]];
+@@ -1097,6 +1119,26 @@ bool IsDesktopByDefault() {
+   return ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_TABLET;
+ }
+ 
++// Lets the pages of a tab be asked for as the kind of device that this one is
++// not. Being ready for it changes nothing, as in Chrome for Android.
++void PrepareOtherSite(WebContents* contents) {
++  const bool desktop = !IsDesktopByDefault();
++  blink::UserAgentOverride ua = blink::UserAgentOverride::UserAgentOnly(
++      base::StrCat({"Mozilla/5.0 (",
++                    desktop ? "Macintosh; Intel Mac OS X 10_15_7"
++                            : "Linux; Android 10; K",
++                    ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/",
++                    version_info::GetMajorVersionNumber(),
++                    desktop ? ".0.0.0 Safari/537.36"
++                            : ".0.0.0 Mobile Safari/537.36"}));
++  blink::UserAgentMetadata metadata = GetShellUserAgentMetadata();
++  metadata.platform = desktop ? "macOS" : "Android";
++  metadata.model = "";
++  metadata.mobile = !desktop;
++  ua.ua_metadata_override = metadata;
++  contents->SetUserAgentOverride(ua, /*override_in_new_tabs=*/false);
++}
++
+ // The DevTools protocol for the interface.
+ class SolenDebugger : public DevToolsAgentHostClient {
+  public:
+@@ -1146,9 +1188,7 @@ class SolenDebugger : public DevToolsAgentHostClient {
+     const GURL origin =
+         url.SchemeIsBlob() ? url::Origin::Create(url).GetURL() : url;
+     if (origin.SchemeIsHTTPOrHTTPS()) {
+-      return origin.host() != "chromewebstore.google.com" &&
+-             !(origin.host() == "chrome.google.com" &&
+-               origin.path().starts_with("/webstore"));
++      return !IsExtensionStore(origin);
+     }
+     return !is_webui &&
+            (origin.is_empty() || origin.SchemeIs(url::kAboutScheme) ||
+@@ -1249,6 +1289,7 @@ void LoadPicture(RenderFrameHost* frame,
+   if ((self = [super init])) {
+     _shell = shell;
+     _desktopSite = content::IsDesktopByDefault();
++    content::PrepareOtherSite(shell->web_contents());
+     _view = shell->web_contents()->GetNativeView().Get();
+     // A tab that opens in the background is laid out before it is ever shown.
+     if (CGRectIsEmpty(_view.frame)) {
+@@ -1362,32 +1403,18 @@ void LoadPicture(RenderFrameHost* frame,
+   [self useDesktopSite:desktopSite];
+   content::NavigationController& controller = [self contents]->GetController();
+   if (content::NavigationEntry* entry = controller.GetLastCommittedEntry()) {
+-    entry->SetIsOverridingUserAgent(desktopSite !=
+-                                    content::IsDesktopByDefault());
++    entry->SetIsOverridingUserAgent([self isOtherSite:entry->GetURL()]);
+     controller.LoadOriginalRequestURL();
+   }
+ }
+ 
+ - (void)useDesktopSite:(BOOL)desktopSite {
+   _desktopSite = desktopSite;
+-  const bool overrides = desktopSite != content::IsDesktopByDefault();
+-  blink::UserAgentOverride ua;
+-  if (overrides) {
+-    ua = blink::UserAgentOverride::UserAgentOnly(base::StrCat(
+-        {"Mozilla/5.0 (",
+-         desktopSite ? "Macintosh; Intel Mac OS X 10_15_7"
+-                     : "Linux; Android 10; K",
+-         ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/",
+-         version_info::GetMajorVersionNumber(),
+-         desktopSite ? ".0.0.0 Safari/537.36"
+-                     : ".0.0.0 Mobile Safari/537.36"}));
+-    blink::UserAgentMetadata metadata = content::GetShellUserAgentMetadata();
+-    metadata.platform = desktopSite ? "macOS" : "Android";
+-    metadata.model = "";
+-    metadata.mobile = !desktopSite;
+-    ua.ua_metadata_override = metadata;
+-  }
+-  [self contents]->SetUserAgentOverride(ua, /*override_in_new_tabs=*/false);
++}
++
++- (BOOL)isOtherSite:(const GURL&)url {
++  const bool desktop = _desktopSite || content::IsExtensionStore(url);
++  return desktop != content::IsDesktopByDefault();
+ }
+ 
+ - (void)load:(NSString*)address {
+@@ -1398,7 +1425,7 @@ void LoadPicture(RenderFrameHost* frame,
+   content::NavigationController::LoadURLParams params(url);
+   params.transition_type = ui::PageTransitionFromInt(
+       ui::PAGE_TRANSITION_TYPED | ui::PAGE_TRANSITION_FROM_ADDRESS_BAR);
+-  if (_desktopSite != content::IsDesktopByDefault()) {
++  if ([self isOtherSite:url]) {
+     params.override_user_agent =
+         content::NavigationController::UA_OVERRIDE_TRUE;
+   }
+@@ -1759,12 +1786,13 @@ void LoadPicture(RenderFrameHost* frame,
+   GURL url(base::SysNSStringToUTF8(address));
+   ui.opening = true;
+   content::Shell* shell = content::Shell::CreateNewWindow(
+-      context, url.is_valid() ? url : GURL("about:blank"), nullptr,
+-      gfx::Size(),
++      context, GURL(), nullptr, gfx::Size(),
+       isPrivate ? std::make_optional(content::GetSolenPrivateSession())
+                 : std::nullopt);
+   ui.opening = false;
+-  return content::TabFor(shell);
++  SolenTabImpl* tab = content::TabFor(shell);
++  [tab load:url.is_valid() ? address : @"about:blank"];
++  return tab;
+ }
+ 
+ - (id<SolenTab>)openTabWithPast:(NSData*)past

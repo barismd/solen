@@ -1,0 +1,8 @@
+"NSBluetoothAlwaysUsageDescription" = "Om in te loggen met de passkey van een apparaat in de buurt, en voor websites die van jou Bluetooth-apparaten mogen gebruiken.";
+"NSCameraUsageDescription" = "Voor websites die van jou de camera mogen gebruiken.";
+"NSFaceIDUsageDescription" = "Beveiligt je bewaarde gegevens.";
+"NSLocalNetworkUsageDescription" = "Voor websites die van jou apparaten in je netwerk mogen bereiken.";
+"NSLocationWhenInUseUsageDescription" = "Voor websites die van jou je locatie mogen zien.";
+"NSMicrophoneUsageDescription" = "Voor websites die van jou de microfoon mogen gebruiken.";
+"NSPhotoLibraryAddUsageDescription" = "Om afbeeldingen van websites in je foto’s te bewaren.";
+"NSPhotoLibraryUsageDescription" = "Om je foto’s naar websites te uploaden.";

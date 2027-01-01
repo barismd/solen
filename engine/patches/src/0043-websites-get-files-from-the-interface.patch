@@ -1,0 +1,155 @@
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index 843a4f30f5..92c287ec88 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -89,6 +89,7 @@
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/size.h"
+ #include "ui/gfx/native_ui_types.h"
++#include "ui/shell_dialogs/select_file_dialog_ios.h"
+ #include "url/gurl.h"
+ #include "url/origin.h"
+ #include "url/scheme_host_port.h"
+@@ -453,6 +454,27 @@ void StartSolenUI(const GURL& incoming) {
+                   });
+                 }];
+   }
++  if ([ui.ui respondsToSelector:@selector(chooseFiles:
++                                              types:name:inPlace:completion:)]) {
++    ui::SetFileChooserIOS(^(ui::SelectFileDialog::Type type,
++                            NSArray<UTType*>* types, NSString* name,
++                            bool in_place,
++                            void (^done)(NSArray<NSURL*>*)) {
++      SolenFiles kind = SolenFilesFolder;
++      if (type == ui::SelectFileDialog::SELECT_OPEN_FILE) {
++        kind = SolenFilesOne;
++      } else if (type == ui::SelectFileDialog::SELECT_OPEN_MULTI_FILE) {
++        kind = SolenFilesMany;
++      } else if (type == ui::SelectFileDialog::SELECT_SAVEAS_FILE) {
++        kind = SolenFilesSave;
++      }
++      [GetUi().ui chooseFiles:kind
++                        types:[types valueForKey:@"identifier"]
++                         name:name
++                      inPlace:in_place
++                   completion:done];
++    });
++  }
+   [ui.ui startWithAddress:address.SchemeIsHTTPOrHTTPS() ||
+                               address.SchemeIs("solen")
+                               ? base::SysUTF8ToNSString(address.spec())
+diff --git a/content/shell/browser/solen_ui_api.h b/content/shell/browser/solen_ui_api.h
+index ae25dfa364..fdf04cf8fd 100644
+--- a/content/shell/browser/solen_ui_api.h
++++ b/content/shell/browser/solen_ui_api.h
+@@ -152,6 +152,13 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+                                      popup:(BOOL)popup;
+ @end
+ 
++typedef NS_ENUM(NSInteger, SolenFiles) {
++  SolenFilesOne = 0,
++  SolenFilesMany = 1,
++  SolenFilesFolder = 2,
++  SolenFilesSave = 3,
++};
++
+ // Implemented by the class `SolenBrowser`.
+ @protocol SolenUI <NSObject>
+ - (instancetype)initWithEngine:(id<SolenEngine>)engine;
+@@ -201,6 +208,14 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ // total (bytes, 0 if unknown), and state: "running", "paused", "done",
+ // "interrupted" (can be resumed), "failed" or "cancelled".
+ - (void)downloadDidChange:(NSDictionary<NSString*, id>*)download;
++// A page asks for files. `types`: identifiers of uniform types, empty for all.
++// `name` is the suggested one. `inPlace`: the page keeps the files and may
++// change them; otherwise copies are enough. Without files it was cancelled.
++- (void)chooseFiles:(SolenFiles)kind
++              types:(NSArray<NSString*>*)types
++               name:(NSString*)name
++            inPlace:(BOOL)inPlace
++         completion:(void (^)(NSArray<NSURL*>* files))completion;
+ // The page called window.print(). A printOnPaper: from within this call prints
+ // the frame that did.
+ - (void)tabWantsToPrint:(id<SolenTab>)tab;
+diff --git a/ui/shell_dialogs/select_file_dialog_ios.h b/ui/shell_dialogs/select_file_dialog_ios.h
+index 5d8385b2f3..fafab909e2 100644
+--- a/ui/shell_dialogs/select_file_dialog_ios.h
++++ b/ui/shell_dialogs/select_file_dialog_ios.h
+@@ -5,6 +5,8 @@
+ #ifndef UI_SHELL_DIALOGS_SELECT_FILE_DIALOG_IOS_H_
+ #define UI_SHELL_DIALOGS_SELECT_FILE_DIALOG_IOS_H_
+ 
++#import <Foundation/Foundation.h>
++
+ #include <memory>
+ 
+ #include "base/files/file_path.h"
+@@ -14,9 +16,21 @@
+ #include "ui/shell_dialogs/select_file_dialog.h"
+ 
+ @class NativeFileDialog;
++@class UTType;
+ 
+ namespace ui {
+ 
++// Solen: shows the sheets in place of this class. `types` is empty for all
++// files, `name` is the suggested one. `in_place` is for a website that keeps
++// the file and may write to it; others only need a copy. No files: cancelled.
++using FileChooserIOS =
++    void (^)(SelectFileDialog::Type type,
++             NSArray<UTType*>* types,
++             NSString* name,
++             bool in_place,
++             void (^done)(NSArray<NSURL*>* files));
++SHELL_DIALOGS_EXPORT void SetFileChooserIOS(FileChooserIOS chooser);
++
+ // Implementation of SelectFileDialog that shows iOS dialogs for choosing a
+ // file or folder.
+ class SelectFileDialogImpl : public SelectFileDialog {
+diff --git a/ui/shell_dialogs/select_file_dialog_ios.mm b/ui/shell_dialogs/select_file_dialog_ios.mm
+index 1f2c9e41c5..4e23b45fbc 100644
+--- a/ui/shell_dialogs/select_file_dialog_ios.mm
++++ b/ui/shell_dialogs/select_file_dialog_ios.mm
+@@ -110,6 +110,16 @@
+ 
+ namespace ui {
+ 
++namespace {
++
++FileChooserIOS __strong g_file_chooser = nil;
++
++}  // namespace
++
++void SetFileChooserIOS(FileChooserIOS chooser) {
++  g_file_chooser = chooser;
++}
++
+ SelectFileDialogImpl::SelectFileDialogImpl(
+     Listener* listener,
+     std::unique_ptr<ui::SelectFilePolicy> policy)
+@@ -176,6 +186,25 @@ void SelectFileDialogImpl::SelectFileImpl(
+     allows_other_file_types = true;
+   }
+ 
++  if (g_file_chooser) {
++    const base::WeakPtr<SelectFileDialogImpl> dialog =
++        weak_factory_.GetWeakPtr();
++    const bool is_multi = has_multiple_file_type_choices_;
++    g_file_chooser(
++        type, allows_other_file_types ? @[] : file_uttype_lists,
++        base::SysUTF8ToNSString(default_path.BaseName().value()),
++        /*in_place=*/caller != nullptr, ^(NSArray<NSURL*>* files) {
++          std::vector<base::FilePath> paths;
++          for (NSURL* file in files) {
++            paths.push_back(base::apple::NSURLToFilePath(file));
++          }
++          if (dialog) {
++            dialog->FileWasSelected(is_multi, paths.empty(), paths, 0);
++          }
++        });
++    return;
++  }
++
+   UIViewController* controller = gfx_window.Get().rootViewController;
+   native_file_dialog_ =
+       [[NativeFileDialog alloc] initWithDialog:weak_factory_.GetWeakPtr()

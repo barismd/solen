@@ -1,0 +1,105 @@
+diff --git a/components/memory_pressure/system_memory_pressure_evaluator_mac.cc b/components/memory_pressure/system_memory_pressure_evaluator_mac.cc
+index dd97755..f10f1f5 100644
+--- a/components/memory_pressure/system_memory_pressure_evaluator_mac.cc
++++ b/components/memory_pressure/system_memory_pressure_evaluator_mac.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <sys/sysctl.h>
+ 
++#include <atomic>
+ #include <cstddef>
+ 
+ #include "base/check_op.h"
+@@ -22,6 +23,10 @@ namespace {
+ // level signal from the OS is not always an accurate or useful signal.
+ BASE_FEATURE(kSkipModerateMemoryPressureLevelMac,
+              base::FEATURE_DISABLED_BY_DEFAULT);
++// Solen: iOS may refuse the sysctl below to apps, but it sends the events. This
++// is what the last one said.
++std::atomic<int> g_last_event = DISPATCH_MEMORYPRESSURE_NORMAL;
++
+ }  // namespace
+ 
+ base::MemoryPressureLevel
+@@ -60,7 +65,14 @@ SystemMemoryPressureEvaluator::SystemMemoryPressureEvaluator(
+ 
+   // Attach an event handler to the memory pressure event source.
+   if (memory_level_event_source_.get()) {
+-    dispatch_source_set_event_handler(memory_level_event_source_.get(), ^{
++    dispatch_source_t source = memory_level_event_source_.get();
++    dispatch_source_set_event_handler(source, ^{
++      const uintptr_t events = dispatch_source_get_data(source);
++      g_last_event = events & DISPATCH_MEMORYPRESSURE_CRITICAL
++                         ? DISPATCH_MEMORYPRESSURE_CRITICAL
++                     : events & DISPATCH_MEMORYPRESSURE_WARN
++                         ? DISPATCH_MEMORYPRESSURE_WARN
++                         : DISPATCH_MEMORYPRESSURE_NORMAL;
+       task_runner->PostTask(
+           FROM_HERE,
+           base::BindRepeating(
+@@ -87,10 +99,12 @@ SystemMemoryPressureEvaluator::~SystemMemoryPressureEvaluator() {
+ int SystemMemoryPressureEvaluator::GetMacMemoryPressureLevel() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   // Get the raw memory pressure level from macOS.
+-  int mac_memory_pressure_level;
++  int mac_memory_pressure_level = 0;
+   size_t length = sizeof(int);
+-  sysctlbyname("kern.memorystatus_vm_pressure_level",
+-               &mac_memory_pressure_level, &length, nullptr, 0);
++  if (sysctlbyname("kern.memorystatus_vm_pressure_level",
++                   &mac_memory_pressure_level, &length, nullptr, 0) != 0) {
++    return g_last_event;
++  }
+ 
+   return mac_memory_pressure_level;
+ }
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index be1ee17..2dd64a9 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -23,7 +23,9 @@
+ #include "base/memory/ref_counted.h"
+ #include "base/no_destructor.h"
+ #include "base/scoped_observation.h"
++#include "base/memory/memory_pressure_level.h"
+ #include "base/memory/weak_ptr.h"
++#include "base/memory_coordinator/memory_pressure_source.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_view_util.h"
+ #include "base/strings/sys_string_conversions.h"
+@@ -113,6 +115,13 @@ namespace content {
+ 
+ namespace {
+ 
++// Everything the engine keeps only to be faster next time. iOS ends the apps
++// that use most, first of all those in the background.
++void FreeCaches() {
++  base::SetMemoryPressureLevel(base::MEMORY_PRESSURE_LEVEL_CRITICAL);
++  base::SetMemoryPressureLevel(base::MEMORY_PRESSURE_LEVEL_NONE);
++}
++
+ constexpr NSInteger kNoTabId = -1;
+ 
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+@@ -397,6 +406,21 @@ void StartSolenUI(const GURL& incoming) {
+     address = first->web_contents()->GetVisibleURL();
+   }
+   ui.started = true;
++  for (NSNotificationName name in @[
++         UIApplicationDidReceiveMemoryWarningNotification,
++         UIApplicationDidEnterBackgroundNotification
++       ]) {
++    [NSNotificationCenter.defaultCenter
++        addObserverForName:name
++                    object:nil
++                     queue:NSOperationQueue.mainQueue
++                usingBlock:^(NSNotification* note) {
++                  // The interface closes pages first.
++                  dispatch_async(dispatch_get_main_queue(), ^{
++                    FreeCaches();
++                  });
++                }];
++  }
+   [ui.ui startWithAddress:address.SchemeIsHTTPOrHTTPS() ||
+                               address.SchemeIs("solen")
+                               ? base::SysUTF8ToNSString(address.spec())

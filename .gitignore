@@ -1,0 +1,4 @@
+/chromium/
+/depot_tools/
+*.ipa
+__pycache__/

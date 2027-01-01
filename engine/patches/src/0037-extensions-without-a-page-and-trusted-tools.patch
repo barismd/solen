@@ -1,0 +1,672 @@
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index 2dd64a9f4b..74defc9bfa 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -790,8 +790,11 @@ namespace {
+ class SolenDebugger : public DevToolsAgentHostClient {
+  public:
+   using Receive = void (^)(NSString* _Nullable);
+-  SolenDebugger(WebContents* contents, Receive receive)
+-      : host_(DevToolsAgentHost::GetOrCreateFor(contents)), receive_(receive) {
++  // `trusted`: Solen's own developer tools, which may examine every page.
++  SolenDebugger(WebContents* contents, bool trusted, Receive receive)
++      : host_(DevToolsAgentHost::GetOrCreateFor(contents)),
++        trusted_(trusted),
++        receive_(receive) {
+     attached_ = host_->AttachClient(this);
+   }
+   ~SolenDebugger() override {
+@@ -818,14 +821,17 @@ class SolenDebugger : public DevToolsAgentHostClient {
+       }
+     });
+   }
+-  // Extensions talk through this connection, so it has the limits that Chrome
+-  // sets for them: no local files, no other targets, and only websites, but not
+-  // the store that installs extensions.
+-  bool IsTrusted() override { return false; }
++  // Extensions have the limits that Chrome sets for them: no local files, no
++  // other targets, and only websites, but not the store that installs
++  // extensions.
++  bool IsTrusted() override { return trusted_; }
+   bool MayReadLocalFiles() override { return false; }
+   bool MayWriteLocalFiles() override { return false; }
+   bool AllowUnsafeOperations() override { return false; }
+   bool MayAttachToURL(const GURL& url, bool is_webui) override {
++    if (trusted_) {
++      return true;
++    }
+     const GURL origin =
+         url.SchemeIsBlob() ? url::Origin::Create(url).GetURL() : url;
+     if (origin.SchemeIsHTTPOrHTTPS()) {
+@@ -859,6 +865,7 @@ class SolenDebugger : public DevToolsAgentHostClient {
+ 
+  private:
+   scoped_refptr<DevToolsAgentHost> host_;
++  const bool trusted_;
+   Receive receive_;
+   bool attached_ = false;
+ };
+@@ -1121,12 +1128,21 @@ class SolenDebugger : public DevToolsAgentHostClient {
+ }
+ 
+ - (BOOL)attachDebugger:(void (^)(NSString* _Nullable message))receive {
++  return [self attachDebugger:receive trusted:false];
++}
++
++- (BOOL)attachTools:(void (^)(NSString* _Nullable message))receive {
++  return [self attachDebugger:receive trusted:true];
++}
++
++- (BOOL)attachDebugger:(void (^)(NSString* _Nullable message))receive
++               trusted:(bool)trusted {
+   _debugger.reset();
+   if (!_shell) {
+     return NO;
+   }
+-  _debugger =
+-      std::make_unique<content::SolenDebugger>([self contents], receive);
++  _debugger = std::make_unique<content::SolenDebugger>([self contents], trusted,
++                                                       receive);
+   return _debugger->attached();
+ }
+ 
+@@ -1330,7 +1346,7 @@ class SolenDebugger : public DevToolsAgentHostClient {
+       NSString* name = content::ToNSString(key);
+       if (value.is_bool()) {
+         values[name] = @(value.GetBool());
+-      } else {
++      } else if (value.is_string()) {
+         values[name] = content::ToNSString(value.GetString());
+       }
+     }
+@@ -1365,6 +1381,13 @@ class SolenDebugger : public DevToolsAgentHostClient {
+   }
+ }
+ 
++- (void)setExtension:(NSString*)extensionId userScripts:(BOOL)allowed {
++  if (solen::ExtensionsEnabled()) {
++    solen::SetExtensionUserScripts(base::SysNSStringToUTF8(extensionId),
++                                   allowed);
++  }
++}
++
+ - (void)removeExtension:(NSString*)extensionId {
+   if (solen::ExtensionsEnabled()) {
+     solen::RemoveExtension(base::SysNSStringToUTF8(extensionId));
+diff --git a/content/shell/browser/solen_ui_api.h b/content/shell/browser/solen_ui_api.h
+index c8c2850312..6c409a7db5 100644
+--- a/content/shell/browser/solen_ui_api.h
++++ b/content/shell/browser/solen_ui_api.h
+@@ -79,6 +79,8 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ // Chromium's DevTools protocol, one JSON object per message. `receive` gets
+ // answers and events; nil says that the page is gone. Returns whether it worked.
+ - (BOOL)attachDebugger:(void (^)(NSString* _Nullable message))receive;
++// The same without the limits of extensions, for the developer tools.
++- (BOOL)attachTools:(void (^)(NSString* _Nullable message))receive;
+ - (void)sendToDebugger:(NSString*)message;
+ - (void)detachDebugger;
+ @end
+@@ -114,6 +116,8 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+               completion:(void (^)(NSString* _Nullable extensionId,
+                                    NSString* _Nullable error))completion;
+ - (void)setExtension:(NSString*)extensionId enabled:(BOOL)enabled;
++// chrome.userScripts, for scripts that the user gave to the extension.
++- (void)setExtension:(NSString*)extensionId userScripts:(BOOL)allowed;
+ - (void)removeExtension:(NSString*)extensionId;
+ // `arguments`: a JSON array. `extensionId` nil: every extension that listens.
+ // `url` nil: no host check.
+diff --git a/solen/extensions/BUILD.gn b/solen/extensions/BUILD.gn
+index 36714bea84..20a5d00422 100644
+--- a/solen/extensions/BUILD.gn
++++ b/solen/extensions/BUILD.gn
+@@ -49,6 +49,8 @@ source_set("browser") {
+     "solen_extensions_browser_client.h",
+     "solen_functions.cc",
+     "solen_functions.h",
++    "solen_managed_storage.cc",
++    "solen_managed_storage.h",
+     "solen_sync_storage.cc",
+     "solen_sync_storage.h",
+     "solen_tab_helper.cc",
+diff --git a/solen/extensions/api/_permission_features.json b/solen/extensions/api/_permission_features.json
+index 48c07bd824..84dc8af19d 100644
+--- a/solen/extensions/api/_permission_features.json
++++ b/solen/extensions/api/_permission_features.json
+@@ -37,6 +37,7 @@
+   "downloads.open": {"channel": "stable", "extension_types": ["extension"]},
+   "downloads.shelf": {"channel": "stable", "extension_types": ["extension"]},
+   "downloads.ui": {"channel": "stable", "extension_types": ["extension"]},
++  "favicon": {"channel": "stable", "extension_types": ["extension"]},
+   "fontSettings": {
+     "channel": "stable",
+     "extension_types": ["extension", "legacy_packaged_app"]
+diff --git a/solen/extensions/extensions_switch.h b/solen/extensions/extensions_switch.h
+index 91856b0d9a..5fcc8291e1 100644
+--- a/solen/extensions/extensions_switch.h
++++ b/solen/extensions/extensions_switch.h
+@@ -16,6 +16,9 @@ namespace solen {
+ // <Documents>/Extensions.
+ inline constexpr char kSolenExtensions[] = "solen-extensions";
+ inline constexpr char kSolenExtensionsOff[] = "off";
++// Turns off every installed extension, as the user would. The launcher adds it
++// after starts that ended early: one of them may be the reason.
++inline constexpr char kSolenPauseExtensions[] = "solen-pause-extensions";
+ 
+ bool ExtensionsEnabled();
+ 
+diff --git a/solen/extensions/solen_extension_delegates.cc b/solen/extensions/solen_extension_delegates.cc
+index ee06643c3d..deba5efcde 100644
+--- a/solen/extensions/solen_extension_delegates.cc
++++ b/solen/extensions/solen_extension_delegates.cc
+@@ -32,6 +32,7 @@
+ #include "extensions/common/permissions/permission_set.h"
+ #include "solen/extensions/solen_bridge.h"
+ #include "solen/extensions/solen_extension_system.h"
++#include "solen/extensions/solen_managed_storage.h"
+ #include "solen/extensions/solen_sync_storage.h"
+ #include "solen/extensions/solen_tab_helper.h"
+ #include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
+@@ -382,7 +383,9 @@ class SolenMessagingDelegate : public MessagingDelegate {
+   // MessagingDelegate:
+   std::optional<base::DictValue> MaybeGetTabInfo(
+       content::WebContents* web_contents) override {
+-    SolenTabHelper* tab = SolenTabHelper::FromWebContents(web_contents);
++    // A service worker has no page.
++    SolenTabHelper* tab =
++        web_contents ? SolenTabHelper::FromWebContents(web_contents) : nullptr;
+     if (!tab) {
+       return std::nullopt;
+     }
+@@ -415,6 +418,7 @@ void SolenExtensionsAPIClient::AddAdditionalValueStoreCaches(
+              raw_ptr<ValueStoreCache, DanglingUntriaged>>* caches) {
+   // The caller deletes it on the backend sequence.
+   (*caches)[settings_namespace::SYNC] = new SolenSyncValueStoreCache(factory);
++  (*caches)[settings_namespace::MANAGED] = new SolenManagedValueStoreCache;
+ }
+ 
+ ManagementAPIDelegate* SolenExtensionsAPIClient::CreateManagementAPIDelegate()
+diff --git a/solen/extensions/solen_extension_system.cc b/solen/extensions/solen_extension_system.cc
+index 71660fa517..f4624239ca 100644
+--- a/solen/extensions/solen_extension_system.cc
++++ b/solen/extensions/solen_extension_system.cc
+@@ -41,6 +41,7 @@
+ #include "extensions/browser/extension_prefs_factory.h"
+ #include "extensions/browser/extension_registry.h"
+ #include "extensions/browser/extension_registry_factory.h"
++#include "extensions/browser/extension_util.h"
+ #include "extensions/browser/extensions_browser_client.h"
+ #include "extensions/browser/install_flag.h"
+ #include "extensions/browser/load_error_reporter.h"
+@@ -57,7 +58,11 @@
+ #include "extensions/common/extension.h"
+ #include "extensions/common/file_util.h"
+ #include "extensions/common/manifest_constants.h"
++#include "extensions/common/mojom/api_permission_id.mojom.h"
+ #include "extensions/common/mojom/manifest.mojom.h"
++#include "extensions/common/permissions/permissions_data.h"
++#include "extensions/common/user_scripts_allowed_state.h"
++#include "solen/extensions/extensions_switch.h"
+ #include "solen/extensions/solen_bridge.h"
+ #include "third_party/zlib/google/zip.h"
+ 
+@@ -282,6 +287,8 @@ void SolenExtensionSystem::OnFolderRead(std::vector<Candidate> candidates) {
+   });
+   std::set<ExtensionId> seen;
+   ExtensionPrefs* prefs = ExtensionPrefs::Get(browser_context_);
++  const bool pause = base::CommandLine::ForCurrentProcess()->HasSwitch(
++      solen::kSolenPauseExtensions);
+   for (Candidate& candidate : candidates) {
+     if (!candidate.extension) {
+       LogFailed(candidate.path, candidate.error);
+@@ -292,6 +299,12 @@ void SolenExtensionSystem::OnFolderRead(std::vector<Candidate> candidates) {
+       LogFailed(candidate.path, u"another folder has the same extension");
+       continue;
+     }
++    if (pause) {
++      // Also for one that is not installed yet: installing it may be what ended
++      // Solen.
++      prefs->AddDisableReason(extension.id(),
++                              disable_reason::DISABLE_USER_ACTION);
++    }
+     std::string stamp;
+     const std::optional<ExtensionPrefs::InstallRecord> record =
+         prefs->GetInstalledExtensionInfo(extension.id());
+@@ -316,6 +329,9 @@ void SolenExtensionSystem::OnFolderRead(std::vector<Candidate> candidates) {
+              .from_store = IsFromStore(extension.id())},
+             InstallCallback());
+   }
++  if (pause) {
++    SavePrefs();
++  }
+   solen::NotifyExtensionsChanged();
+ }
+ 
+@@ -479,6 +495,17 @@ void SolenExtensionSystem::SetEnabled(const ExtensionId& id, bool enabled) {
+   solen::NotifyExtensionsChanged();
+ }
+ 
++void SolenExtensionSystem::SetUserScriptsAllowed(const ExtensionId& id,
++                                                 bool allowed) {
++  if (!registrar_ ||
++      !ExtensionRegistry::Get(browser_context_)->GetInstalledExtension(id)) {
++    return;
++  }
++  user_script_manager_->SetUserScriptPrefEnabled(id, allowed);
++  SavePrefs();
++  solen::NotifyExtensionsChanged();
++}
++
+ bool SolenExtensionSystem::RemoveExtension(const ExtensionId& id) {
+   std::u16string error;
+   if (!registrar_ ||
+@@ -580,7 +607,23 @@ void SolenExtensionSystem::PerformActionBasedOnOmahaAttributes(
+     const base::DictValue& attributes) {}
+ 
+ void SolenExtensionSystem::PreAddExtension(const Extension* extension,
+-                                           const Extension* old_extension) {}
++                                           const Extension* old_extension) {
++  // The interface names this permission before it installs an extension, so
++  // there is no second question as in Chrome. The user can take it back.
++  ExtensionPrefs* prefs = ExtensionPrefs::Get(browser_context_);
++  bool allowed = false;
++  if (extension->permissions_data()->HasAPIPermission(
++          mojom::APIPermissionID::kUserScripts) &&
++      !prefs->ReadPrefAsBoolean(
++          extension->id(), UserScriptManager::kUserScriptsAllowedPref,
++          &allowed)) {
++    prefs->SetBooleanPref(extension->id(),
++                          UserScriptManager::kUserScriptsAllowedPref, true);
++    // Whoever asked before this remembers the old answer.
++    SetCurrentUserScriptAllowedState(
++        util::GetBrowserContextId(browser_context_), extension->id(), true);
++  }
++}
+ 
+ void SolenExtensionSystem::OnAddNewOrUpdatedExtension(
+     const Extension* extension) {}
+diff --git a/solen/extensions/solen_extension_system.h b/solen/extensions/solen_extension_system.h
+index e378c3417d..a425d93702 100644
+--- a/solen/extensions/solen_extension_system.h
++++ b/solen/extensions/solen_extension_system.h
+@@ -48,6 +48,8 @@ class SolenExtensionSystem : public ExtensionSystem,
+                    InstallCallback callback);
+   // Kept over restarts.
+   void SetEnabled(const ExtensionId& id, bool enabled);
++  // Whether the extension may run scripts that the user gave to it.
++  void SetUserScriptsAllowed(const ExtensionId& id, bool allowed);
+   // Also deletes its folder and its data. False if there is no such extension.
+   bool RemoveExtension(const ExtensionId& id);
+   bool IsFromStore(const ExtensionId& id) const;
+diff --git a/solen/extensions/solen_extensions.cc b/solen/extensions/solen_extensions.cc
+index c1e99cd9b8..948df82d30 100644
+--- a/solen/extensions/solen_extensions.cc
++++ b/solen/extensions/solen_extensions.cc
+@@ -60,6 +60,7 @@
+ #include "extensions/browser/renderer_startup_helper.h"
+ #include "extensions/browser/service_worker/service_worker_host.h"
+ #include "extensions/browser/url_loader_factory_manager.h"
++#include "extensions/browser/user_script_manager.h"
+ #include "extensions/browser/view_type_utils.h"
+ #include "extensions/common/constants.h"
+ #include "extensions/common/extension.h"
+@@ -259,7 +260,9 @@ void AttachTab(content::WebContents* web_contents) {
+ }
+ 
+ int GetTabId(content::WebContents* web_contents) {
+-  const auto* tab = extensions::SolenTabHelper::FromWebContents(web_contents);
++  const auto* tab =
++      web_contents ? extensions::SolenTabHelper::FromWebContents(web_contents)
++                   : nullptr;
+   return tab ? tab->tab_id() : -1;
+ }
+ 
+@@ -272,7 +275,16 @@ base::ListValue DescribeExtensions() {
+   auto* registry = extensions::ExtensionRegistry::Get(context);
+   auto* system = extensions::SolenExtensionSystem::Get(context);
+   for (const auto& extension : registry->GenerateInstalledExtensionsSet()) {
++    const std::optional<bool> user_scripts =
++        extensions::UserScriptManager::IsUserScriptsAPIPermissionAvailable(
++            *extension)
++            ? std::optional<bool>(
++                  system->user_script_manager()->AreUserScriptsAllowed(
++                      *extension))
++            : std::nullopt;
+     list.Append(base::DictValue()
++                    .Set("userScripts", user_scripts ? base::Value(*user_scripts)
++                                                     : base::Value())
+                     .Set("id", extension->id())
+                     .Set("name", extension->name())
+                     .Set("version", extension->VersionString())
+@@ -310,6 +322,13 @@ void SetExtensionEnabled(const std::string& id, bool enabled) {
+   }
+ }
+ 
++void SetExtensionUserScripts(const std::string& id, bool allowed) {
++  if (content::BrowserContext* context = MainContext()) {
++    extensions::SolenExtensionSystem::Get(context)->SetUserScriptsAllowed(
++        id, allowed);
++  }
++}
++
+ void RemoveExtension(const std::string& id) {
+   if (content::BrowserContext* context = MainContext()) {
+     extensions::SolenExtensionSystem::Get(context)->RemoveExtension(id);
+diff --git a/solen/extensions/solen_extensions.h b/solen/extensions/solen_extensions.h
+index c1db89015d..5bbab5deca 100644
+--- a/solen/extensions/solen_extensions.h
++++ b/solen/extensions/solen_extensions.h
+@@ -60,7 +60,8 @@ int GetTabId(content::WebContents* web_contents);
+ // nothing for an extension that does not exist.
+ //
+ // A list of dictionaries: id, name, version, description, enabled, manifest
+-// (JSON text), path, fromStore.
++// (JSON text), path, fromStore, userScripts (whether chrome.userScripts is
++// allowed, or null if the extension does not use it).
+ base::ListValue DescribeExtensions();
+ void InstallExtension(
+     const base::FilePath& path,
+@@ -68,6 +69,7 @@ void InstallExtension(
+     base::OnceCallback<void(const std::string& id, const std::string& error)>
+         callback);
+ void SetExtensionEnabled(const std::string& id, bool enabled);
++void SetExtensionUserScripts(const std::string& id, bool allowed);
+ void RemoveExtension(const std::string& id);
+ // `arguments`: a JSON array.
+ void SendEventToExtensions(const std::string& name,
+diff --git a/solen/extensions/solen_extensions_api_provider.cc b/solen/extensions/solen_extensions_api_provider.cc
+index 391587c872..15433cda4f 100644
+--- a/solen/extensions/solen_extensions_api_provider.cc
++++ b/solen/extensions/solen_extensions_api_provider.cc
+@@ -36,6 +36,7 @@ constexpr APIPermissionInfo::InitInfo kPermissions[] = {
+     {APIPermissionID::kDownloadsOpen, "downloads.open"},
+     {APIPermissionID::kDownloadsShelf, "downloads.shelf"},
+     {APIPermissionID::kDownloadsUi, "downloads.ui"},
++    {APIPermissionID::kFavicon, "favicon"},
+     {APIPermissionID::kFontSettings, "fontSettings",
+      APIPermissionInfo::kFlagCannotBeOptional},
+     {APIPermissionID::kGeolocation, "geolocation",
+diff --git a/solen/extensions/solen_extensions_browser_client.cc b/solen/extensions/solen_extensions_browser_client.cc
+index 776505b82e..2a947ddcf4 100644
+--- a/solen/extensions/solen_extensions_browser_client.cc
++++ b/solen/extensions/solen_extensions_browser_client.cc
+@@ -4,13 +4,17 @@
+ 
+ #include "solen/extensions/solen_extensions_browser_client.h"
+ 
++#include <algorithm>
+ #include <optional>
+ #include <string>
+ #include <utility>
+ 
++#include "base/base64.h"
+ #include "base/functional/bind.h"
++#include "base/memory/ref_counted_memory.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/notreached.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/values.h"
+ #include "base/version.h"
+ #include "components/sessions/content/session_tab_helper.h"
+@@ -30,8 +34,11 @@
+ #include "extensions/browser/url_request_util.h"
+ #include "extensions/common/extension.h"
+ #include "extensions/common/features/feature_channel.h"
++#include "extensions/common/mojom/api_permission_id.mojom.h"
+ #include "extensions/common/permissions/permission_set.h"
++#include "extensions/common/permissions/permissions_data.h"
+ #include "extensions/common/url_pattern_set.h"
++#include "net/base/url_util.h"
+ #include "net/http/http_response_headers.h"
+ #include "services/network/public/cpp/resource_request.h"
+ #include "services/network/public/mojom/url_loader.mojom.h"
+@@ -362,7 +369,9 @@ void SolenExtensionsBrowserClient::CreateExtensionWebContentsObserver(
+ ExtensionWebContentsObserver*
+ SolenExtensionsBrowserClient::GetExtensionWebContentsObserver(
+     content::WebContents* web_contents) {
+-  return SolenExtensionWebContentsObserver::FromWebContents(web_contents);
++  return web_contents
++             ? SolenExtensionWebContentsObserver::FromWebContents(web_contents)
++             : nullptr;
+ }
+ 
+ void SolenExtensionsBrowserClient::GetTabAndWindowIdForWebContents(
+@@ -370,7 +379,8 @@ void SolenExtensionsBrowserClient::GetTabAndWindowIdForWebContents(
+     int* tab_id,
+     int* window_id) {
+   const sessions::SessionTabHelper* helper =
+-      sessions::SessionTabHelper::FromWebContents(web_contents);
++      web_contents ? sessions::SessionTabHelper::FromWebContents(web_contents)
++                   : nullptr;
+   *tab_id = helper ? helper->session_id().id() : -1;
+   *window_id = helper ? helper->window_id().id() : -1;
+ }
+@@ -383,6 +393,47 @@ SafeBrowsingDelegate* SolenExtensionsBrowserClient::GetSafeBrowsingDelegate() {
+   return &safe_browsing_delegate_;
+ }
+ 
++void SolenExtensionsBrowserClient::GetFavicon(
++    content::BrowserContext* browser_context,
++    const Extension* extension,
++    const GURL& url,
++    base::CancelableTaskTracker* tracker,
++    base::OnceCallback<void(scoped_refptr<base::RefCountedMemory> bitmap_data)>
++        callback) const {
++  // _favicon/?pageUrl=https://example.com&size=32
++  std::string page;
++  if (!extension->permissions_data()->HasAPIPermission(
++          mojom::APIPermissionID::kFavicon) ||
++      !net::GetValueForKeyInQuery(url, "pageUrl", &page)) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  std::string text;
++  int size = 0;
++  if (!net::GetValueForKeyInQuery(url, "size", &text) ||
++      !base::StringToInt(text, &size)) {
++    size = 16;
++  }
++  solen::CallInterface(
++      "solen.favicon",
++      base::ListValue().Append(page).Append(std::clamp(size, 16, 256)),
++      extension->id(), /*tab_id=*/-1, /*user_gesture=*/false,
++      base::BindOnce(
++          [](base::OnceCallback<void(scoped_refptr<base::RefCountedMemory>)>
++                 callback,
++             std::optional<base::ListValue> result, const std::string& error) {
++            std::string png;
++            if (!result || result->empty() || !(*result)[0].is_string() ||
++                !base::Base64Decode((*result)[0].GetString(), &png)) {
++              std::move(callback).Run(nullptr);
++              return;
++            }
++            std::move(callback).Run(
++                base::MakeRefCounted<base::RefCountedString>(std::move(png)));
++          },
++          std::move(callback)));
++}
++
+ std::string SolenExtensionsBrowserClient::GetApplicationLocale() {
+   return locale_;
+ }
+diff --git a/solen/extensions/solen_extensions_browser_client.h b/solen/extensions/solen_extensions_browser_client.h
+index 3879e714bc..a452ce458e 100644
+--- a/solen/extensions/solen_extensions_browser_client.h
++++ b/solen/extensions/solen_extensions_browser_client.h
+@@ -9,7 +9,10 @@
+ #include <string>
+ #include <vector>
+ 
++#include "base/functional/callback_forward.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/memory/ref_counted_memory.h"
++#include "base/memory/scoped_refptr.h"
+ #include "extensions/browser/extensions_browser_client.h"
+ #include "extensions/browser/safe_browsing_delegate.h"
+ #include "extensions/browser/updater/null_extension_cache.h"
+@@ -134,6 +137,13 @@ class SolenExtensionsBrowserClient : public ExtensionsBrowserClient {
+                                        int* window_id) override;
+   KioskDelegate* GetKioskDelegate() override;
+   SafeBrowsingDelegate* GetSafeBrowsingDelegate() override;
++  void GetFavicon(
++      content::BrowserContext* browser_context,
++      const Extension* extension,
++      const GURL& url,
++      base::CancelableTaskTracker* tracker,
++      base::OnceCallback<void(scoped_refptr<base::RefCountedMemory>
++                                  bitmap_data)> callback) const override;
+   std::string GetApplicationLocale() override;
+   bool IsExtensionEnabled(const ExtensionId& extension_id,
+                           content::BrowserContext* context) const override;
+diff --git a/solen/extensions/solen_extensions_client.cc b/solen/extensions/solen_extensions_client.cc
+index 41f5e11010..f2f8127630 100644
+--- a/solen/extensions/solen_extensions_client.cc
++++ b/solen/extensions/solen_extensions_client.cc
+@@ -19,6 +19,7 @@
+ #include "extensions/common/permissions/permissions_info.h"
+ #include "extensions/common/url_pattern.h"
+ #include "extensions/common/url_pattern_set.h"
++#include "extensions/common/user_scripts_availability.h"
+ #include "solen/extensions/solen_extensions_api_provider.h"
+ 
+ namespace extensions {
+@@ -75,6 +76,9 @@ SolenExtensionsClient::SolenExtensionsClient()
+       webstore_update_url_(extension_urls::kChromeWebstoreUpdateURL) {
+   AddAPIProvider(std::make_unique<CoreExtensionsAPIProvider>());
+   AddAPIProvider(std::make_unique<SolenExtensionsAPIProvider>());
++  // Without it chrome.userScripts never exists.
++  SetFeatureDelegatedAvailabilityCheckMap(
++      user_scripts_availability::CreateAvailabilityCheckMap());
+ }
+ 
+ SolenExtensionsClient::~SolenExtensionsClient() = default;
+diff --git a/solen/extensions/solen_managed_storage.cc b/solen/extensions/solen_managed_storage.cc
+new file mode 100644
+index 0000000000..3b190b6d4b
+--- /dev/null
++++ b/solen/extensions/solen_managed_storage.cc
+@@ -0,0 +1,73 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "solen/extensions/solen_managed_storage.h"
++
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/values.h"
++#include "components/value_store/value_store.h"
++#include "extensions/common/extension.h"
++
++namespace extensions {
++
++namespace {
++
++class EmptyStore : public value_store::ValueStore {
++ public:
++  size_t GetBytesInUse(const std::string& key) override { return 0; }
++  size_t GetBytesInUse(const std::vector<std::string>& keys) override {
++    return 0;
++  }
++  size_t GetBytesInUse() override { return 0; }
++  ReadResult GetKeys() override { return Nothing(); }
++  ReadResult Get(const std::string& key) override { return Nothing(); }
++  ReadResult Get(const std::vector<std::string>& keys) override {
++    return Nothing();
++  }
++  ReadResult Get() override { return Nothing(); }
++  WriteResult Set(WriteOptions options,
++                  const std::string& key,
++                  const base::Value& value) override {
++    return Refused();
++  }
++  WriteResult Set(WriteOptions options,
++                  const base::DictValue& values) override {
++    return Refused();
++  }
++  WriteResult Remove(const std::string& key) override { return Refused(); }
++  WriteResult Remove(const std::vector<std::string>& keys) override {
++    return Refused();
++  }
++  WriteResult Clear() override { return Refused(); }
++
++ private:
++  static ReadResult Nothing() {
++    return ReadResult(base::DictValue(), Status());
++  }
++  static WriteResult Refused() {
++    return WriteResult(Status(READ_ONLY, "This is a read-only store."));
++  }
++};
++
++}  // namespace
++
++SolenManagedValueStoreCache::SolenManagedValueStoreCache() = default;
++
++SolenManagedValueStoreCache::~SolenManagedValueStoreCache() = default;
++
++void SolenManagedValueStoreCache::RunWithValueStoreForExtension(
++    StorageCallback callback,
++    scoped_refptr<const Extension> extension) {
++  EmptyStore store;
++  std::move(callback).Run(&store);
++}
++
++void SolenManagedValueStoreCache::DeleteStorageSoon(
++    const ExtensionId& extension_id) {}
++
++}  // namespace extensions
+diff --git a/solen/extensions/solen_managed_storage.h b/solen/extensions/solen_managed_storage.h
+new file mode 100644
+index 0000000000..55eb56a5a1
+--- /dev/null
++++ b/solen/extensions/solen_managed_storage.h
+@@ -0,0 +1,32 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef SOLEN_EXTENSIONS_SOLEN_MANAGED_STORAGE_H_
++#define SOLEN_EXTENSIONS_SOLEN_MANAGED_STORAGE_H_
++
++#include "extensions/browser/api/storage/value_store_cache.h"
++#include "extensions/common/extension_id.h"
++
++namespace extensions {
++
++// chrome.storage.managed of a browser that no company manages: it is empty and
++// cannot be written. Without it extensions wait and ask again and again.
++class SolenManagedValueStoreCache : public ValueStoreCache {
++ public:
++  SolenManagedValueStoreCache();
++  SolenManagedValueStoreCache(const SolenManagedValueStoreCache&) = delete;
++  SolenManagedValueStoreCache& operator=(const SolenManagedValueStoreCache&) =
++      delete;
++  ~SolenManagedValueStoreCache() override;
++
++  // ValueStoreCache:
++  void RunWithValueStoreForExtension(
++      StorageCallback callback,
++      scoped_refptr<const Extension> extension) override;
++  void DeleteStorageSoon(const ExtensionId& extension_id) override;
++};
++
++}  // namespace extensions
++
++#endif  // SOLEN_EXTENSIONS_SOLEN_MANAGED_STORAGE_H_
+diff --git a/solen/extensions/solen_web_navigation.cc b/solen/extensions/solen_web_navigation.cc
+index 890abff0ea..d48f3bd093 100644
+--- a/solen/extensions/solen_web_navigation.cc
++++ b/solen/extensions/solen_web_navigation.cc
+@@ -65,7 +65,8 @@ class FrameState : public content::DocumentUserData<FrameState> {
+ DOCUMENT_USER_DATA_KEY_IMPL(FrameState);
+ 
+ int TabIdOf(content::WebContents* contents) {
+-  const SolenTabHelper* tab = SolenTabHelper::FromWebContents(contents);
++  const SolenTabHelper* tab =
++      contents ? SolenTabHelper::FromWebContents(contents) : nullptr;
+   return tab ? tab->tab_id() : -1;
+ }
+ 

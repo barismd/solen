@@ -1,0 +1,33 @@
+diff --git a/third_party/blink/renderer/core/exported/web_view_impl.cc b/third_party/blink/renderer/core/exported/web_view_impl.cc
+index b197d6d346..1b2bdc6196 100644
+--- a/third_party/blink/renderer/core/exported/web_view_impl.cc
++++ b/third_party/blink/renderer/core/exported/web_view_impl.cc
+@@ -4080,9 +4080,13 @@ void WebViewImpl::DidCommitLoad(bool is_new_navigation,
+       web_widget_->ResetMeaningfulLayoutStateForMainFrame();
+     }
+ 
+-    if (is_new_navigation) {
++    // Solen: the first page of a tab takes the place of the empty document and
++    // so is not called new, but the scale of nothing is not worth keeping. A tab
++    // that got smaller before its page arrived showed only a part of it.
++    if (is_new_navigation || !has_committed_page_) {
+       GetPageScaleConstraintsSet().SetNeedsReset(true);
+     }
++    has_committed_page_ = true;
+   }
+ 
+   // Give the visual viewport's scroll layer its initial size.
+diff --git a/third_party/blink/renderer/core/exported/web_view_impl.h b/third_party/blink/renderer/core/exported/web_view_impl.h
+index ff77d47dde..57adaee11b 100644
+--- a/third_party/blink/renderer/core/exported/web_view_impl.h
++++ b/third_party/blink/renderer/core/exported/web_view_impl.h
+@@ -885,6 +885,9 @@ class CORE_EXPORT WebViewImpl final : public WebView,
+   // page scale that can result from automatic zooms.
+   float maximum_legible_scale_ = 1.f;
+ 
++  // Solen: whether anything but the empty document was here.
++  bool has_committed_page_ = false;
++
+   // The scale moved to by the latest double tap zoom, if any.
+   float double_tap_zoom_page_scale_factor_ = 0.f;
+   // Have we sent a double-tap zoom and not yet heard back the scale?

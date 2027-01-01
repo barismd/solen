@@ -1,0 +1,247 @@
+diff --git a/content/shell/browser/solen_services_ios.h b/content/shell/browser/solen_services_ios.h
+index 94a7c98866..5ef0a6a4ad 100644
+--- a/content/shell/browser/solen_services_ios.h
++++ b/content/shell/browser/solen_services_ios.h
+@@ -6,11 +6,15 @@
+ #define CONTENT_SHELL_BROWSER_SOLEN_SERVICES_IOS_H_
+ 
+ #include <memory>
++#include <string>
+ 
++#include "base/functional/callback.h"
+ #include "content/public/browser/media_stream_request.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+ #include "third_party/blink/public/mojom/webshare/webshare.mojom.h"
+ 
++class GURL;
++
+ namespace content {
+ 
+ class BrowserContext;
+@@ -22,6 +26,13 @@ class WebContents;
+ // no entitlement, so it works with a free account.
+ std::unique_ptr<PlatformNotificationService> CreateSolenNotifications(
+     BrowserContext* context);
++// Tells the website that the user chose its notification. `done` hears whether
++// the website is still there to do something about it.
++void OpenSolenNotification(BrowserContext* context,
++                           const std::string& notification_id,
++                           const GURL& origin,
++                           bool persistent,
++                           base::OnceCallback<void(bool answered)> done);
+ 
+ // navigator.share(): the system's share sheet.
+ void BindSolenShare(RenderFrameHost* frame,
+diff --git a/content/shell/browser/solen_services_ios.mm b/content/shell/browser/solen_services_ios.mm
+index 4f849c3dbd..e9080bc1ac 100644
+--- a/content/shell/browser/solen_services_ios.mm
++++ b/content/shell/browser/solen_services_ios.mm
+@@ -30,6 +30,7 @@
+ #include "content/public/browser/platform_notification_service.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/web_contents.h"
++#include "content/public/common/persistent_notification_status.h"
+ #include "content/shell/browser/solen_tabs_ios.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+ #include "mojo/public/cpp/system/data_pipe.h"
+@@ -90,6 +91,7 @@ NSString* const kPersistent = @"persistent";
+   const std::string id = base::SysNSStringToUTF8(identifier);
+   const bool closed =
+       [action isEqualToString:UNNotificationDismissActionIdentifier];
++  content::SolenNotificationEnded(identifier, /*by_user=*/true);
+   auto* dispatcher = content::NotificationEventDispatcher::GetInstance();
+   if (![info[kPersistent] boolValue]) {
+     if (closed) {
+@@ -183,6 +185,7 @@ class Notifications : public PlatformNotificationService {
+     NSArray* ids = @[ base::SysUTF8ToNSString(id) ];
+     [center_ removePendingNotificationRequestsWithIdentifiers:ids];
+     [center_ removeDeliveredNotificationsWithIdentifiers:ids];
++    SolenNotificationEnded(ids[0], /*by_user=*/false);
+   }
+ 
+   void ClosePersistentNotification(const std::string& id) override {
+@@ -218,6 +221,8 @@ class Notifications : public PlatformNotificationService {
+             const blink::PlatformNotificationData& data,
+             const blink::NotificationResources& resources,
+             bool persistent) {
++    SolenNotificationShown(base::SysUTF8ToNSString(id), origin, data,
++                           persistent);
+     UNMutableNotificationContent* content =
+         [[UNMutableNotificationContent alloc] init];
+     content.title = base::SysUTF16ToNSString(data.title);
+@@ -621,6 +626,31 @@ std::unique_ptr<PlatformNotificationService> CreateSolenNotifications(
+   return std::make_unique<Notifications>(context);
+ }
+ 
++void OpenSolenNotification(BrowserContext* context,
++                           const std::string& notification_id,
++                           const GURL& origin,
++                           bool persistent,
++                           base::OnceCallback<void(bool answered)> done) {
++  [UNUserNotificationCenter.currentNotificationCenter
++      removeDeliveredNotificationsWithIdentifiers:@[ base::SysUTF8ToNSString(
++                                                      notification_id) ]];
++  auto* dispatcher = NotificationEventDispatcher::GetInstance();
++  if (!persistent) {
++    dispatcher->DispatchNonPersistentClickEvent(notification_id,
++                                                std::move(done));
++    return;
++  }
++  dispatcher->DispatchNotificationClickEvent(
++      context, notification_id, origin, std::nullopt, std::nullopt,
++      base::BindOnce(
++          [](base::OnceCallback<void(bool)> done,
++             PersistentNotificationStatus status) {
++            std::move(done).Run(status ==
++                                PersistentNotificationStatus::kSuccess);
++          },
++          std::move(done)));
++}
++
+ void BindSolenShare(
+     RenderFrameHost* frame,
+     mojo::PendingReceiver<blink::mojom::ShareService> receiver) {
+diff --git a/content/shell/browser/solen_tabs_ios.h b/content/shell/browser/solen_tabs_ios.h
+index 071cfd6615..3fd593219a 100644
+--- a/content/shell/browser/solen_tabs_ios.h
++++ b/content/shell/browser/solen_tabs_ios.h
+@@ -23,6 +23,7 @@ class GURL;
+ 
+ namespace blink {
+ enum class PermissionType;
++struct PlatformNotificationData;
+ }
+ 
+ namespace net {
+@@ -102,6 +103,13 @@ std::unique_ptr<LoginDelegate> CreateSolenLogin(
+     LoginDelegate::LoginAuthRequiredCallback callback);
+ 
+ void SolenTabWantsFocus(WebContents* contents);
++#ifdef __OBJC__
++void SolenNotificationShown(NSString* notification_id,
++                            const GURL& origin,
++                            const blink::PlatformNotificationData& data,
++                            bool persistent);
++void SolenNotificationEnded(NSString* notification_id, bool by_user);
++#endif
+ // For window.print().
+ void BindSolenPrinterHost(
+     RenderFrameHost* frame,
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index 807d176920..76b08dfdd7 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -95,6 +95,7 @@
+ #include "services/network/public/mojom/fetch_api.mojom.h"
+ #include "services/network/public/mojom/url_response_head.mojom.h"
+ #include "services/service_manager/public/cpp/interface_provider.h"
++#include "third_party/blink/public/common/notifications/platform_notification_data.h"
+ #include "third_party/blink/public/common/page/page_zoom.h"
+ #include "third_party/blink/public/common/page_state/page_state.h"
+ #include "third_party/blink/public/common/permissions/permission_utils.h"
+@@ -843,6 +844,28 @@ void SolenTabWantsFocus(WebContents* contents) {
+   }
+ }
+ 
++void SolenNotificationShown(NSString* notification_id,
++                            const GURL& origin,
++                            const blink::PlatformNotificationData& data,
++                            bool persistent) {
++  id<SolenUI> ui = GetUi().ui;
++  if ([ui respondsToSelector:@selector
++          (didShowNotification:origin:title:text:persistent:)]) {
++    [ui didShowNotification:notification_id
++                     origin:base::SysUTF8ToNSString(origin.spec())
++                      title:base::SysUTF16ToNSString(data.title)
++                       text:base::SysUTF16ToNSString(data.body)
++                 persistent:persistent];
++  }
++}
++
++void SolenNotificationEnded(NSString* notification_id, bool by_user) {
++  id<SolenUI> ui = GetUi().ui;
++  if ([ui respondsToSelector:@selector(didEndNotification:byUser:)]) {
++    [ui didEndNotification:notification_id byUser:by_user];
++  }
++}
++
+ namespace {
+ 
+ class PrinterHost final : public DocumentService<mojom::SolenPrinterHost> {
+@@ -1710,6 +1733,12 @@ void LoadPicture(RenderFrameHost* frame,
+   }
+ }
+ 
++- (void)keepBar:(BOOL)keep {
++  if (_shell) {
++    _shell->KeepBar(keep);
++  }
++}
++
+ - (void)barMoved:(CGFloat)part {
+   id<SolenUI> ui = content::GetUi().ui;
+   if ([ui respondsToSelector:@selector(tab:barShown:)]) {
+@@ -1835,6 +1864,19 @@ void LoadPicture(RenderFrameHost* frame,
+   }
+ }
+ 
++- (void)openNotification:(NSString*)notificationId
++                  origin:(NSString*)origin
++              persistent:(BOOL)persistent
++              completion:(void (^)(BOOL answered))completion {
++  content::OpenSolenNotification(
++      content::ShellContentBrowserClient::Get()->browser_context(),
++      base::SysNSStringToUTF8(notificationId),
++      GURL(base::SysNSStringToUTF8(origin)), persistent,
++      base::BindOnce(^(bool answered) {
++        completion(answered);
++      }));
++}
++
+ - (void)clearBrowsingData:(void (^)(void))completion {
+   content::BrowsingDataRemover* remover =
+       content::ShellContentBrowserClient::Get()
+diff --git a/content/shell/browser/solen_ui_api.h b/content/shell/browser/solen_ui_api.h
+index c1a4b8934e..8d4e764637 100644
+--- a/content/shell/browser/solen_ui_api.h
++++ b/content/shell/browser/solen_ui_api.h
+@@ -101,6 +101,8 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ // is.
+ - (void)setBarRoomAbove:(CGFloat)above below:(CGFloat)below;
+ - (void)showBar:(BOOL)shown animated:(BOOL)animated;
++// The bar covers its part of the view, but does not leave.
++- (void)keepBar:(BOOL)keep;
+ // A picture that the page shows, as a file that the interface has to remove,
+ // out of the cache if it is there. `type`: what the server calls it.
+ - (void)loadPicture:(NSString*)address
+@@ -182,6 +184,13 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ // reported through didOpenTab.
+ - (nullable id<SolenTab>)openExtensionPage:(NSString*)address
+                                      popup:(BOOL)popup;
++
++// As a tap on the notification that iOS shows. `answered`: the website is still
++// there to do something about it.
++- (void)openNotification:(NSString*)notificationId
++                  origin:(NSString*)origin
++              persistent:(BOOL)persistent
++              completion:(void (^)(BOOL answered))completion;
+ @end
+ 
+ typedef NS_ENUM(NSInteger, SolenFiles) {
+@@ -299,6 +308,16 @@ typedef NS_ENUM(NSInteger, SolenFiles) {
+            completion:(void (^)(NSString* _Nullable result,
+                                 NSString* _Nullable error))completion;
+ - (void)extensionsDidChange;
++
++// A website shows a notification; one with the same id takes the place of the
++// older one. `persistent`: it is of a service worker and outlives its page.
++- (void)didShowNotification:(NSString*)notificationId
++                     origin:(NSString*)origin
++                      title:(NSString*)title
++                       text:(NSString*)text
++                 persistent:(BOOL)persistent;
++// Tapped or thrown away by the user, or else taken back by the website.
++- (void)didEndNotification:(NSString*)notificationId byUser:(BOOL)byUser;
+ @end
+ 
+ NS_ASSUME_NONNULL_END

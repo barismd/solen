@@ -1,0 +1,27 @@
+diff --git a/extensions/renderer/native_extension_bindings_system.cc b/extensions/renderer/native_extension_bindings_system.cc
+index ad07056777..3130fbc996 100644
+--- a/extensions/renderer/native_extension_bindings_system.cc
++++ b/extensions/renderer/native_extension_bindings_system.cc
+@@ -21,6 +21,7 @@
+ #include "base/strings/stringprintf.h"
+ #include "base/trace_event/typed_macros.h"
+ #include "base/tracing/protos/chrome_track_event.pbzero.h"
++#include "build/build_config.h"
+ #include "components/crx_file/id_util.h"
+ #include "content/public/common/content_switches.h"
+ #include "content/public/common/url_constants.h"
+@@ -538,6 +539,14 @@ bool IsDevToolsPageOrFrame(ScriptContext* context) {
+         content::kChromeDevToolsScheme) {
+       return true;
+     }
++#if BUILDFLAG(IS_IOS)
++    // Solen: its developer tools come from this address.
++    if (parent->GetSecurityOrigin().Protocol().Utf8() == "https" &&
++        parent->GetSecurityOrigin().Host().Utf8() ==
++            "chrome-devtools-frontend.appspot.com") {
++      return true;
++    }
++#endif  // BUILDFLAG(IS_IOS)
+     parent = parent->Parent();
+   }
+ 

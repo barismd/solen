@@ -1,0 +1,138 @@
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios_uiview.h b/content/browser/renderer_host/render_widget_host_view_ios_uiview.h
+index a077ad9b4f..893991b302 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios_uiview.h
++++ b/content/browser/renderer_host/render_widget_host_view_ios_uiview.h
+@@ -9,6 +9,7 @@
+ #import <UIKit/UIKit.h>
+ 
+ @class IOSExtendedTextInputTraits;
++@class SolenUndoManager;
+ 
+ #include "base/memory/weak_ptr.h"
+ #include "content/browser/renderer_host/render_widget_host_impl.h"
+@@ -38,6 +39,7 @@ inline constexpr CGFloat kInputAccessoryToolbarBottomMargin = 8;
+   // Solen: the touches whose start this page has heard, but not their end.
+   NSMutableSet<UITouch*>* _touches;
+   CGFloat _keyboardHeight;
++  SolenUndoManager* _undoManager;
+ }
+ 
+ - (instancetype)initWithWidget:
+@@ -51,6 +53,8 @@ inline constexpr CGFloat kInputAccessoryToolbarBottomMargin = 8;
+ - (BETextInteraction*)textInteraction;
+ - (void)updateView:(UIScrollView*)view;
+ - (void)removeView;
++- (void)undo:(id)sender;
++- (void)redo:(id)sender;
+ @end
+ 
+ #endif  // CONTENT_BROWSER_RENDERER_HOST_RENDER_WIDGET_HOST_VIEW_IOS_UIVIEW_H_
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm b/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
+index bcbdf11b2f..6be52371ad 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
+@@ -23,8 +23,43 @@ namespace {
+ NSString* const kPreviousAccessoryImageName = @"chevron.up";
+ NSString* const kNextAccessoryImageName = @"chevron.down";
+ NSString* const kDoneAccessoryImageName = @"checkmark";
++
++// Solen: also in InputMethodController::TextInputFlags().
++constexpr uint32_t kCanUndoFlag = 1 << 20;
++constexpr uint32_t kCanRedoFlag = 1 << 21;
+ }  // namespace
+ 
++// Solen: the arrows above the keyboard, a shake and a swipe with three fingers
++// ask this one. The page keeps the steps.
++@interface SolenUndoManager : NSUndoManager
++@property(nonatomic, weak) RenderWidgetUIView* view;
++@property(nonatomic) uint32_t flags;
++@end
++
++@implementation SolenUndoManager
++- (void)setFlags:(uint32_t)flags {
++  if (_flags == flags) {
++    return;
++  }
++  _flags = flags;
++  [[NSNotificationCenter defaultCenter]
++      postNotificationName:NSUndoManagerCheckpointNotification
++                    object:self];
++}
++- (BOOL)canUndo {
++  return (_flags & kCanUndoFlag) != 0;
++}
++- (BOOL)canRedo {
++  return (_flags & kCanRedoFlag) != 0;
++}
++- (void)undo {
++  [self.view undo:nil];
++}
++- (void)redo {
++  [self.view redo:nil];
++}
++@end
++
+ #pragma mark - BETextPosition
+ @interface BETextPosition : UITextPosition {
+   CGRect rect_;
+@@ -131,6 +166,8 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+   if (self) {
+     _view = view;
+     _extendedTextInputTraits = [[IOSExtendedTextInputTraits alloc] init];
++    _undoManager = [[SolenUndoManager alloc] init];
++    _undoManager.view = self;
+     text_interaction_ = [[BETextInteraction alloc] init];
+     [self addInteraction:text_interaction_];
+     self.multipleTouchEnabled = YES;
+@@ -777,6 +814,10 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+   [self handleEditCommands:{"redo"}];
+ }
+ 
++- (NSUndoManager*)undoManager {
++  return _undoManager;
++}
++
+ - (BOOL)shouldInsertCharacter:(const blink::WebKeyboardEvent&)webKeyboardEvent {
+   size_t textLength =
+       std::char_traits<char16_t>::length(webKeyboardEvent.text.data());
+@@ -1494,6 +1535,9 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ - (void)onUpdateTextInputState:(const ui::mojom::TextInputState&)state
+                     withBounds:(CGRect)bounds {
+   [_extendedTextInputTraits updateFromTextInputState:state];
++  _undoManager.flags = state.type == ui::TextInputType::TEXT_INPUT_TYPE_NONE
++                           ? 0
++                           : state.flags & (kCanUndoFlag | kCanRedoFlag);
+   _previousAccessoryButton.enabled =
+       (state.flags & ui::TEXT_INPUT_FLAG_HAVE_PREVIOUS_FOCUSABLE_ELEMENT) != 0;
+   _nextAccessoryButton.enabled =
+diff --git a/third_party/blink/renderer/core/editing/ime/input_method_controller.cc b/third_party/blink/renderer/core/editing/ime/input_method_controller.cc
+index a25aff62e6..83a9c55656 100644
+--- a/third_party/blink/renderer/core/editing/ime/input_method_controller.cc
++++ b/third_party/blink/renderer/core/editing/ime/input_method_controller.cc
+@@ -32,6 +32,7 @@
+ #include "base/feature_list.h"
+ #include "base/no_destructor.h"
+ #include "base/numerics/clamped_math.h"
++#include "build/build_config.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/mojom/input/focus_type.mojom-blink.h"
+ #include "third_party/blink/public/web/web_frame_widget.h"
+@@ -1831,6 +1832,18 @@ int InputMethodController::TextInputFlags() const {
+     }
+   }
+ 
++#if BUILDFLAG(IS_IOS)
++  // Solen: for the arrows above the keyboard of iOS. The numbers are also in
++  // render_widget_host_view_ios_uiview.mm; in the headers, which nearly
++  // everything includes, they would cost a full build.
++  if (GetFrame().GetEditor().CanUndo()) {
++    flags |= 1 << 20;
++  }
++  if (GetFrame().GetEditor().CanRedo()) {
++    flags |= 1 << 21;
++  }
++#endif
++
+   return flags;
+ }
+ 

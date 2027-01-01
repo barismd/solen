@@ -1,0 +1,746 @@
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+index 1604be6e37..98379e1103 100644
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -2811,6 +2811,8 @@ source_set("browser") {
+   } else if (is_ios) {
+     sources += [
+       "devtools/protocol/native_input_event_builder_ios.mm",
++      "file_system_access/replace_file_ios.h",
++      "file_system_access/replace_file_ios.mm",
+       "renderer_host/begin_frame_source_ios.h",
+       "renderer_host/begin_frame_source_ios.mm",
+       "renderer_host/browser_compositor_ios.h",
+diff --git a/content/browser/file_system_access/file_system_access_file_handle_impl.cc b/content/browser/file_system_access/file_system_access_file_handle_impl.cc
+index a3db74c45a..4ed6988893 100644
+--- a/content/browser/file_system_access/file_system_access_file_handle_impl.cc
++++ b/content/browser/file_system_access/file_system_access_file_handle_impl.cc
+@@ -43,7 +43,7 @@
+ #include "third_party/blink/public/mojom/file_system_access/file_system_access_file_modification_host.mojom.h"
+ #include "third_party/blink/public/mojom/file_system_access/file_system_access_transfer_token.mojom.h"
+ 
+-#if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
+ #include "base/strings/string_view_util.h"
+ #include "crypto/obsolete/sha1.h"
+ #include "base/path_service.h"
+@@ -69,7 +69,7 @@ using storage::FileSystemOperationRunner;
+ 
+ namespace content {
+ 
+-#if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
+ // Computes a SHA-1 hash of |url_path_value| and returns it as a hex string.
+ // This function is intentionally declared in a separate header file
+ // "crypto/obsolete/sha1.h", so as to easily monitor current usage of SHA-1 in
+@@ -91,7 +91,7 @@ std::pair<base::File, base::FileErrorOr<int64_t>> GetFileLengthOnBlockingThread(
+   return {std::move(file), std::move(file_length)};
+ }
+ 
+-#if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
+ void EnsureSwapDirExists(base::FilePath swap_dir) {
+   if (!base::PathExists(swap_dir)) {
+     if (!base::CreateDirectory(swap_dir)) {
+@@ -99,6 +99,14 @@ void EnsureSwapDirExists(base::FilePath swap_dir) {
+     }
+   }
+ }
++
++bool NeedsSwapDir(const storage::FileSystemURL& url) {
++#if BUILDFLAG(IS_IOS)
++  return url.type() == storage::kFileSystemTypeLocal;
++#else
++  return url.path().IsContentUri();
++#endif
++}
+ #endif
+ 
+ bool HasWritePermission(const base::FilePath& path) {
+@@ -665,8 +673,8 @@ void FileSystemAccessFileHandleImpl::DidVerifySensitiveEntryAccess(
+   // TODO(crbug.com/40194651): Expand this check to all backends.
+   if (url().type() == storage::kFileSystemTypeLocal) {
+     auto checks = base::BindOnce(&HasWritePermission, url().path());
+-#if BUILDFLAG(IS_ANDROID)
+-    if (url().path().IsContentUri()) {
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
++    if (NeedsSwapDir(url())) {
+       swap_dir_ =
+           base::PathService::CheckedGet(content::DIR_FILE_SYSTEM_API_SWAP);
+       checks = base::BindOnce(&EnsureSwapDirExists, swap_dir_)
+@@ -758,13 +766,14 @@ void FileSystemAccessFileHandleImpl::StartCreateSwapFile(
+     std::optional<base::SafeBaseName> opt_swap_name =
+         base::SafeBaseName::Create(swap_name);
+     CHECK(opt_swap_name.has_value());
+-#if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
+     //  For content-URIs (e.g. content://com.android.../doc/msf%3A123), we will
+     //  write the swap file to the local cache dir
+     //  (e.g. /data/user/0/com.chrome.dev/cache/FileSystemAPISwap) and then
+     //  copy back to the original content-URI when done.
++    //  On iOS the folder of a chosen file is out of reach.
+     storage::FileSystemURL swap_url;
+-    if (url().path().IsContentUri()) {
++    if (NeedsSwapDir(url())) {
+       // Use SHA1 hash instead of escape to avoid exceeding filename length
+       // limits.
+       std::string file_name = GetHashedUrlPath(url().path().value());
+diff --git a/content/browser/file_system_access/file_system_access_file_handle_impl.h b/content/browser/file_system_access/file_system_access_file_handle_impl.h
+index fda5ea7260..ac10264f1e 100644
+--- a/content/browser/file_system_access/file_system_access_file_handle_impl.h
++++ b/content/browser/file_system_access/file_system_access_file_handle_impl.h
+@@ -208,7 +208,7 @@ class CONTENT_EXPORT FileSystemAccessFileHandleImpl
+   // handle.
+   int max_swap_files_ = 100;
+ 
+-#if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
+   // Directory in app cache dir for writing swap files.
+   base::FilePath swap_dir_;
+ #endif
+diff --git a/content/browser/file_system_access/file_system_access_file_writer_impl.cc b/content/browser/file_system_access/file_system_access_file_writer_impl.cc
+index 876a07f7ce..c387384358 100644
+--- a/content/browser/file_system_access/file_system_access_file_writer_impl.cc
++++ b/content/browser/file_system_access/file_system_access_file_writer_impl.cc
+@@ -11,11 +11,17 @@
+ #include "content/browser/file_system_access/file_system_access_error.h"
+ #include "content/browser/file_system_access/file_system_access_manager_impl.h"
+ #include "content/browser/file_system_access/file_system_access_safe_move_helper.h"
++#include "build/build_config.h"
+ #include "storage/browser/file_system/file_system_context.h"
+ #include "storage/browser/file_system/file_system_operation.h"
+ #include "storage/browser/file_system/file_system_operation_runner.h"
+ #include "third_party/blink/public/common/features_generated.h"
+ 
++#if BUILDFLAG(IS_IOS)
++#include "base/task/thread_pool.h"
++#include "content/browser/file_system_access/replace_file_ios.h"
++#endif
++
+ using blink::mojom::FileSystemAccessStatus;
+ using storage::FileSystemOperation;
+ using storage::FileSystemOperationRunner;
+@@ -272,6 +278,24 @@ void FileSystemAccessFileWriterImpl::MaybeStartClose() {
+ 
+   did_start_close_ = true;
+ 
++#if BUILDFLAG(IS_IOS)
++  if (url().type() == storage::kFileSystemTypeLocal) {
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++        base::BindOnce(&ReplaceFileIOS, swap_url().path(), url().path()),
++        base::BindOnce(
++            [](base::WeakPtr<FileSystemAccessFileWriterImpl> writer,
++               base::File::Error result) {
++              if (writer) {
++                writer->DidReplaceSwapFile(
++                    nullptr, file_system_access_error::FromFileError(result));
++              }
++            },
++            weak_factory_.GetWeakPtr()));
++    return;
++  }
++#endif
++
+   auto file_system_access_safe_move_helper =
+       std::make_unique<FileSystemAccessSafeMoveHelper>(
+           manager()->AsWeakPtr(), context(),
+diff --git a/content/browser/file_system_access/replace_file_ios.h b/content/browser/file_system_access/replace_file_ios.h
+new file mode 100644
+index 0000000000..3f22fdecf8
+--- /dev/null
++++ b/content/browser/file_system_access/replace_file_ios.h
+@@ -0,0 +1,21 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CONTENT_BROWSER_FILE_SYSTEM_ACCESS_REPLACE_FILE_IOS_H_
++#define CONTENT_BROWSER_FILE_SYSTEM_ACCESS_REPLACE_FILE_IOS_H_
++
++#include "base/files/file.h"
++#include "base/files/file_path.h"
++
++namespace content {
++
++// Gives `to` the contents of `from`, which is gone afterwards. `to` can belong
++// to another app or a cloud: they hear of it, and only the file itself has to
++// be writable, not its folder. May block.
++base::File::Error ReplaceFileIOS(const base::FilePath& from,
++                                 const base::FilePath& to);
++
++}  // namespace content
++
++#endif  // CONTENT_BROWSER_FILE_SYSTEM_ACCESS_REPLACE_FILE_IOS_H_
+diff --git a/content/browser/file_system_access/replace_file_ios.mm b/content/browser/file_system_access/replace_file_ios.mm
+new file mode 100644
+index 0000000000..e56b77552b
+--- /dev/null
++++ b/content/browser/file_system_access/replace_file_ios.mm
+@@ -0,0 +1,42 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "content/browser/file_system_access/replace_file_ios.h"
++
++#import <Foundation/Foundation.h>
++
++#include "base/apple/foundation_util.h"
++#include "base/files/file_util.h"
++
++namespace content {
++
++base::File::Error ReplaceFileIOS(const base::FilePath& from,
++                                 const base::FilePath& to) {
++  __block base::File::Error result = base::File::FILE_ERROR_ACCESS_DENIED;
++  NSURL* source = base::apple::FilePathToNSURL(from);
++  [[[NSFileCoordinator alloc] initWithFilePresenter:nil]
++      coordinateWritingItemAtURL:base::apple::FilePathToNSURL(to)
++                         options:NSFileCoordinatorWritingForReplacing
++                           error:nil
++                      byAccessor:^(NSURL* target) {
++                        // In one step, where the folder allows it.
++                        if ([NSFileManager.defaultManager
++                                       replaceItemAtURL:target
++                                          withItemAtURL:source
++                                         backupItemName:nil
++                                                options:0
++                                       resultingItemURL:nil
++                                                  error:nil] ||
++                            base::CopyFile(
++                                from, base::apple::NSURLToFilePath(target))) {
++                          result = base::File::FILE_OK;
++                        } else {
++                          result = base::File::GetLastFileError();
++                        }
++                      }];
++  base::DeleteFile(from);
++  return result;
++}
++
++}  // namespace content
+diff --git a/content/common/content_paths.cc b/content/common/content_paths.cc
+index 331b8bb797..8fe9465ac4 100644
+--- a/content/common/content_paths.cc
++++ b/content/common/content_paths.cc
+@@ -29,6 +29,15 @@ bool PathProvider(int key, base::FilePath* result) {
+       *result = result->Append("FileSystemAPISwap");
+       return true;
+     }
++#endif
++#if BUILDFLAG(IS_IOS)
++    case DIR_FILE_SYSTEM_API_SWAP: {
++      if (!base::GetTempDir(result)) {
++        return false;
++      }
++      *result = result->Append("FileSystemAPISwap");
++      return true;
++    }
+ #endif
+     case DIR_TEST_DATA: {
+       base::FilePath cur;
+diff --git a/content/public/common/content_paths.h b/content/public/common/content_paths.h
+index 133c0d2c24..9677c06b5e 100644
+--- a/content/public/common/content_paths.h
++++ b/content/public/common/content_paths.h
+@@ -19,7 +19,7 @@ enum {
+   // Path and filename to the executable to use for child processes.
+   CHILD_PROCESS_EXE = PATH_START,
+ 
+-#if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
+   // Directory for JS FileSystem API swap files.
+   DIR_FILE_SYSTEM_API_SWAP,
+ #endif
+diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
+index 0c87ae2142..c790d11f08 100644
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -287,6 +287,8 @@ static_library("content_shell_lib") {
+       "browser/shell_javascript_dialog_ios.mm",
+       "browser/shell_platform_delegate_ios.mm",
+       "browser/shell_web_contents_view_delegate_ios.mm",
++      "browser/solen_files_ios.h",
++      "browser/solen_files_ios.mm",
+       "browser/solen_links_ios.h",
+       "browser/solen_links_ios.mm",
+       "browser/solen_overlay_window_ios.h",
+diff --git a/content/shell/browser/shell_browser_context.cc b/content/shell/browser/shell_browser_context.cc
+index eea37ca797..66d34f4177 100644
+--- a/content/shell/browser/shell_browser_context.cc
++++ b/content/shell/browser/shell_browser_context.cc
+@@ -38,6 +38,7 @@
+ #if BUILDFLAG(IS_IOS)
+ #include "content/public/browser/platform_notification_service.h"
+ #include "content/public/browser/push_messaging_service.h"
++#include "content/shell/browser/solen_files_ios.h"
+ #include "content/shell/browser/solen_push_ios.h"
+ #include "content/shell/browser/solen_services_ios.h"
+ #include "components/client_hints/browser/in_memory_client_hints_controller_delegate.h"  // nogncheck
+@@ -148,6 +149,16 @@ PushMessagingService* ShellBrowserContext::GetPushMessagingService() {
+   return nullptr;
+ }
+ 
++#if BUILDFLAG(IS_IOS)
++FileSystemAccessPermissionContext*
++ShellBrowserContext::GetFileSystemAccessPermissionContext() {
++  if (!file_permissions_) {
++    file_permissions_ = SolenFilePermissions::Create(this);
++  }
++  return file_permissions_.get();
++}
++#endif
++
+ StorageNotificationService*
+ ShellBrowserContext::GetStorageNotificationService() {
+   return nullptr;
+diff --git a/content/shell/browser/shell_browser_context.h b/content/shell/browser/shell_browser_context.h
+index 46b3a5fcce..990d69f6cb 100644
+--- a/content/shell/browser/shell_browser_context.h
++++ b/content/shell/browser/shell_browser_context.h
+@@ -23,6 +23,7 @@ class DownloadManagerDelegate;
+ class OriginTrialsControllerDelegate;
+ class PermissionControllerDelegate;
+ class ShellDownloadManagerDelegate;
++class SolenFilePermissions;
+ class ZoomLevelDelegate;
+ 
+ class ShellBrowserContext : public BrowserContext {
+@@ -52,6 +53,10 @@ class ShellBrowserContext : public BrowserContext {
+   storage::SpecialStoragePolicy* GetSpecialStoragePolicy() override;
+   PlatformNotificationService* GetPlatformNotificationService() override;
+   PushMessagingService* GetPushMessagingService() override;
++#if BUILDFLAG(IS_IOS)
++  FileSystemAccessPermissionContext* GetFileSystemAccessPermissionContext()
++      override;
++#endif
+   StorageNotificationService* GetStorageNotificationService() override;
+   SSLHostStateDelegate* GetSSLHostStateDelegate() override;
+   PermissionControllerDelegate* GetPermissionControllerDelegate() override;
+@@ -86,6 +91,7 @@ class ShellBrowserContext : public BrowserContext {
+   std::unique_ptr<ClientHintsControllerDelegate> owned_client_hints_delegate_;
+   std::unique_ptr<PlatformNotificationService> notifications_;
+   std::unique_ptr<PushMessagingService> push_;
++  std::unique_ptr<SolenFilePermissions> file_permissions_;
+ #endif
+   raw_ptr<ClientHintsControllerDelegate> client_hints_controller_delegate_ =
+       nullptr;
+diff --git a/content/shell/browser/solen_files_ios.h b/content/shell/browser/solen_files_ios.h
+new file mode 100644
+index 0000000000..48fab81852
+--- /dev/null
++++ b/content/shell/browser/solen_files_ios.h
+@@ -0,0 +1,27 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CONTENT_SHELL_BROWSER_SOLEN_FILES_IOS_H_
++#define CONTENT_SHELL_BROWSER_SOLEN_FILES_IOS_H_
++
++#include <memory>
++
++#include "content/public/browser/file_system_access_permission_context.h"
++
++namespace content {
++
++class BrowserContext;
++
++// Decides which of the chosen files a website may read and change. Choosing a
++// file lets the website read it, and saving also change it; everything else is
++// asked. A decision holds for as long as a page has the file.
++class SolenFilePermissions : public FileSystemAccessPermissionContext {
++ public:
++  static std::unique_ptr<SolenFilePermissions> Create(BrowserContext* context);
++  ~SolenFilePermissions() override = default;
++};
++
++}  // namespace content
++
++#endif  // CONTENT_SHELL_BROWSER_SOLEN_FILES_IOS_H_
+diff --git a/content/shell/browser/solen_files_ios.mm b/content/shell/browser/solen_files_ios.mm
+new file mode 100644
+index 0000000000..68144984dd
+--- /dev/null
++++ b/content/shell/browser/solen_files_ios.mm
+@@ -0,0 +1,304 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "content/shell/browser/solen_files_ios.h"
++
++#include <map>
++#include <string>
++#include <tuple>
++#include <utility>
++#include <vector>
++
++#include "base/base_paths.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/functional/bind.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/path_service.h"
++#include "base/task/thread_pool.h"
++#include "content/public/browser/browser_context.h"
++#include "content/public/browser/file_system_access_permission_context.h"
++#include "content/public/browser/file_system_access_permission_grant.h"
++#include "content/public/browser/file_system_access_write_item.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "content/shell/browser/solen_tabs_ios.h"
++#include "third_party/blink/public/mojom/file_system_access/file_system_access_manager.mojom.h"
++#include "third_party/blink/public/mojom/permissions/permission_status.mojom.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++namespace content {
++
++namespace {
++
++using blink::mojom::PermissionStatus;
++
++class FilePermissions : public SolenFilePermissions {
++ public:
++  explicit FilePermissions(BrowserContext* context)
++      : own_folders_{context->GetPath(),
++                     base::PathService::CheckedGet(base::DIR_HOME)
++                         .Append("Library")} {}
++  ~FilePermissions() override = default;
++
++  // FileSystemAccessPermissionContext:
++  scoped_refptr<FileSystemAccessPermissionGrant> GetReadPermissionGrant(
++      const url::Origin& origin,
++      const PathInfo& path,
++      HandleType type,
++      AccessTrigger trigger) override {
++    return GetGrant(origin, path, type, /*change=*/false,
++                    trigger == AccessTrigger::kOpen ||
++                        trigger == AccessTrigger::kSave ||
++                        trigger == AccessTrigger::kDragAndDrop);
++  }
++
++  scoped_refptr<FileSystemAccessPermissionGrant> GetWritePermissionGrant(
++      const url::Origin& origin,
++      const PathInfo& path,
++      HandleType type,
++      AccessTrigger trigger) override {
++    return GetGrant(origin, path, type, /*change=*/true,
++                    trigger == AccessTrigger::kSave);
++  }
++
++  // No website gets at the browser's own data.
++  void ConfirmSensitiveEntryAccess(
++      const url::Origin& origin,
++      const PathInfo& path,
++      HandleType type,
++      AccessTrigger trigger,
++      GlobalRenderFrameHostId frame_id,
++      base::OnceCallback<void(SensitiveEntryResult)> callback) override {
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++        base::BindOnce(&IsOwnData, own_folders_, path.path,
++                       type == HandleType::kDirectory),
++        base::BindOnce([](bool own) {
++          return own ? SensitiveEntryResult::kAbort
++                     : SensitiveEntryResult::kAllowed;
++        }).Then(std::move(callback)));
++  }
++
++  void PerformAfterWriteChecks(
++      std::unique_ptr<FileSystemAccessWriteItem> item,
++      GlobalRenderFrameHostId frame_id,
++      base::OnceCallback<void(AfterWriteCheckResult)> callback) override {
++    std::move(callback).Run(AfterWriteCheckResult::kAllow);
++  }
++
++  // Nothing on iOS runs a file because of its name.
++  bool IsFileTypeDangerous(const base::FilePath& path) override {
++    return false;
++  }
++
++  base::expected<void, std::string> CanShowFilePicker(
++      RenderFrameHost* frame) override {
++    return base::ok();
++  }
++  bool CanObtainReadPermission(const url::Origin& origin) override {
++    return true;
++  }
++  bool CanObtainWritePermission(const url::Origin& origin) override {
++    return true;
++  }
++
++  // The Files app opens where the user was last, with its own title.
++  void SetLastPickedDirectory(const url::Origin& origin,
++                              const std::string& id,
++                              const PathInfo& path) override {}
++  PathInfo GetLastPickedDirectory(const url::Origin& origin,
++                                  const std::string& id) override {
++    return PathInfo();
++  }
++  base::FilePath GetWellKnownDirectoryPath(
++      blink::mojom::WellKnownDirectory directory,
++      const url::Origin& origin) override {
++    return base::FilePath();
++  }
++  std::u16string GetPickerTitle(
++      const blink::mojom::FilePickerOptionsPtr& options) override {
++    return std::u16string();
++  }
++
++  void NotifyEntryMoved(const url::Origin& origin,
++                        const PathInfo& from,
++                        const PathInfo& to) override {
++    if (from.path == to.path) {
++      return;
++    }
++    for (bool change : {false, true}) {
++      auto old = grants_.extract(Key(origin, from.path, change));
++      if (old.empty()) {
++        continue;
++      }
++      old.key() = Key(origin, to.path, change);
++      old.mapped()->SetPath(to);
++      grants_.erase(old.key());
++      grants_.insert(std::move(old));
++    }
++  }
++  void NotifyEntryModified(const url::Origin& origin,
++                           const PathInfo& path) override {}
++  void NotifyEntryRemoved(const url::Origin& origin,
++                          const PathInfo& path) override {}
++  void OnFileCreatedFromShowSaveFilePicker(
++      const GURL& page,
++      const storage::FileSystemURL& file) override {}
++  void CheckPathsAgainstEnterprisePolicy(
++      std::vector<PathInfo> entries,
++      GlobalRenderFrameHostId frame_id,
++      EntriesAllowedByEnterprisePolicyCallback callback) override {
++    std::move(callback).Run(std::move(entries));
++  }
++
++ private:
++  // Whether the file may be changed, or else read.
++  using Key = std::tuple<url::Origin, base::FilePath, bool>;
++
++  class Grant : public FileSystemAccessPermissionGrant {
++   public:
++    Grant(base::WeakPtr<FilePermissions> owner,
++          const url::Origin& origin,
++          const PathInfo& path,
++          HandleType type,
++          bool change)
++        : owner_(std::move(owner)),
++          origin_(origin),
++          path_(path),
++          type_(type),
++          change_(change) {}
++
++    void Allow() {
++      if (status_ != PermissionStatus::GRANTED) {
++        status_ = PermissionStatus::GRANTED;
++        NotifyPermissionStatusChanged();
++      }
++    }
++    void SetPath(const PathInfo& path) { path_ = path; }
++
++    // FileSystemAccessPermissionGrant:
++    PermissionStatus GetStatus() override { return status_; }
++    base::FilePath GetPath() override { return path_.path; }
++    std::string GetDisplayName() override { return path_.display_name; }
++    void RequestPermission(
++        GlobalRenderFrameHostId frame_id,
++        UserActivationState activation,
++        base::OnceCallback<void(PermissionRequestOutcome)> callback) override {
++      if (status_ != PermissionStatus::ASK) {
++        std::move(callback).Run(PermissionRequestOutcome::kRequestAborted);
++        return;
++      }
++      RenderFrameHost* frame = RenderFrameHost::FromID(frame_id);
++      if (!frame || !frame->IsActive()) {
++        std::move(callback).Run(PermissionRequestOutcome::kInvalidFrame);
++        return;
++      }
++      if (activation == UserActivationState::kRequired &&
++          !frame->HasTransientUserActivation()) {
++        std::move(callback).Run(PermissionRequestOutcome::kNoUserActivation);
++        return;
++      }
++      if (frame->GetMainFrame()->GetLastCommittedOrigin() != origin_) {
++        std::move(callback).Run(PermissionRequestOutcome::kThirdPartyContext);
++        return;
++      }
++      waiting_.push_back(std::move(callback));
++      if (waiting_.size() > 1) {
++        return;
++      }
++      AskSolenForFile(WebContents::FromRenderFrameHost(frame),
++                      origin_.GetURL(), path_.display_name,
++                      type_ == HandleType::kDirectory, change_,
++                      base::BindOnce(&Grant::Answered, this));
++    }
++
++   private:
++    ~Grant() override {
++      if (owner_) {
++        owner_->Forget(this, Key(origin_, path_.path, change_));
++      }
++    }
++
++    void Answered(bool allowed) {
++      if (allowed) {
++        Allow();
++      }
++      for (auto& one : std::exchange(waiting_, {})) {
++        std::move(one).Run(allowed ? PermissionRequestOutcome::kUserGranted
++                                   : PermissionRequestOutcome::kUserDismissed);
++      }
++    }
++
++    const base::WeakPtr<FilePermissions> owner_;
++    const url::Origin origin_;
++    PathInfo path_;
++    const HandleType type_;
++    const bool change_;
++    PermissionStatus status_ = PermissionStatus::ASK;
++    std::vector<base::OnceCallback<void(PermissionRequestOutcome)>> waiting_;
++  };
++
++  static bool IsOwnData(const std::vector<base::FilePath>& own_folders,
++                        const base::FilePath& path,
++                        bool is_folder) {
++    // The name can lead somewhere else, and a file to be saved is not there
++    // yet.
++    base::FilePath real = base::MakeAbsoluteFilePath(path);
++    if (real.empty()) {
++      real = base::MakeAbsoluteFilePath(path.DirName()).Append(path.BaseName());
++    }
++    for (const base::FilePath& folder : own_folders) {
++      const base::FilePath own = base::MakeAbsoluteFilePath(folder);
++      if (!own.empty() && (own == real || own.IsParent(real) ||
++                           (is_folder && real.IsParent(own)))) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  scoped_refptr<Grant> GetGrant(const url::Origin& origin,
++                                const PathInfo& path,
++                                HandleType type,
++                                bool change,
++                                bool is_allowed) {
++    raw_ptr<Grant>& known = grants_[Key(origin, path.path, change)];
++    scoped_refptr<Grant> grant = known.get();
++    if (!grant) {
++      grant = base::MakeRefCounted<Grant>(weak_factory_.GetWeakPtr(), origin,
++                                          path, type, change);
++      known = grant.get();
++    }
++    if (is_allowed) {
++      grant->Allow();
++    }
++    return grant;
++  }
++
++  void Forget(Grant* grant, const Key& key) {
++    const auto known = grants_.find(key);
++    if (known != grants_.end() && known->second == grant) {
++      grants_.erase(known);
++    }
++  }
++
++  const std::vector<base::FilePath> own_folders_;
++  // Those that a page still has.
++  std::map<Key, raw_ptr<Grant>> grants_;
++  base::WeakPtrFactory<FilePermissions> weak_factory_{this};
++};
++
++}  // namespace
++
++// static
++std::unique_ptr<SolenFilePermissions> SolenFilePermissions::Create(
++    BrowserContext* context) {
++  return std::make_unique<FilePermissions>(context);
++}
++
++}  // namespace content
+diff --git a/content/shell/browser/solen_tabs_ios.h b/content/shell/browser/solen_tabs_ios.h
+index dc887209b5..20f3851f81 100644
+--- a/content/shell/browser/solen_tabs_ios.h
++++ b/content/shell/browser/solen_tabs_ios.h
+@@ -70,6 +70,14 @@ void AskSolenPermission(WebContents* contents,
+                         blink::PermissionType type,
+                         const GURL& origin,
+                         base::OnceCallback<void(bool allowed)> callback);
++// Whether the website may change a file or folder that the user chose before,
++// or else only read it.
++void AskSolenForFile(WebContents* contents,
++                     const GURL& origin,
++                     const std::string& name,
++                     bool is_folder,
++                     bool change,
++                     base::OnceCallback<void(bool allowed)> callback);
+ 
+ std::unique_ptr<LoginDelegate> CreateSolenLogin(
+     WebContents* contents,
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index 92c287ec88..622e7a456e 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -674,6 +674,32 @@ void AskSolenPermission(WebContents* contents,
+          }];
+ }
+ 
++void AskSolenForFile(WebContents* contents,
++                     const GURL& origin,
++                     const std::string& name,
++                     bool is_folder,
++                     bool change,
++                     base::OnceCallback<void(bool allowed)> callback) {
++  SolenTabImpl* tab = TabFor(contents);
++  if (!tab ||
++      ![GetUi().ui respondsToSelector:@selector
++                   (tab:askForFile:isFolder:change:origin:completion:)]) {
++    std::move(callback).Run(false);
++    return;
++  }
++  __block base::OnceCallback<void(bool)> done = std::move(callback);
++  [GetUi().ui tab:tab
++       askForFile:base::SysUTF8ToNSString(name)
++         isFolder:is_folder
++           change:change
++           origin:base::SysUTF8ToNSString(origin.spec())
++       completion:^(BOOL allowed) {
++         if (done) {
++           std::move(done).Run(allowed);
++         }
++       }];
++}
++
+ std::unique_ptr<LoginDelegate> CreateSolenLogin(
+     WebContents* contents,
+     const net::AuthChallengeInfo& info,
+diff --git a/content/shell/browser/solen_ui_api.h b/content/shell/browser/solen_ui_api.h
+index fdf04cf8fd..190a802df6 100644
+--- a/content/shell/browser/solen_ui_api.h
++++ b/content/shell/browser/solen_ui_api.h
+@@ -192,6 +192,14 @@ typedef NS_ENUM(NSInteger, SolenFiles) {
+     askPermission:(NSString*)name
+            origin:(NSString*)origin
+        completion:(void (^)(BOOL allowed))completion;
++// The page wants to change the file or folder that it has, or to read one that
++// it had before. This is asked for each file and kept by the engine.
++- (void)tab:(id<SolenTab>)tab
++    askForFile:(NSString*)name
++      isFolder:(BOOL)isFolder
++        change:(BOOL)change
++        origin:(NSString*)origin
++    completion:(void (^)(BOOL allowed))completion;
+ // A server asks for a user name and password; nil cancels.
+ - (void)tab:(id<SolenTab>)tab
+     askPasswordFor:(NSString*)host

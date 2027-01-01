@@ -1,0 +1,40 @@
+name: Interface
+# Builds the browser's user interface in a few minutes; started by hand with `pictures` it also takes pictures of it on simulators (half an hour), and with `tests` it touches every part of it there.
+on:
+  workflow_dispatch:
+    inputs:
+      pictures: { type: boolean, default: false }
+      scenes: { type: string, default: "", description: "Only these screens, see ui/build.sh" }
+      language: { type: string, default: tr, description: "Language of the pictures" }
+      look: { type: string, default: light, description: "light or dark" }
+      page: { type: string, default: "", description: "Address of the page in the pictures" }
+      tests: { type: string, default: "", description: "all, or the names of tests in ui/demo/Tests.swift" }
+      devices: { type: string, default: "", description: "Other simulators than iPhone and iPad, with _ for spaces, such as iPhone_Duo, which needs the machine xcode-27" }
+      machine: { type: string, default: macos-26 }
+  push:
+    paths: ["ui/**", ".github/workflows/ui.yml"]
+permissions:
+  contents: read
+jobs:
+  ui:
+    runs-on: ${{ inputs.machine || 'macos-26' }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - if: inputs.machine == 'xcode-27'
+        run: echo DEVELOPER_DIR=/Applications/Xcode_27.3.app/Contents/Developer >> "$GITHUB_ENV"
+      - run: ui/build.sh "$RUNNER_TEMP/ui"
+      - uses: actions/upload-artifact@v5
+        with: { name: ui, path: "${{ runner.temp }}/ui", retention-days: 30 }
+      - if: inputs.pictures
+        env: { DEMO_SCENES: "${{ inputs.scenes }}", DEMO_LANGUAGE: "${{ inputs.language }}", DEMO_LOOK: "${{ inputs.look }}", DEMO_PAGE: "${{ inputs.page }}" }
+        run: ui/build.sh "$RUNNER_TEMP/pictures" demo
+      - uses: actions/upload-artifact@v5
+        if: always() && inputs.pictures
+        with: { name: pictures, path: "${{ runner.temp }}/pictures", retention-days: 30 }
+      - if: inputs.tests != ''
+        env: { TESTS: "${{ inputs.tests != 'all' && inputs.tests || '' }}", TEST_DEVICES: "${{ inputs.devices }}" }
+        run: brew install --quiet xcodegen && ui/build.sh "$RUNNER_TEMP/tests" tests
+      - uses: actions/upload-artifact@v5
+        if: always() && inputs.tests != ''
+        with: { name: tests, path: "${{ runner.temp }}/tests", retention-days: 30 }

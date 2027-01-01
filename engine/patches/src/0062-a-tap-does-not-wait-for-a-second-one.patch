@@ -1,0 +1,33 @@
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios.mm b/content/browser/renderer_host/render_widget_host_view_ios.mm
+index 937aa4c6ba..6654a83b22 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios.mm
+@@ -1076,6 +1076,11 @@ void RenderWidgetHostViewIOS::ApplyRootScrollOffsetChanged(
+ 
+ void RenderWidgetHostViewIOS::OnRenderFrameMetadataChangedBeforeActivation(
+     const cc::RenderFrameMetadata& metadata) {
++  // Solen: only a page made for wide screens is zoomed by a double tap, as on
++  // Android. On all others a tap does not have to wait for a second one.
++  gesture_provider_->SetDoubleTapSupportForPageEnabled(
++      !metadata.is_mobile_optimized);
++
+   UIScrollView* scrollView = (UIScrollView*)[ui_view_->view_ superview];
+   CGSize newContentSize = metadata.root_layer_size.ToCGSize();
+   if (!CGSizeEqualToSize([scrollView contentSize], newContentSize)) {
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm b/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
+index 91eeecb2c5..ea609decda 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
+@@ -502,6 +502,12 @@ constexpr NSUInteger kContextLength = 2000;
+ 
+ // Solen: a touch on a handle is not one for the page.
+ - (UIView*)hitTest:(CGPoint)point withEvent:(UIEvent*)event {
++  // iOS's text interaction waits for a second tap, and by default the page would
++  // hear of the end of the first one only after that. Its recognizers do not
++  // come through addGestureRecognizer:, but each touch comes through here first.
++  for (UIGestureRecognizer* recognizer in self.gestureRecognizers) {
++    recognizer.delaysTouchesEnded = NO;
++  }
+   UIView* handle = [_selectionHandles handleAt:point];
+   return handle ? handle : [super hitTest:point withEvent:event];
+ }

@@ -1,0 +1,42 @@
+diff --git a/content/shell/browser/shell_content_browser_client.cc b/content/shell/browser/shell_content_browser_client.cc
+index 6ff5d13..5aa8777 100644
+--- a/content/shell/browser/shell_content_browser_client.cc
++++ b/content/shell/browser/shell_content_browser_client.cc
+@@ -656,6 +656,9 @@ void ShellContentBrowserClient::OverrideWebPreferences(
+     prefs->viewport_enabled = false;
+     prefs->viewport_meta_enabled = false;
+     prefs->shrinks_viewport_contents_to_fit = false;
++    // Without a viewport, pages on iOS start at the smallest scale (0.25).
++    prefs->default_minimum_page_scale_factor = 1.f;
++    prefs->default_maximum_page_scale_factor = 1.f;
+   }
+ #endif
+ }
+diff --git a/solen/extensions/api/schemas.py b/solen/extensions/api/schemas.py
+index 63c701c..453e6fe 100644
+--- a/solen/extensions/api/schemas.py
++++ b/solen/extensions/api/schemas.py
+@@ -31,12 +31,23 @@ def Functions(api):
+       yield '%s.%s' % (name, function['name'])
+ 
+ 
++def AddTypes(properties):
++  """Many constants, such as tabs.TAB_ID_NONE, come without a type. The engine
++  stops when an extension uses an API with such a constant."""
++  for one in properties.values():
++    if 'value' in one and 'type' not in one and '$ref' not in one:
++      one['type'] = {bool: 'boolean', int: 'integer', str: 'string'}[type(
++          one['value'])]
++    AddTypes(one.get('properties', {}))
++
++
+ def main():
+   schemas = {}
+   functions = set()
+   for path in sys.argv[3:]:
+     for api in SchemaLoader(ROOT).LoadSchema(os.path.relpath(path, ROOT)):
+       functions.update(Functions(api))
++      AddTypes(api.get('properties', {}))
+       schemas[api['namespace']] = json.dumps(
+           _PrefixSchemaWithNamespace(_RemoveUnneededFields(api)),
+           separators=(',', ':'))

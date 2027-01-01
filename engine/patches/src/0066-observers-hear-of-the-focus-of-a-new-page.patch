@@ -1,0 +1,20 @@
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios.mm b/content/browser/renderer_host/render_widget_host_view_ios.mm
+index 6654a83b22..3fdc76ebdc 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios.mm
+@@ -645,7 +645,14 @@ void RenderWidgetHostViewIOS::SetActive(bool active) {
+     UpdateActiveState(active);
+     if (active) {
+       if (HasFocus()) {
+-        host()->Focus();
++        // Solen: a new page gets the focus of iOS before it is the page of the
++        // tab. When it is given its own here, observers have to hear of it:
++        // sensors that the page asked for while it loaded sleep until then.
++        if (host()->is_focused()) {
++          host()->Focus();
++        } else {
++          host()->GotFocus();
++        }
+       }
+     } else {
+       host()->Blur();

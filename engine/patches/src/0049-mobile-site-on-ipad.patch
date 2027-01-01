@@ -1,0 +1,86 @@
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index ae359c60fb..ec1920ef4e 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -32,6 +32,7 @@
+ #include "base/memory_coordinator/memory_pressure_source.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_view_util.h"
++#include "base/strings/strcat.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/values.h"
+ #include "base/version_info/version_info.h"
+@@ -100,6 +101,7 @@
+ #include "third_party/blink/public/mojom/frame/find_in_page.mojom.h"
+ #include "third_party/blink/public/web/blink.h"
+ #include "third_party/skia/include/core/SkBitmap.h"
++#include "ui/base/device_form_factor.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/size.h"
+ #include "ui/gfx/native_ui_types.h"
+@@ -968,6 +970,12 @@ void ConnectExtensions() {
+ namespace content {
+ namespace {
+ 
++// iPads get the desktop's page unless the user asks for the other one, as in
++// Safari; must agree with GetUserAgent() of the shell.
++bool IsDesktopByDefault() {
++  return ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_TABLET;
++}
++
+ // The DevTools protocol for the interface.
+ class SolenDebugger : public DevToolsAgentHostClient {
+  public:
+@@ -1119,6 +1127,7 @@ void LoadPicture(RenderFrameHost* frame,
+ - (instancetype)initWithShell:(content::Shell*)shell {
+   if ((self = [super init])) {
+     _shell = shell;
++    _desktopSite = content::IsDesktopByDefault();
+     _view = shell->web_contents()->GetNativeView().Get();
+     // A tab that opens in the background is laid out before it is ever shown.
+     if (CGRectIsEmpty(_view.frame)) {
+@@ -1230,22 +1239,27 @@ void LoadPicture(RenderFrameHost* frame,
+     return;
+   }
+   _desktopSite = desktopSite;
++  const bool overrides = desktopSite != content::IsDesktopByDefault();
+   blink::UserAgentOverride ua;
+-  if (desktopSite) {
+-    ua = blink::UserAgentOverride::UserAgentOnly(
+-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+-        "(KHTML, like Gecko) Chrome/" +
+-        version_info::GetMajorVersionNumber() + ".0.0.0 Safari/537.36");
++  if (overrides) {
++    ua = blink::UserAgentOverride::UserAgentOnly(base::StrCat(
++        {"Mozilla/5.0 (",
++         desktopSite ? "Macintosh; Intel Mac OS X 10_15_7"
++                     : "Linux; Android 10; K",
++         ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/",
++         version_info::GetMajorVersionNumber(),
++         desktopSite ? ".0.0.0 Safari/537.36"
++                     : ".0.0.0 Mobile Safari/537.36"}));
+     blink::UserAgentMetadata metadata = content::GetShellUserAgentMetadata();
+-    metadata.platform = "macOS";
++    metadata.platform = desktopSite ? "macOS" : "Android";
+     metadata.model = "";
+-    metadata.mobile = false;
++    metadata.mobile = !desktopSite;
+     ua.ua_metadata_override = metadata;
+   }
+   [self contents]->SetUserAgentOverride(ua, /*override_in_new_tabs=*/false);
+   content::NavigationController& controller = [self contents]->GetController();
+   if (content::NavigationEntry* entry = controller.GetLastCommittedEntry()) {
+-    entry->SetIsOverridingUserAgent(desktopSite);
++    entry->SetIsOverridingUserAgent(overrides);
+     controller.LoadOriginalRequestURL();
+   }
+ }
+@@ -1258,7 +1272,7 @@ void LoadPicture(RenderFrameHost* frame,
+   content::NavigationController::LoadURLParams params(url);
+   params.transition_type = ui::PageTransitionFromInt(
+       ui::PAGE_TRANSITION_TYPED | ui::PAGE_TRANSITION_FROM_ADDRESS_BAR);
+-  if (_desktopSite) {
++  if (_desktopSite != content::IsDesktopByDefault()) {
+     params.override_user_agent =
+         content::NavigationController::UA_OVERRIDE_TRUE;
+   }

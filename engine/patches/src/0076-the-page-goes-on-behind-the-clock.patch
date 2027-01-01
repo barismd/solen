@@ -1,0 +1,402 @@
+diff --git a/cc/input/input_handler.cc b/cc/input/input_handler.cc
+index 431b864201..6d8d42ef21 100644
+--- a/cc/input/input_handler.cc
++++ b/cc/input/input_handler.cc
+@@ -90,6 +90,17 @@ std::string GetScrollInputTypeSuffix(ui::ScrollInputType input_type) {
+   NOTREACHED();
+ }
+ 
++// Solen: where a point of the page's view lies in what is drawn.
++gfx::PointF DeviceViewportPoint(const LayerTreeImpl& tree,
++                                const gfx::PointF& viewport_point) {
++  gfx::PointF point =
++      gfx::ScalePoint(viewport_point, tree.device_scale_factor());
++#if BUILDFLAG(IS_IOS)
++  point += tree.RoomAbovePage();
++#endif
++  return point;
++}
++
+ }  // namespace
+ 
+ // The minimum amount of scroll delta that must be consumed before we consider
+@@ -232,8 +243,8 @@ InputHandler::ScrollStatus InputHandler::ScrollBegin(ScrollState* scroll_state,
+       TRACE_EVENT_INSTANT("cc", "Hit Testing for ScrollNode");
+       gfx::Point viewport_point(scroll_state->position_x(),
+                                 scroll_state->position_y());
+-      gfx::PointF device_viewport_point = gfx::ScalePoint(
+-          gfx::PointF(viewport_point), ActiveTree().device_scale_factor());
++      gfx::PointF device_viewport_point =
++          DeviceViewportPoint(ActiveTree(), gfx::PointF(viewport_point));
+ 
+       // The client should have discarded the scroll when the hit test came back
+       // with an invalid element id.
+@@ -761,8 +772,8 @@ InputHandlerPointerResult InputHandler::MouseMoveAt(
+   if (!compositor_delegate_->HasAnimatedScrollbars())
+     return result;
+ 
+-  gfx::PointF device_viewport_point = gfx::ScalePoint(
+-      gfx::PointF(viewport_point), ActiveTree().device_scale_factor());
++  gfx::PointF device_viewport_point =
++      DeviceViewportPoint(ActiveTree(), gfx::PointF(viewport_point));
+ 
+   ScrollHitTestResult hit_test = HitTestScrollNode(device_viewport_point);
+ 
+@@ -835,8 +846,8 @@ void InputHandler::MouseLeave() {
+ 
+ ElementId InputHandler::FindFrameElementIdAtPoint(
+     const gfx::PointF& viewport_point) {
+-  gfx::PointF device_viewport_point = gfx::ScalePoint(
+-      gfx::PointF(viewport_point), ActiveTree().device_scale_factor());
++  gfx::PointF device_viewport_point =
++      DeviceViewportPoint(ActiveTree(), gfx::PointF(viewport_point));
+   return ActiveTree().FindFrameElementIdAtPoint(device_viewport_point);
+ }
+ 
+@@ -970,8 +981,8 @@ EventListenerProperties InputHandler::GetEventListenerProperties(
+ 
+ bool InputHandler::HasBlockingWheelEventHandlerAt(
+     const gfx::Point& viewport_point) const {
+-  gfx::PointF device_viewport_point = gfx::ScalePoint(
+-      gfx::PointF(viewport_point), ActiveTree().device_scale_factor());
++  gfx::PointF device_viewport_point =
++      DeviceViewportPoint(ActiveTree(), gfx::PointF(viewport_point));
+ 
+   LayerImpl* layer_impl_with_wheel_event_handler =
+       ActiveTree().FindLayerThatIsHitByPointInWheelEventHandlerRegion(
+@@ -986,6 +997,9 @@ InputHandler::EventListenerTypeForTouchStartOrMoveAt(
+     TouchAction* out_touch_action) {
+   gfx::RectF device_viewport_touch_rect = gfx::ScaleRect(
+       gfx::RectF(viewport_touch_rect), ActiveTree().device_scale_factor());
++#if BUILDFLAG(IS_IOS)
++  device_viewport_touch_rect.Offset(ActiveTree().RoomAbovePage());
++#endif
+ 
+   // For stylus "near-miss" scenarios, we need to do a proximity based hit test.
+   // The compositor has incomplete information, as it's not aware of the DOM
+diff --git a/cc/trees/draw_property_utils.cc b/cc/trees/draw_property_utils.cc
+index 2fe5afc146..03147e39e4 100644
+--- a/cc/trees/draw_property_utils.cc
++++ b/cc/trees/draw_property_utils.cc
+@@ -1781,8 +1781,12 @@ void CalculateDrawProperties(
+   // by both trees.
+   property_trees->clip_tree_mutable().SetViewportClip(
+       gfx::RectF(layer_tree_impl->GetDeviceViewport()));
++  gfx::Transform draw_transform = layer_tree_impl->DrawTransform();
++#if BUILDFLAG(IS_IOS)
++  draw_transform.PostTranslate(layer_tree_impl->RoomAbovePage());
++#endif
+   property_trees->transform_tree_mutable().SetRootScaleAndTransform(
+-      layer_tree_impl->device_scale_factor(), layer_tree_impl->DrawTransform());
++      layer_tree_impl->device_scale_factor(), draw_transform);
+   UpdatePropertyTreesAndRenderSurfaces(layer_tree_impl, property_trees);
+ 
+   {
+diff --git a/cc/trees/layer_tree_impl.cc b/cc/trees/layer_tree_impl.cc
+index b11a80f206..8464a6ebc9 100644
+--- a/cc/trees/layer_tree_impl.cc
++++ b/cc/trees/layer_tree_impl.cc
+@@ -572,18 +572,22 @@ void LayerTreeImpl::UpdateViewportContainerSizes() {
+ #if BUILDFLAG(IS_IOS)
+   // Solen: the bar below is glass, so the page is drawn behind it, too. Only
+   // the clip grows: what is fixed to the lower edge stays above the bar.
++  // Above the page it grows as far as the clock.
+   if (ClipNode* page_clip = OuterViewportClipNode();
+-      page_clip && bottom_controls_height() > 0) {
++      page_clip && (bottom_controls_height() > 0 || RoomAbovePage().y() > 0)) {
+     const float scale =
+         min_page_scale_factor() > 0.f ? min_page_scale_factor() : 1.f;
++    const float above = RoomAbovePage().y() / scale;
+     const float height = outer_viewport_scroll_node->container_bounds.height() +
+-                         (bounds_delta.y() + bottom_content_offset) / scale;
+-    if (page_clip->clip.height() != height) {
++                         (bounds_delta.y() + bottom_content_offset) / scale +
++                         above;
++    if (page_clip->clip.height() != height || page_clip->clip.y() != -above) {
+       ClipTree& clips = property_trees->clip_tree_mutable();
+       for (ClipNode* node = page_clip; node && node->id != kRootPropertyNodeId;
+            node = clips.HasParent(*node) ? &clips.MutableParent(*node)
+                                          : nullptr) {
+         if (node == page_clip) {
++          node->clip.set_y(-above);
+           node->clip.set_height(height);
+         } else {
+           node->clip.Union(page_clip->clip);
+@@ -621,9 +625,9 @@ void LayerTreeImpl::UpdateViewportContainerSizes() {
+         OuterViewportScrollNode()->container_bounds.height() +
+         scaled_bounds_delta.y();
+ #if BUILDFLAG(IS_IOS)
+-    // Solen: with the part behind the bar, see above.
++    // Solen: with the parts behind the bar and behind the clock, see above.
+     adjusted_container_height +=
+-        bottom_content_offset /
++        (bottom_content_offset + RoomAbovePage().y()) /
+         (min_page_scale_factor() > 0.f ? min_page_scale_factor() : 1.f);
+ #endif  // BUILDFLAG(IS_IOS)
+     outer_clip_node->clip.set_height(adjusted_container_height);
+@@ -1782,8 +1786,15 @@ gfx::Rect LayerTreeImpl::GetDeviceViewport() const {
+   // TODO(fsamuel): We should plumb |external_viewport| similar to the
+   // way we plumb |device_viewport_rect_|.
+   const gfx::Rect& external_viewport = host_impl_->external_viewport();
+-  if (external_viewport.IsEmpty())
++  if (external_viewport.IsEmpty()) {
++#if BUILDFLAG(IS_IOS)
++    // Solen: there the origin is no place but RoomAbovePage().
++    if (RoomAbovePage().y() > 0) {
++      return gfx::Rect(device_viewport_rect_.size());
++    }
++#endif
+     return device_viewport_rect_;
++  }
+   return external_viewport;
+ }
+ 
+@@ -3299,6 +3310,18 @@ void LayerTreeImpl::GetViewportSelection(
+         selection_.end.layer_id ? LayerById(selection_.end.layer_id) : nullptr,
+         device_scale_factor() * painted_device_scale_factor());
+   }
++#if BUILDFLAG(IS_IOS)
++  if (const float above = RoomAbovePage().y(); above > 0) {
++    const gfx::Vector2dF way(
++        0.f, -above / (device_scale_factor() * painted_device_scale_factor()));
++    for (gfx::SelectionBound* bound : {&selection->start, &selection->end}) {
++      const gfx::PointF start = bound->visible_edge_start() + way;
++      const gfx::PointF end = bound->visible_edge_end() + way;
++      bound->SetEdge(bound->edge_start() + way, bound->edge_end() + way);
++      bound->SetVisibleEdge(start, end);
++    }
++  }
++#endif
+ }
+ 
+ bool LayerTreeImpl::SmoothnessTakesPriority() const {
+diff --git a/cc/trees/layer_tree_impl.h b/cc/trees/layer_tree_impl.h
+index edfadc8d56..41f28f41fd 100644
+--- a/cc/trees/layer_tree_impl.h
++++ b/cc/trees/layer_tree_impl.h
+@@ -458,6 +458,16 @@ class CC_EXPORT LayerTreeImpl {
+   // future, all properties should flow through the pending and active layer
+   // trees and we shouldn't need to reach out to LayerTreeHostImpl.
+   gfx::Rect GetDeviceViewport() const;
++#if BUILDFLAG(IS_IOS)
++  // Solen: so many pixels are drawn above the page's own beginning, behind the
++  // clock. Comes as the origin of the viewport, which says something else only
++  // in a frame with a compositor of its own. Points of input and what the
++  // browser is told count from the page's beginning.
++  gfx::Vector2dF RoomAbovePage() const {
++    return gfx::Vector2dF(
++        0.f, settings().is_for_embedded_frame ? 0 : device_viewport_rect_.y());
++  }
++#endif
+ 
+   // This accessor is the same as above, except it only ever returns the
+   // internal (i.e. not external) device viewport.
+diff --git a/content/browser/renderer_host/render_widget_host_impl.cc b/content/browser/renderer_host/render_widget_host_impl.cc
+index a29de867e8..bc5aa240f8 100644
+--- a/content/browser/renderer_host/render_widget_host_impl.cc
++++ b/content/browser/renderer_host/render_widget_host_impl.cc
+@@ -1237,6 +1237,15 @@ blink::VisualProperties RenderWidgetHostImpl::GetVisualProperties() {
+   if (is_topmost_widget) {
+     visual_properties.compositor_viewport_pixel_rect =
+         gfx::Rect(view_->GetCompositorViewportPixelSize());
++#if BUILDFLAG(IS_IOS)
++    // Solen: what the interface leaves free above a page is no room for a bar,
++    // the page is drawn there, too. Lists that a page opens have none.
++    if (owner_delegate_) {
++      visual_properties.compositor_viewport_pixel_rect.set_y(
++          rvh_delegate_view->GetTopControlsMinHeight());
++    }
++    visual_properties.browser_controls_params.top_controls_min_height = 0;
++#endif
+     visual_properties.window_controls_overlay_rect =
+         delegate_->GetWindowsControlsOverlayRect();
+     visual_properties.virtual_keyboard_resize_height_device_px =
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios.h b/content/browser/renderer_host/render_widget_host_view_ios.h
+index b9124393a8..e8a705f8b5 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios.h
++++ b/content/browser/renderer_host/render_widget_host_view_ios.h
+@@ -263,6 +263,8 @@ class CONTENT_EXPORT RenderWidgetHostViewIOS
+   // Solen: how much of the view the bar of the browser takes from the page, in
+   // points.
+   int GetHeightOfBars();
++  // Solen: so much of the page is drawn above the view, behind the clock.
++  int GetRoomAbove();
+ 
+   friend class MockPointerLockRenderWidgetHostView;
+ 
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios.mm b/content/browser/renderer_host/render_widget_host_view_ios.mm
+index 3fdc76ebdc..808bb88339 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios.mm
+@@ -182,12 +182,19 @@ void RenderWidgetHostViewIOS::CopyFromSurfaceImpl(
+     bool is_copy_request_secure,
+     base::TimeDelta timeout,
+     base::OnceCallback<void(const content::CopyFromSurfaceResult&)> callback) {
++  gfx::Rect page_rect = src_rect;
++  if (const int above = GetRoomAbove(); above > 0) {
++    if (page_rect.IsEmpty()) {
++      page_rect = gfx::Rect(GetViewBounds().size());
++    }
++    page_rect.Offset(0, above);
++  }
+   base::WeakPtr<RenderWidgetHostImpl> popup_host;
+   base::WeakPtr<DelegatedFrameHost> popup_frame_host;
+   RenderWidgetHostViewBase::CopyMainAndPopupFromSurface(
+       host()->GetWeakPtr(),
+       browser_compositor_->GetDelegatedFrameHost()->GetWeakPtr(), popup_host,
+-      popup_frame_host, src_rect, dst_size, GetDeviceScaleFactor(),
++      popup_frame_host, page_rect, dst_size, GetDeviceScaleFactor(),
+       is_copy_request_secure, timeout, std::move(callback));
+ }
+ 
+@@ -381,6 +388,16 @@ int RenderWidgetHostViewIOS::GetHeightOfBars() {
+       GetDeviceScaleFactor());
+ }
+ 
++int RenderWidgetHostViewIOS::GetRoomAbove() {
++  RenderViewHostDelegateView* delegate =
++      host()->delegate() ? host()->delegate()->GetDelegateView() : nullptr;
++  if (!delegate || widget_type_ == WidgetType::kPopup) {
++    return 0;
++  }
++  return base::ClampRound(delegate->GetTopControlsMinHeight() /
++                          GetDeviceScaleFactor());
++}
++
+ #if !BUILDFLAG(IS_IOS_TVOS)
+ gfx::Size RenderWidgetHostViewIOS::GetVisibleViewportSize() {
+   // Solen: the keyboard covers the part that the bar takes from the page, too.
+@@ -499,13 +516,22 @@ void RenderWidgetHostViewIOS::UpdateScreenInfo() {
+           display_screen->GetPrimaryDisplay().id());
+ 
+   const bool screen_info_changed = screen_infos_ != new_screen_infos;
++  // Solen: the view stays where it is, and so do all places in it. Only what is
++  // drawn begins above it.
++  const int above = GetRoomAbove();
++  const gfx::Size drawn_size(native_view_size.width(),
++                             native_view_size.height() + above);
+   const bool compositor_size_changed =
+-      native_view_size != browser_compositor_->GetRendererSize();
++      drawn_size != browser_compositor_->GetRendererSize();
++#if !BUILDFLAG(IS_IOS_TVOS)
++  display_tree_->SetTop(-above);
++#endif  // !BUILDFLAG(IS_IOS_TVOS)
++  ui_view_->view_.superview.clipsToBounds = !above;
+   screen_infos_ = std::move(new_screen_infos);
+ 
+   if (!use_fixed_size_for_testing_ &&
+       (compositor_size_changed || screen_info_changed)) {
+-    browser_compositor_->UpdateSurfaceFromUIView(native_view_size);
++    browser_compositor_->UpdateSurfaceFromUIView(drawn_size);
+   }
+   ComputeDisplayFeature();
+ 
+diff --git a/content/shell/browser/shell.cc b/content/shell/browser/shell.cc
+index 7a7de1ad4a..9759fedfff 100644
+--- a/content/shell/browser/shell.cc
++++ b/content/shell/browser/shell.cc
+@@ -353,6 +353,10 @@ void Shell::ShowBar(bool shown, bool animated) {
+       animated, std::nullopt);
+ }
+ 
++int Shell::GetTopControlsMinHeight() {
++  return room_behind_clock_;
++}
++
+ int Shell::GetTopControlsHeight() {
+   return bar_room_above_;
+ }
+diff --git a/content/shell/browser/shell.h b/content/shell/browser/shell.h
+index a19418eda9..ece1d02936 100644
+--- a/content/shell/browser/shell.h
++++ b/content/shell/browser/shell.h
+@@ -191,6 +191,10 @@ class Shell : public WebContentsDelegate, public WebContentsObserver {
+   void ShowBar(bool shown, bool animated);
+   // The bar stays while the page is scrolled.
+   void KeepBar(bool keep);
++  // The page is also drawn that many pixels above its view, behind the clock.
++  // Its view reads that when it is laid out.
++  void SetRoomBehindClock(int room) { room_behind_clock_ = room; }
++  int GetTopControlsMinHeight() override;
+   int GetTopControlsHeight() override;
+   int GetBottomControlsHeight() override;
+   bool DoBrowserControlsShrinkRendererSize(WebContents* web_contents) override;
+@@ -287,6 +291,7 @@ class Shell : public WebContentsDelegate, public WebContentsObserver {
+ 
+   int bar_room_above_ = 0;
+   int bar_room_below_ = 0;
++  int room_behind_clock_ = 0;
+   float bar_shown_ = 1;
+   bool bar_shrinks_page_ = true;
+   bool bar_is_kept_ = false;
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index 06c92e7503..041090fc06 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -1741,6 +1741,18 @@ void LoadPicture(RenderFrameHost* frame,
+   }
+ }
+ 
++- (void)goBehindClock:(CGFloat)height {
++  if (_shell) {
++    const int room = base::ClampRound(height * UIScreen.mainScreen.scale);
++    if (room != _shell->GetTopControlsMinHeight()) {
++      _shell->SetRoomBehindClock(room);
++      UIView* page = [self contents]->GetContentNativeView().Get();
++      [page setNeedsLayout];
++      [page layoutIfNeeded];
++    }
++  }
++}
++
+ - (UIColor*)pageColor {
+   const std::optional<SkColor> color =
+       _shell ? [self contents]->GetBackgroundColor() : std::nullopt;
+diff --git a/content/shell/browser/solen_ui_api.h b/content/shell/browser/solen_ui_api.h
+index d02dba0215..52bc888937 100644
+--- a/content/shell/browser/solen_ui_api.h
++++ b/content/shell/browser/solen_ui_api.h
+@@ -103,6 +103,9 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ - (void)showBar:(BOOL)shown animated:(BOOL)animated;
+ // The bar covers its part of the view, but does not leave.
+ - (void)keepBar:(BOOL)keep;
++// The page is also drawn in the `height` points above its view, where the clock
++// is. Its own beginning, and all places in it, stay where the view begins.
++- (void)goBehindClock:(CGFloat)height;
+ // The colour of the page's background, and the one that it wants for the browser
+ // (theme-color).
+ @property(nonatomic, readonly, nullable) UIColor* pageColor;
+diff --git a/ui/accelerated_widget_mac/display_ca_layer_tree.h b/ui/accelerated_widget_mac/display_ca_layer_tree.h
+index 27bbd1bb6e..865f2efe84 100644
+--- a/ui/accelerated_widget_mac/display_ca_layer_tree.h
++++ b/ui/accelerated_widget_mac/display_ca_layer_tree.h
+@@ -34,6 +34,11 @@ class ACCELERATED_WIDGET_MAC_EXPORT DisplayCALayerTree
+ 
+   void UpdateCALayerTree(gfx::CALayerParams ca_layer_params) override;
+ 
++#if BUILDFLAG(IS_IOS)
++  // Solen: where the content begins in the root layer, in points.
++  void SetTop(CGFloat top);
++#endif
++
+  private:
+   void GotCALayerFrame(uint32_t ca_context_id);
+   void GotIOSurfaceFrame(base::apple::ScopedCFTypeRef<IOSurfaceRef> io_surface,
+diff --git a/ui/accelerated_widget_mac/display_ca_layer_tree.mm b/ui/accelerated_widget_mac/display_ca_layer_tree.mm
+index ee865acadf..08518fa942 100644
+--- a/ui/accelerated_widget_mac/display_ca_layer_tree.mm
++++ b/ui/accelerated_widget_mac/display_ca_layer_tree.mm
+@@ -69,6 +69,13 @@ DisplayCALayerTree::~DisplayCALayerTree() {
+   io_surface_layer_ = nil;
+ }
+ 
++#if BUILDFLAG(IS_IOS)
++void DisplayCALayerTree::SetTop(CGFloat top) {
++  ScopedCAActionDisabler disabler;
++  maybe_flipped_layer_.position = CGPointMake(0, top);
++}
++#endif
++
+ void DisplayCALayerTree::UpdateCALayerTree(gfx::CALayerParams ca_layer_params) {
+   // TODO(danakj): We should avoid lossy conversions to integer DIPs. The OS
+   // wants a floating point value.

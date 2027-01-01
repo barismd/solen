@@ -1,0 +1,254 @@
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index 4e1eeb0ffd..bf9d2793b7 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -26,6 +26,7 @@
+ #include "base/memory/self_deleting.h"
+ #include "base/no_destructor.h"
+ #include "base/numerics/safe_conversions.h"
++#include "base/pickle.h"
+ #include "base/scoped_observation.h"
+ #include "base/memory/memory_pressure_level.h"
+ #include "base/memory/weak_ptr.h"
+@@ -51,9 +52,11 @@
+ #include "content/public/browser/media_session.h"
+ #include "content/public/browser/navigation_controller.h"
+ #include "content/public/browser/navigation_entry.h"
++#include "content/public/browser/navigation_entry_restore_context.h"
+ #include "content/public/browser/navigation_handle.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_widget_host_view.h"
++#include "content/public/browser/restore_type.h"
+ #include "content/public/browser/screen_orientation_delegate.h"
+ #include "content/public/browser/ssl_status.h"
+ #include "content/public/browser/storage_partition.h"
+@@ -93,6 +96,7 @@
+ #include "services/network/public/mojom/url_response_head.mojom.h"
+ #include "services/service_manager/public/cpp/interface_provider.h"
+ #include "third_party/blink/public/common/page/page_zoom.h"
++#include "third_party/blink/public/common/page_state/page_state.h"
+ #include "third_party/blink/public/common/permissions/permission_utils.h"
+ #include "skia/ext/skia_utils_ios.h"
+ #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
+@@ -125,6 +129,8 @@
+ - (void)foundMatch:(NSInteger)match of:(NSInteger)count;
+ - (void)wantsToPrint:(content::RenderFrameHost*)frame;
+ - (void)barMoved:(CGFloat)part;
++// Without loading the page again.
++- (void)useDesktopSite:(BOOL)desktopSite;
+ @property(nonatomic) BOOL crashed;
+ // The address of a page that was removed because it needed too much memory.
+ @property(nonatomic, copy) NSString* removedAddress;
+@@ -978,6 +984,84 @@ void ConnectExtensions() {
+ namespace content {
+ namespace {
+ 
++// The pages of a tab as data for the interface, which keeps them while the tab
++// sleeps and until the next start. Android's WebView does the same, see
++// android_webview/browser/state_serializer.cc.
++constexpr uint32_t kPastVersion = 1;
++
++struct Past {
++  bool other_site = false;
++  int selected = 0;
++  std::vector<std::unique_ptr<NavigationEntry>> entries;
++};
++
++NSData* WritePast(WebContents& contents, bool other_site) {
++  NavigationController& controller = contents.GetController();
++  const int selected = controller.GetLastCommittedEntryIndex();
++  if (selected < 0 || controller.GetLastCommittedEntry()->IsInitialEntry()) {
++    return nil;
++  }
++  base::Pickle pickle;
++  pickle.WriteUInt32(kPastVersion);
++  pickle.WriteBool(other_site);
++  pickle.WriteInt(selected);
++  for (int i = 0; i < controller.GetEntryCount(); ++i) {
++    NavigationEntry& entry = *controller.GetEntryAtIndex(i);
++    pickle.WriteString(entry.GetURL().spec());
++    pickle.WriteString(entry.GetVirtualURL().spec());
++    pickle.WriteString16(entry.GetTitle());
++    pickle.WriteString(entry.GetPageState().ToEncodedData());
++    pickle.WriteBool(entry.GetHasPostData());
++    pickle.WriteInt64(
++        entry.GetTimestamp().ToDeltaSinceWindowsEpoch().InMicroseconds());
++  }
++  const auto bytes = pickle.AsBytes();
++  return [NSData dataWithBytes:bytes.data() length:bytes.size()];
++}
++
++std::optional<Past> ReadPast(NSData* data) {
++  base::PickleIterator pickle =
++      base::PickleIterator::WithData(base::apple::NSDataToSpan(data));
++  Past past;
++  uint32_t version = 0;
++  if (!pickle.ReadUInt32(&version) || version != kPastVersion ||
++      !pickle.ReadBool(&past.other_site) || !pickle.ReadInt(&past.selected)) {
++    return std::nullopt;
++  }
++  auto context = NavigationEntryRestoreContext::Create();
++  while (!pickle.ReachedEnd()) {
++    std::string url, shown, state;
++    std::u16string title;
++    bool posted = false;
++    int64_t time = 0;
++    if (!pickle.ReadString(&url) || !pickle.ReadString(&shown) ||
++        !pickle.ReadString16(&title) || !pickle.ReadString(&state) ||
++        !pickle.ReadBool(&posted) || !pickle.ReadInt64(&time)) {
++      return std::nullopt;
++    }
++    std::unique_ptr<NavigationEntry> entry = NavigationEntry::Create();
++    // SetVirtualURL() looks at the address, SetPageState() replaces it.
++    entry->SetURL(GURL(url));
++    entry->SetVirtualURL(GURL(shown));
++    entry->SetTitle(std::move(title));
++    entry->SetPageState(
++        state.empty()
++            ? blink::PageState::CreateFromURL(GURL(url))
++            : blink::PageState::CreateFromEncodedData(std::move(state)),
++        context.get());
++    entry->SetHasPostData(posted);
++    entry->SetTimestamp(
++        base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(time)));
++    entry->SetIsOverridingUserAgent(past.other_site);
++    past.entries.push_back(std::move(entry));
++  }
++  if (past.selected < 0 ||
++      static_cast<size_t>(past.selected) >= past.entries.size()) {
++    return std::nullopt;
++  }
++  return past;
++}
++
+ // iPads get the desktop's page unless the user asks for the other one, as in
+ // Safari; must agree with GetUserAgent() of the shell.
+ bool IsDesktopByDefault() {
+@@ -1246,6 +1330,16 @@ void LoadPicture(RenderFrameHost* frame,
+   if (!_shell || _desktopSite == desktopSite) {
+     return;
+   }
++  [self useDesktopSite:desktopSite];
++  content::NavigationController& controller = [self contents]->GetController();
++  if (content::NavigationEntry* entry = controller.GetLastCommittedEntry()) {
++    entry->SetIsOverridingUserAgent(desktopSite !=
++                                    content::IsDesktopByDefault());
++    controller.LoadOriginalRequestURL();
++  }
++}
++
++- (void)useDesktopSite:(BOOL)desktopSite {
+   _desktopSite = desktopSite;
+   const bool overrides = desktopSite != content::IsDesktopByDefault();
+   blink::UserAgentOverride ua;
+@@ -1265,11 +1359,6 @@ void LoadPicture(RenderFrameHost* frame,
+     ua.ua_metadata_override = metadata;
+   }
+   [self contents]->SetUserAgentOverride(ua, /*override_in_new_tabs=*/false);
+-  content::NavigationController& controller = [self contents]->GetController();
+-  if (content::NavigationEntry* entry = controller.GetLastCommittedEntry()) {
+-    entry->SetIsOverridingUserAgent(overrides);
+-    controller.LoadOriginalRequestURL();
+-  }
+ }
+ 
+ - (void)load:(NSString*)address {
+@@ -1287,6 +1376,29 @@ void LoadPicture(RenderFrameHost* frame,
+   [self contents]->GetController().LoadURLWithParams(params);
+ }
+ 
++- (NSData*)past {
++  return _shell ? content::WritePast(*[self contents],
++                                     _desktopSite !=
++                                         content::IsDesktopByDefault())
++                : nil;
++}
++
++- (void)forgetPages:(BOOL (^)(NSString* address, NSDate* time))unwanted {
++  if (!_shell) {
++    return;
++  }
++  content::NavigationController& controller = [self contents]->GetController();
++  if (controller.CanPruneAllButLastCommitted()) {
++    controller.DeleteNavigationEntries(
++        base::BindRepeating(^bool(content::NavigationEntry* entry) {
++          return unwanted(
++              base::SysUTF8ToNSString(entry->GetVirtualURL().spec()),
++              entry->GetTimestamp().ToNSDate());
++        }));
++    [self changed];
++  }
++}
++
+ - (void)goBack {
+   if (self.canGoBack) {
+     [self contents]->GetController().GoBack();
+@@ -1626,6 +1738,40 @@ void LoadPicture(RenderFrameHost* frame,
+   return content::TabFor(shell);
+ }
+ 
++- (id<SolenTab>)openTabWithPast:(NSData*)past
++                        address:(NSString*)address
++                        private:(BOOL)isPrivate {
++  std::optional<content::Past> pages = content::ReadPast(past);
++  if (!pages) {
++    return nil;
++  }
++  content::Ui& ui = content::GetUi();
++  ui.opening = true;
++  content::Shell* shell = content::Shell::CreateNewWindow(
++      content::ShellContentBrowserClient::Get()->browser_context(), GURL(),
++      nullptr, gfx::Size(),
++      isPrivate ? std::make_optional(content::GetSolenPrivateSession())
++                : std::nullopt);
++  ui.opening = false;
++  SolenTabImpl* tab = content::TabFor(shell);
++  if (pages->other_site) {
++    [tab useDesktopSite:!tab.desktopSite];
++  }
++  content::NavigationController& controller =
++      shell->web_contents()->GetController();
++  const GURL shown = pages->entries[pages->selected]->GetVirtualURL();
++  controller.Restore(pages->selected, content::RestoreType::kRestored,
++                     &pages->entries);
++  // The app may have ended before the last page was written down.
++  const GURL url(base::SysNSStringToUTF8(address));
++  if (url.is_valid() && url != shown) {
++    [tab load:address];
++  } else {
++    controller.LoadIfNecessary();
++  }
++  return tab;
++}
++
+ - (void)appearanceDidChange {
+   for (content::Shell* shell : content::Shell::windows()) {
+     shell->web_contents()->NotifyPreferencesChanged();
+diff --git a/content/shell/browser/solen_ui_api.h b/content/shell/browser/solen_ui_api.h
+index 11e0f08d4a..c3d74c61fc 100644
+--- a/content/shell/browser/solen_ui_api.h
++++ b/content/shell/browser/solen_ui_api.h
+@@ -106,6 +106,11 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ - (void)loadPicture:(NSString*)address
+          completion:(void (^)(NSURL* _Nullable file,
+                               NSString* _Nullable type))completion;
++// The pages that back and forward lead to, with the places they were scrolled
++// to and what was typed there. Only openTabWithPast: reads it.
++- (nullable NSData*)past;
++// Removes the pages for which `unwanted` is true, except the one on screen.
++- (void)forgetPages:(BOOL (^)(NSString* address, NSDate* time))unwanted;
+ @end
+ 
+ @protocol SolenEngine <NSObject>
+@@ -117,6 +122,11 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ // Cookies, storage and cache of the normal tabs.
+ - (void)clearBrowsingData:(void (^)(void))completion;
+ @optional
++// A tab that goes on where another one ended. `address`: what that one showed
++// last. Nil if `past` cannot be read.
++- (nullable id<SolenTab>)openTabWithPast:(NSData*)past
++                                 address:(NSString*)address
++                                 private:(BOOL)isPrivate;
+ // Only what is newer than `date`, and only of this website, if they are given.
+ - (void)clearBrowsingDataSince:(nullable NSDate*)date
+                           host:(nullable NSString*)host

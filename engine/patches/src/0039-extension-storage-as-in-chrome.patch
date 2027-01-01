@@ -1,0 +1,155 @@
+diff --git a/content/shell/browser/shell_content_browser_client.cc b/content/shell/browser/shell_content_browser_client.cc
+index 5aa8777d06..de68cb019a 100644
+--- a/content/shell/browser/shell_content_browser_client.cc
++++ b/content/shell/browser/shell_content_browser_client.cc
+@@ -1128,6 +1128,44 @@ bool ShellContentBrowserClient::DoesSiteRequireDedicatedProcess(
+          solen::IsExtensionURL(effective_site_url);
+ }
+ 
++// The following five are as in Chrome.
++
++// The private file system of extensions, which SQLite uses.
++void ShellContentBrowserClient::GetAdditionalAllowedSchemesForFileSystem(
++    std::vector<std::string>* additional_schemes) {
++  if (solen::ExtensionsEnabled()) {
++    additional_schemes->push_back("chrome-extension");
++  }
++}
++
++bool ShellContentBrowserClient::MayDeleteServiceWorkerRegistration(
++    const GURL& scope,
++    BrowserContext* browser_context) {
++  return !solen::ExtensionsEnabled() ||
++         !solen::NeedsExtensionBackground(scope, browser_context);
++}
++
++bool ShellContentBrowserClient::ShouldTryToUpdateServiceWorkerRegistration(
++    const GURL& scope,
++    BrowserContext* browser_context) {
++  return !solen::ExtensionsEnabled() ||
++         !solen::IsExtensionBackground(scope, browser_context);
++}
++
++bool ShellContentBrowserClient::ShouldTreatAsFirstPartyWhenTopLevel(
++    const url::Origin& top_frame_origin,
++    bool is_embedded_origin_secure) {
++  return solen::ExtensionsEnabled() &&
++         top_frame_origin.scheme() == "chrome-extension";
++}
++
++// The page of an extension inside a website sees what the rest of the
++// extension stores.
++bool ShellContentBrowserClient::ShouldUseFirstPartyStorageKey(
++    const url::Origin& origin) {
++  return solen::ExtensionsEnabled() && origin.scheme() == "chrome-extension";
++}
++
+ void ShellContentBrowserClient::
+     RegisterAssociatedInterfaceBindersForServiceWorker(
+         const ServiceWorkerVersionBaseInfo& service_worker_version_info,
+diff --git a/content/shell/browser/shell_content_browser_client.h b/content/shell/browser/shell_content_browser_client.h
+index 83f0b2c7fd..0c11ddf2b6 100644
+--- a/content/shell/browser/shell_content_browser_client.h
++++ b/content/shell/browser/shell_content_browser_client.h
+@@ -197,6 +197,18 @@ class ShellContentBrowserClient : public ContentBrowserClient {
+   void SiteInstanceGotProcessAndSite(SiteInstance* site_instance) override;
+   bool DoesSiteRequireDedicatedProcess(BrowserContext* browser_context,
+                                        const GURL& effective_site_url) override;
++  void GetAdditionalAllowedSchemesForFileSystem(
++      std::vector<std::string>* additional_schemes) override;
++  bool MayDeleteServiceWorkerRegistration(
++      const GURL& scope,
++      BrowserContext* browser_context) override;
++  bool ShouldTryToUpdateServiceWorkerRegistration(
++      const GURL& scope,
++      BrowserContext* browser_context) override;
++  bool ShouldTreatAsFirstPartyWhenTopLevel(
++      const url::Origin& top_frame_origin,
++      bool is_embedded_origin_secure) override;
++  bool ShouldUseFirstPartyStorageKey(const url::Origin& origin) override;
+   void RegisterAssociatedInterfaceBindersForServiceWorker(
+       const ServiceWorkerVersionBaseInfo& service_worker_version_info,
+       blink::AssociatedInterfaceRegistry& associated_registry) override;
+diff --git a/solen/extensions/solen_extensions.cc b/solen/extensions/solen_extensions.cc
+index 948df82d30..502e42015a 100644
+--- a/solen/extensions/solen_extensions.cc
++++ b/solen/extensions/solen_extensions.cc
+@@ -59,6 +59,7 @@
+ #include "extensions/browser/process_map.h"
+ #include "extensions/browser/renderer_startup_helper.h"
+ #include "extensions/browser/service_worker/service_worker_host.h"
++#include "extensions/browser/service_worker/service_worker_task_queue.h"
+ #include "extensions/browser/url_loader_factory_manager.h"
+ #include "extensions/browser/user_script_manager.h"
+ #include "extensions/browser/view_type_utils.h"
+@@ -67,6 +68,7 @@
+ #include "extensions/common/extension_l10n_util.h"
+ #include "extensions/common/extensions_client.h"
+ #include "extensions/common/manifest.h"
++#include "extensions/common/manifest_handlers/background_info.h"
+ #include "extensions/common/manifest_handlers/description_info.h"
+ #include "extensions/common/mojom/event_router.mojom.h"
+ #include "extensions/common/mojom/frame.mojom.h"
+@@ -405,6 +407,45 @@ bool IsExtensionURL(const GURL& url) {
+   return url.SchemeIs(extensions::kExtensionScheme);
+ }
+ 
++// As in ChromeContentBrowserClientExtensionsPart.
++static const extensions::Extension* ExtensionOfBackground(
++    const GURL& scope,
++    content::BrowserContext* context) {
++  if (!IsExtensionURL(scope)) {
++    return nullptr;
++  }
++  const extensions::Extension* extension =
++      extensions::ExtensionRegistry::Get(context)
++          ->enabled_extensions()
++          .GetExtensionOrAppByURL(scope);
++  return extension &&
++                 extensions::BackgroundInfo::IsServiceWorkerBased(extension) &&
++                 scope == extension->url()
++             ? extension
++             : nullptr;
++}
++
++bool IsExtensionBackground(const GURL& scope,
++                           content::BrowserContext* context) {
++  return ExtensionOfBackground(scope, context) != nullptr;
++}
++
++bool NeedsExtensionBackground(const GURL& scope,
++                              content::BrowserContext* context) {
++  const extensions::Extension* extension =
++      ExtensionOfBackground(scope, context);
++  if (!extension) {
++    return false;
++  }
++  auto* queue = extensions::ServiceWorkerTaskQueue::Get(context);
++  if (!queue) {
++    return false;
++  }
++  const base::Version registered =
++      queue->RetrieveRegisteredServiceWorkerVersion(extension->id());
++  return registered.IsValid() && registered == extension->version();
++}
++
+ void WebContentsCreated(content::WebContents* web_contents) {
+   if (IsExtensionContext(web_contents->GetBrowserContext())) {
+     extensions::SolenExtensionWebContentsObserver::CreateForWebContents(
+diff --git a/solen/extensions/solen_extensions.h b/solen/extensions/solen_extensions.h
+index 5bbab5deca..d9ad81a8f0 100644
+--- a/solen/extensions/solen_extensions.h
++++ b/solen/extensions/solen_extensions.h
+@@ -93,6 +93,12 @@ bool IsExtensionPopup(content::WebContents* web_contents);
+ 
+ // ContentBrowserClient:
+ bool IsExtensionURL(const GURL& url);
++// Whether `scope` belongs to the background of an extension that is turned on.
++bool IsExtensionBackground(const GURL& scope, content::BrowserContext* context);
++// The same, if this very version of the extension uses it: clearing website
++// data must not take it away.
++bool NeedsExtensionBackground(const GURL& scope,
++                              content::BrowserContext* context);
+ void WebContentsCreated(content::WebContents* web_contents);
+ void SiteInstanceGotProcessAndSite(content::SiteInstance* site_instance);
+ void ExposeInterfacesToRenderer(

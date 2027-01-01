@@ -1,0 +1,47 @@
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index 76b08dfdd7..06c92e7503 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -197,6 +197,8 @@ class TabObserver : public WebContentsObserver {
+   void DidChangeVisibleSecurityState() override { [tab_ changed]; }
+   void DidStartLoading() override { [tab_ changed]; }
+   void DidStopLoading() override { [tab_ changed]; }
++  void DidChangeThemeColor() override { [tab_ changed]; }
++  void OnBackgroundColorChanged() override { [tab_ changed]; }
+   // What the interface opens says this itself.
+   void DidStartNavigation(NavigationHandle* handle) override {
+     if (handle->IsInPrimaryMainFrame() && !handle->IsSameDocument() &&
+@@ -1739,6 +1741,18 @@ void LoadPicture(RenderFrameHost* frame,
+   }
+ }
+ 
++- (UIColor*)pageColor {
++  const std::optional<SkColor> color =
++      _shell ? [self contents]->GetBackgroundColor() : std::nullopt;
++  return color ? skia::UIColorFromSkColor(*color) : nil;
++}
++
++- (UIColor*)themeColor {
++  const std::optional<SkColor> color =
++      _shell ? [self contents]->GetThemeColor() : std::nullopt;
++  return color ? skia::UIColorFromSkColor(*color) : nil;
++}
++
+ - (void)barMoved:(CGFloat)part {
+   id<SolenUI> ui = content::GetUi().ui;
+   if ([ui respondsToSelector:@selector(tab:barShown:)]) {
+diff --git a/content/shell/browser/solen_ui_api.h b/content/shell/browser/solen_ui_api.h
+index 8d4e764637..d02dba0215 100644
+--- a/content/shell/browser/solen_ui_api.h
++++ b/content/shell/browser/solen_ui_api.h
+@@ -103,6 +103,10 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ - (void)showBar:(BOOL)shown animated:(BOOL)animated;
+ // The bar covers its part of the view, but does not leave.
+ - (void)keepBar:(BOOL)keep;
++// The colour of the page's background, and the one that it wants for the browser
++// (theme-color).
++@property(nonatomic, readonly, nullable) UIColor* pageColor;
++@property(nonatomic, readonly, nullable) UIColor* themeColor;
+ // A picture that the page shows, as a file that the interface has to remove,
+ // out of the cache if it is there. `type`: what the server calls it.
+ - (void)loadPicture:(NSString*)address

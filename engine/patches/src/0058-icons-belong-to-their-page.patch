@@ -1,0 +1,63 @@
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index 400d9f36f8..dee6bd9824 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -206,6 +206,13 @@ class TabObserver : public WebContentsObserver {
+           tab_.wrongCertificate = nil;
+         }
+         tab_.icon = nil;
++        documents_++;
++        if (handle->IsServedFromBackForwardCache()) {
++          // Such a page has said long ago which icons it has.
++          DidUpdateFaviconURL(handle->GetRenderFrameHost(),
++                              web_contents()->GetFaviconURLs(),
++                              blink::mojom::FaviconUpdateReason::kPageLoad);
++        }
+         if (tab_.isPrivate) {
+           HostZoomMap::GetForWebContents(web_contents())
+               ->SetTemporaryZoomLevel(handle->GetRenderFrameHost()->GetGlobalId(),
+@@ -268,23 +275,30 @@ class TabObserver : public WebContentsObserver {
+     if (!best) {
+       return;
+     }
++    // Late icons of a page that is already gone are not for the next one.
++    auto still_there = base::BindRepeating(
++        [](base::WeakPtr<TabObserver> self, int document) {
++          return self && self->documents_ == document;
++        },
++        weak_factory_.GetWeakPtr(), documents_);
+     __weak SolenTabImpl* tab = tab_;
+     web_contents()->DownloadImage(
+         best->icon_url, /*is_favicon=*/true, gfx::Size(kIconSize, kIconSize),
+         /*max_bitmap_size=*/256, /*bypass_cache=*/false,
+         base::BindOnce(
+-            [](SolenTabImpl* __weak target, int, int, const GURL&,
+-               const std::vector<SkBitmap>& bitmaps,
++            [](SolenTabImpl* __weak target,
++               base::RepeatingCallback<bool()> still_there, int, int,
++               const GURL&, const std::vector<SkBitmap>& bitmaps,
+                const std::vector<gfx::Size>&) {
+               // A .ico file has several.
+               auto largest = std::ranges::max_element(
+                   bitmaps, {}, [](const SkBitmap& one) { return one.width(); });
+-              if (target && largest != bitmaps.end()) {
++              if (target && still_there.Run() && largest != bitmaps.end()) {
+                 target.icon = ToImage(*largest, 2);
+                 [target changed];
+               }
+             },
+-            tab));
++            tab, std::move(still_there)));
+   }
+ 
+   void OnAudioStateChanged(bool audible) override { [tab_ changed]; }
+@@ -297,6 +311,9 @@ class TabObserver : public WebContentsObserver {
+ 
+   SolenTabImpl* __weak tab_;
+   int players_ = 0;
++  // Counts the pages of this tab.
++  int documents_ = 0;
++  base::WeakPtrFactory<TabObserver> weak_factory_{this};
+ };
+ 
+ struct Ui {

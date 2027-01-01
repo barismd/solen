@@ -1,0 +1,22 @@
+diff --git a/ui/base/accelerators/command.cc b/ui/base/accelerators/command.cc
+index dc3ab6f..c47ce43 100644
+--- a/ui/base/accelerators/command.cc
++++ b/ui/base/accelerators/command.cc
+@@ -77,7 +77,7 @@ Command::Command(std::string_view command_name,
+ std::string Command::CommandPlatform() {
+ #if BUILDFLAG(IS_WIN)
+   return ui::kKeybindingPlatformWin;
+-#elif BUILDFLAG(IS_MAC)
++#elif BUILDFLAG(IS_MAC) || BUILDFLAG(IS_IOS)
+   return ui::kKeybindingPlatformMac;
+ #elif BUILDFLAG(IS_CHROMEOS)
+   return ui::kKeybindingPlatformChromeOs;
+@@ -245,7 +245,7 @@ ui::Accelerator Command::ParseImpl(std::string_view accelerator,
+         // Mac the developer has to specify MacCtrl). Therefore we treat this
+         // as Command.
+         modifiers |= ui::EF_COMMAND_DOWN;
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_IOS)
+       } else if (platform_key == ui::kKeybindingPlatformDefault) {
+         // If we see "Command+foo" in the Default section it can mean two
+         // things, depending on the platform:

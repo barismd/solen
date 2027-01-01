@@ -1,0 +1,8 @@
+"NSBluetoothAlwaysUsageDescription" = "Để đăng nhập bằng khóa truy cập của thiết bị ở gần, và cho những trang web bạn cho phép dùng thiết bị Bluetooth.";
+"NSCameraUsageDescription" = "Cho những trang web bạn cho phép dùng camera.";
+"NSFaceIDUsageDescription" = "Bảo vệ dữ liệu đã lưu của bạn.";
+"NSLocalNetworkUsageDescription" = "Cho những trang web bạn cho phép truy cập thiết bị trong mạng của bạn.";
+"NSLocationWhenInUseUsageDescription" = "Cho những trang web bạn cho phép xem vị trí.";
+"NSMicrophoneUsageDescription" = "Cho những trang web bạn cho phép dùng micrô.";
+"NSPhotoLibraryAddUsageDescription" = "Để lưu hình ảnh từ trang web vào thư viện ảnh của bạn.";
+"NSPhotoLibraryUsageDescription" = "Để tải ảnh của bạn lên trang web.";

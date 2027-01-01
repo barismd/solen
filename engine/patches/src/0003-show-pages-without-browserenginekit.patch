@@ -1,0 +1,278 @@
+diff --git a/content/browser/child_process_launcher_helper_ios.mm b/content/browser/child_process_launcher_helper_ios.mm
+index de727af5fa..8eb17e67de 100644
+--- a/content/browser/child_process_launcher_helper_ios.mm
++++ b/content/browser/child_process_launcher_helper_ios.mm
+@@ -299,8 +299,6 @@ void ChildProcessLauncherHelper::OnChildProcessStarted(
+     xpc_connection_t xpc_connection =
+         launch_result->CreateXPCConnection(&error);
+     if (xpc_connection) {
+-      scoped_refptr<base::SequencedTaskRunner> client_task_runner =
+-          client_task_runner_;
+       bool is_gpu_process = GetProcessType() == switches::kGpuProcess;
+ 
+       xpc_connection_set_event_handler(xpc_connection, ^(xpc_object_t event) {
+@@ -309,42 +307,6 @@ void ChildProcessLauncherHelper::OnChildProcessStarted(
+           OnChildProcessTerminatedOnAnyThread(process_id);
+           return;
+         }
+-
+-        const char* message_type = xpc_dictionary_get_string(event, "message");
+-        if (message_type && std::string_view(message_type) == "layerHandle") {
+-          // We only expect this message from the GPU process.
+-          if (!is_gpu_process) {
+-            xpc_connection_cancel(xpc_connection);
+-            return;
+-          }
+-          xpc_object_t ca_layer_handle =
+-              xpc_dictionary_get_value(event, "layer");
+-          gpu::SurfaceHandle view_handle =
+-              xpc_dictionary_get_uint64(event, "handle");
+-
+-          // Validate arguments.
+-          if (!ca_layer_handle || !view_handle) {
+-            xpc_connection_cancel(xpc_connection);
+-            return;
+-          }
+-
+-          client_task_runner->PostTask(
+-              FROM_HERE,
+-              base::BindOnce(
+-                  [](gpu::SurfaceHandle view_handle,
+-                     xpc_object_t ca_layer_handle) {
+-                    NSError* error = nullptr;
+-                    BELayerHierarchyHandle* be_handle = [BELayerHierarchyHandle
+-                        handleWithXPCRepresentation:ca_layer_handle
+-                                              error:&error];
+-                    CALayerFrameSinkProvider* sink =
+-                        [CALayerFrameSinkProvider lookupByHandle:view_handle];
+-                    if (sink) {
+-                      sink.handle = be_handle;
+-                    }
+-                  },
+-                  view_handle, ca_layer_handle));
+-        }
+       });
+       xpc_connection_resume(xpc_connection);
+       xpc_object_t message = xpc_dictionary_create(nil, nil, 0);
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios.h b/content/browser/renderer_host/render_widget_host_view_ios.h
+index a5b9eb5f88..edbb24ab52 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios.h
++++ b/content/browser/renderer_host/render_widget_host_view_ios.h
+@@ -25,6 +25,7 @@
+ #include "ui/events/gesture_detection/filtered_gesture_provider.h"
+ 
+ namespace ui {
++class DisplayCALayerTree;
+ enum class DomCode : uint32_t;
+ }  // namespace ui
+ 
+@@ -314,6 +315,11 @@ class CONTENT_EXPORT RenderWidgetHostViewIOS
+ 
+   std::unique_ptr<BrowserCompositorIOS> browser_compositor_;
+   std::unique_ptr<UIViewHolder> ui_view_;
++
++#if !BUILDFLAG(IS_IOS_TVOS)
++  // Shows the compositor's output in the layer of `ui_view_`.
++  std::unique_ptr<ui::DisplayCALayerTree> display_tree_;
++#endif  // !BUILDFLAG(IS_IOS_TVOS)
+   base::WeakPtrFactory<RenderWidgetHostViewIOS> weak_factory_{this};
+ };
+ 
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios.mm b/content/browser/renderer_host/render_widget_host_view_ios.mm
+index 980095025e..1912930bd0 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios.mm
+@@ -42,6 +42,7 @@
+ #include "content/browser/renderer_host/render_widget_host_view_tvos_uiview.h"
+ #else
+ #include "content/browser/renderer_host/render_widget_host_view_ios_uiview.h"
++#include "ui/accelerated_widget_mac/display_ca_layer_tree.h"
+ #endif
+ 
+ @interface UIApplication (Testing)
+@@ -105,6 +106,10 @@ RenderWidgetHostViewIOS::RenderWidgetHostViewIOS(RenderWidgetHost* widget)
+   ui_view_ = std::make_unique<UIViewHolder>();
+   ui_view_->view_ =
+       [[RenderWidgetUIView alloc] initWithWidget:weak_factory_.GetWeakPtr()];
++#if !BUILDFLAG(IS_IOS_TVOS)
++  display_tree_ =
++      std::make_unique<ui::DisplayCALayerTree>(ui_view_->view_.layer);
++#endif  // !BUILDFLAG(IS_IOS_TVOS)
+ 
+   auto* screen = display::Screen::Get();
+   screen_infos_ =
+@@ -501,7 +506,11 @@ void RenderWidgetHostViewIOS::OnSynchronizedDisplayPropertiesChanged(
+ }
+ 
+ void RenderWidgetHostViewIOS::UpdateCALayerTree(
+-    gfx::CALayerParams ca_layer_params) {}
++    gfx::CALayerParams ca_layer_params) {
++#if !BUILDFLAG(IS_IOS_TVOS)
++  display_tree_->UpdateCALayerTree(std::move(ca_layer_params));
++#endif  // !BUILDFLAG(IS_IOS_TVOS)
++}
+ 
+ void RenderWidgetHostViewIOS::OnOldViewDidNavigatePreCommit() {
+   CHECK(browser_compositor_) << "Shouldn't be called during destruction!";
+diff --git a/gpu/ipc/service/image_transport_surface_overlay_mac.h b/gpu/ipc/service/image_transport_surface_overlay_mac.h
+index 6ea6c11306..7beb322cae 100644
+--- a/gpu/ipc/service/image_transport_surface_overlay_mac.h
++++ b/gpu/ipc/service/image_transport_surface_overlay_mac.h
+@@ -23,10 +23,6 @@
+ #include "ui/display/types/display_constants.h"
+ #endif
+ 
+-#if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS)
+-#include <BrowserEngineKit/BrowserEngineKit.h>
+-#endif
+-
+ @class CAContext;
+ @class CALayer;
+ 
+@@ -113,10 +109,6 @@ class ImageTransportSurfaceOverlayMacEGL : public gl::Presenter {
+   base::TimeDelta frame_interval_;
+ #endif
+ 
+-#if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS)
+-  BELayerHierarchy* __strong layer_hierarchy_;
+-#endif
+-
+   int cap_max_pending_swaps_ = 1;
+ 
+   base::WeakPtrFactory<ImageTransportSurfaceOverlayMacEGL> weak_ptr_factory_;
+diff --git a/gpu/ipc/service/image_transport_surface_overlay_mac.mm b/gpu/ipc/service/image_transport_surface_overlay_mac.mm
+index f9c1e0c20a..02ce793ce4 100644
+--- a/gpu/ipc/service/image_transport_surface_overlay_mac.mm
++++ b/gpu/ipc/service/image_transport_surface_overlay_mac.mm
+@@ -32,10 +32,6 @@
+ #include "ui/gfx/switches.h"
+ #include "ui/gl/ca_renderer_layer_params.h"
+ 
+-#if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS)
+-#include "gpu/ipc/common/ios/be_layer_hierarchy_transport.h"
+-#endif
+-
+ #if BUILDFLAG(SKIA_USE_DAWN)
+ #include "gpu/command_buffer/service/dawn_context_provider.h"
+ #endif
+@@ -125,25 +121,6 @@ ImageTransportSurfaceOverlayMacEGL::ImageTransportSurfaceOverlayMacEGL(
+   ca_layer_tree_coordinator_ = std::make_unique<ui::CALayerTreeCoordinator>(
+       !av_disabled_at_command_line, std::move(buffer_presented_callback),
+       std::move(gl_make_current_callback), GetMTLDevice(context_state));
+-
+-#if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS)
+-  // The BELayerHierarchy needs to be created on a thread that supports
+-  // libdispatch, so we proxy over to the main dispatch queue to do that.
+-  CALayer* root_ca_layer = ca_layer_tree_coordinator_->root_ca_layer();
+-  __block xpc_object_t ipc_representation;
+-  dispatch_sync(dispatch_get_main_queue(), ^{
+-    NSError* error = nullptr;
+-    layer_hierarchy_ = [BELayerHierarchy layerHierarchyWithError:&error];
+-    layer_hierarchy_.layer = root_ca_layer;
+-    ipc_representation = [layer_hierarchy_.handle createXPCRepresentation];
+-  });
+-
+-  BELayerHierarchyTransport* transport =
+-      BELayerHierarchyTransport::GetInstance();
+-  CHECK(transport);
+-  transport->ForwardBELayerHierarchyToBrowser(surface_handle,
+-                                              ipc_representation);
+-#endif
+ }
+ 
+ // For testing
+@@ -163,18 +140,6 @@ ImageTransportSurfaceOverlayMacEGL::ImageTransportSurfaceOverlayMacEGL(
+ 
+ ImageTransportSurfaceOverlayMacEGL::~ImageTransportSurfaceOverlayMacEGL() {
+   ca_layer_tree_coordinator_.reset();
+-
+-#if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS)
+-  // Capture and retain the BELayerHierarchy in a local __block var before
+-  // dropping the member var ref. Do this before dispatch_async() to avoid a
+-  // dealloc race between the block and the member var releasing the last ref.
+-  __block BELayerHierarchy* layer_hierarchy =
+-      std::exchange(layer_hierarchy_, nil);
+-  dispatch_async(dispatch_get_main_queue(), ^{
+-    [layer_hierarchy invalidate];
+-    layer_hierarchy = nil;
+-  });
+-#endif
+ }
+ 
+ void ImageTransportSurfaceOverlayMacEGL::Present(
+diff --git a/ui/accelerated_widget_mac/BUILD.gn b/ui/accelerated_widget_mac/BUILD.gn
+index 4b8ab883cf..52c91927e2 100644
+--- a/ui/accelerated_widget_mac/BUILD.gn
++++ b/ui/accelerated_widget_mac/BUILD.gn
+@@ -65,7 +65,7 @@ component("accelerated_widget_mac") {
+     configs += [ "//build/config/compiler:no_exit_time_destructors" ]
+   }
+ 
+-  if (is_mac || (is_ios && target_platform != "iphoneos")) {
++  if (is_mac || is_ios) {
+     sources += [
+       "display_ca_layer_tree.h",
+       "display_ca_layer_tree.mm",
+diff --git a/ui/accelerated_widget_mac/ca_layer_frame_sink_provider.h b/ui/accelerated_widget_mac/ca_layer_frame_sink_provider.h
+index 27153aecc3..75c547f6d5 100644
+--- a/ui/accelerated_widget_mac/ca_layer_frame_sink_provider.h
++++ b/ui/accelerated_widget_mac/ca_layer_frame_sink_provider.h
+@@ -10,19 +10,13 @@
+ #include "build/build_config.h"
+ #include "ui/gfx/native_ui_types.h"
+ 
+-#if !BUILDFLAG(IS_IOS_TVOS)
+-#include <BrowserEngineKit/BrowserEngineKit.h>
+-#endif  // !BUILDFLAG(IS_IOS_TVOS)
+-
+ namespace ui {
+ class CALayerFrameSink;
+ }
+ 
+-#if !BUILDFLAG(IS_IOS_TVOS)
+-@interface CALayerFrameSinkProvider : BELayerHierarchyHostingView
+-#else
++// Solen: a plain UIView on every platform. BELayerHierarchyHostingView only works
++// for apps with the browser engine entitlement.
+ @interface CALayerFrameSinkProvider : UIView
+-#endif
+ 
+ - (id)init;
+ - (ui::CALayerFrameSink*)frameSink;
+diff --git a/ui/accelerated_widget_mac/ca_layer_tree_coordinator.mm b/ui/accelerated_widget_mac/ca_layer_tree_coordinator.mm
+index aab161597d..cad678816f 100644
+--- a/ui/accelerated_widget_mac/ca_layer_tree_coordinator.mm
++++ b/ui/accelerated_widget_mac/ca_layer_tree_coordinator.mm
+@@ -174,7 +174,6 @@ void CALayerTreeCoordinator::EnsureCAContextAndRootLayer() {
+     root_ca_layer_.opaque = YES;
+   }
+   if (!ca_context_) {
+-#if !BUILDFLAG(IS_IOS) || BUILDFLAG(IS_IOS_TVOS)
+     // Create the CAContext to send this to the GPU process, and the layer
+     // for the context.
+ #if BUILDFLAG(IS_MAC)
+@@ -190,7 +189,6 @@ void CALayerTreeCoordinator::EnsureCAContextAndRootLayer() {
+     }];
+ #endif
+     ca_context_.layer = root_ca_layer_;
+-#endif  // !BUILDFLAG(IS_IOS) || BUILDFLAG(IS_IOS_TVOS)
+   }
+ }
+ 
+diff --git a/ui/accelerated_widget_mac/display_ca_layer_tree.mm b/ui/accelerated_widget_mac/display_ca_layer_tree.mm
+index 841621b8af..ee865acadf 100644
+--- a/ui/accelerated_widget_mac/display_ca_layer_tree.mm
++++ b/ui/accelerated_widget_mac/display_ca_layer_tree.mm
+@@ -46,7 +46,12 @@ DisplayCALayerTree::DisplayCALayerTree(CALayer* root_layer)
+       kCALayerWidthSizable | kCALayerHeightSizable;
+ #endif
+   maybe_flipped_layer_.anchorPoint = CGPointZero;
++#if BUILDFLAG(IS_IOS)
++  // Page content stays below UIKit's own views, such as selection handles.
++  [root_layer_ insertSublayer:maybe_flipped_layer_ atIndex:0];
++#else
+   [root_layer_ addSublayer:maybe_flipped_layer_];
++#endif
+ 
+ #if BUILDFLAG(IS_IOS)
+   [root_layer_ setDrawsAsynchronously:YES];

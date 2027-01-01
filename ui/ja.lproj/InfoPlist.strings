@@ -1,0 +1,8 @@
+"NSBluetoothAlwaysUsageDescription" = "近くのデバイスのパスキーでのサインインと、許可したサイトでのBluetooth機器の使用に必要です。";
+"NSCameraUsageDescription" = "許可したサイトでカメラを使うために必要です。";
+"NSFaceIDUsageDescription" = "保存した情報を保護します。";
+"NSLocalNetworkUsageDescription" = "許可したサイトがネットワーク上のデバイスに接続するために必要です。";
+"NSLocationWhenInUseUsageDescription" = "許可したサイトで位置情報を使うために必要です。";
+"NSMicrophoneUsageDescription" = "許可したサイトでマイクを使うために必要です。";
+"NSPhotoLibraryAddUsageDescription" = "サイトの画像を写真に保存するために必要です。";
+"NSPhotoLibraryUsageDescription" = "写真をサイトにアップロードするために必要です。";

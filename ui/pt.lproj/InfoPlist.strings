@@ -1,0 +1,8 @@
+"NSBluetoothAlwaysUsageDescription" = "Para entrar com a chave-senha de um dispositivo próximo e para sites que você permite usar dispositivos Bluetooth.";
+"NSCameraUsageDescription" = "Para sites que você permite usar a câmera.";
+"NSFaceIDUsageDescription" = "Protege seus dados salvos.";
+"NSLocalNetworkUsageDescription" = "Para sites que você permite acessar dispositivos na sua rede.";
+"NSLocationWhenInUseUsageDescription" = "Para sites que você permite ver sua localização.";
+"NSMicrophoneUsageDescription" = "Para sites que você permite usar o microfone.";
+"NSPhotoLibraryAddUsageDescription" = "Para salvar imagens de sites nas suas fotos.";
+"NSPhotoLibraryUsageDescription" = "Para enviar suas fotos a sites.";

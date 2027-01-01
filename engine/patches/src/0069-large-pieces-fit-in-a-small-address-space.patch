@@ -1,0 +1,81 @@
+diff --git a/extensions/browser/api/declarative_net_request/file_backed_ruleset_source.cc b/extensions/browser/api/declarative_net_request/file_backed_ruleset_source.cc
+index 0f66e661f8..7ccaee0bae 100644
+--- a/extensions/browser/api/declarative_net_request/file_backed_ruleset_source.cc
++++ b/extensions/browser/api/declarative_net_request/file_backed_ruleset_source.cc
+@@ -99,7 +99,7 @@ InstallWarning CreateInstallWarning(const base::FilePath& json_path,
+ 
+ ReadJSONRulesResult ParseRulesFromJSON(const RulesetID& ruleset_id,
+                                        const base::FilePath& json_path,
+-                                       const base::Value& rules,
++                                       base::Value rules,
+                                        size_t rule_limit,
+                                        bool is_dynamic_ruleset) {
+   ReadJSONRulesResult result;
+@@ -115,7 +115,7 @@ ReadJSONRulesResult ParseRulesFromJSON(const RulesetID& ruleset_id,
+   // We don't use json_schema_compiler::util::PopulateArrayFromList since it
+   // fails if a single Value can't be deserialized. However we want to ignore
+   // values which can't be parsed to maintain backwards compatibility.
+-  const base::ListValue& rules_list = rules.GetList();
++  base::ListValue& rules_list = rules.GetList();
+ 
+   // Ignore any rulesets which exceed the static rule count limit (This is
+   // defined as dnr_api::GUARANTEED_MINIMUM_STATIC_RULES + the global rule count
+@@ -129,9 +129,15 @@ ReadJSONRulesResult ParseRulesFromJSON(const RulesetID& ruleset_id,
+     return result;
+   }
+ 
++  // Solen: a rule takes more than 1 KB, and a list of a filter has tens of
++  // thousands. A vector that grows needs one piece of up to twice the final
++  // size next to the old one, which an iPhone does not have.
++  result.rules.reserve(rules_list.size());
+   for (size_t i = 0; i < rules_list.size(); i++) {
+     auto parsed_rule = dnr_api::Rule::FromValue(rules_list[i]);
+     if (parsed_rule.has_value()) {
++      // Solen: not needed any more.
++      rules_list[i] = base::Value();
+       if (result.rules.size() == rule_limit) {
+         result.rule_parse_warnings.push_back(
+             CreateInstallWarning(json_path, kRuleCountExceeded));
+@@ -392,10 +398,14 @@ ReadJSONRulesResult FileBackedRulesetSource::ReadJSONRules() const {
+         Status::kJSONParseError, std::move(value_with_error.error().message));
+   }
+ 
++  // Solen: the text is not needed any more.
++  const size_t json_file_size = json_contents.size();
++  json_contents = std::string();
++
+   ReadJSONRulesResult result =
+-      ParseRulesFromJSON(id(), json_path(), *value_with_error,
++      ParseRulesFromJSON(id(), json_path(), std::move(*value_with_error),
+                          rule_count_limit(), is_dynamic_ruleset());
+-  result.json_file_size = json_contents.size();
++  result.json_file_size = json_file_size;
+   return result;
+ }
+ 
+diff --git a/third_party/blink/renderer/platform/wtf/allocator/partitions.cc b/third_party/blink/renderer/platform/wtf/allocator/partitions.cc
+index 4054f59280..a7a5bd9b98 100644
+--- a/third_party/blink/renderer/platform/wtf/allocator/partitions.cc
++++ b/third_party/blink/renderer/platform/wtf/allocator/partitions.cc
+@@ -49,6 +49,7 @@
+ #include "partition_alloc/partition_alloc_constants.h"
+ #include "partition_alloc/partition_alloc_public_constants.h"
+ #include "partition_alloc/partition_root.h"
++#include "partition_alloc/small_address_space.h"
+ #include "third_party/blink/renderer/platform/wtf/wtf.h"
+ 
+ namespace blink {
+@@ -135,6 +136,13 @@ bool Partitions::InitializeOnce() {
+   partition_alloc::PartitionAllocGlobalInit(&Partitions::HandleOutOfMemory);
+ 
+   auto options = PartitionOptionsFromFeatures();
++  // Solen: all memory with BackupRefPtr is in one pool, everything else in a
++  // second one of the same size. With pools of 512 MB the first is full while
++  // the second has almost nothing but ArrayBuffers. Texts and tables of Blink,
++  // which raw_ptr hardly ever points to, go to the second.
++  if (partition_alloc::HasSmallAddressSpace()) {
++    options.backup_ref_ptr = PartitionOptions::kDisabled;
++  }
+   static base::NoDestructor<partition_alloc::PartitionAllocator>
+       buffer_allocator(options);
+   buffer_root_ = buffer_allocator->root();

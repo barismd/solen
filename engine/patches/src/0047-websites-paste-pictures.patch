@@ -1,0 +1,27 @@
+diff --git a/ui/base/clipboard/clipboard_ios.mm b/ui/base/clipboard/clipboard_ios.mm
+index 92206cbd69..c4bd8e0720 100644
+--- a/ui/base/clipboard/clipboard_ios.mm
++++ b/ui/base/clipboard/clipboard_ios.mm
+@@ -98,8 +98,10 @@ void ClipboardIOS::GetAllAvailableFormats(
+     }
+   }
+ 
++  // Solen: ReadPng() converts every kind of picture.
+   if (formats.contains(ClipboardFormatType::PngType()) ||
+-      formats.contains(ClipboardFormatType::BitmapType())) {
++      formats.contains(ClipboardFormatType::BitmapType()) ||
++      GetPasteboard().hasImages) {
+     formats.insert(ClipboardFormatType::PngType());
+     formats.insert(ClipboardFormatType::BitmapType());
+   }
+@@ -132,6 +134,10 @@ void ClipboardIOS::GetStandardFormats(
+         if (available_formats.contains(ClipboardFormatType::FilenamesType())) {
+           types.push_back(kMimeTypeUriList16);
+         }
++        // Solen: as on macOS. Without it no website can paste a picture.
++        if (available_formats.contains(ClipboardFormatType::PngType())) {
++          types.push_back(kMimeTypePng16);
++        }
+         std::move(callback).Run(std::move(types));
+       };
+ 

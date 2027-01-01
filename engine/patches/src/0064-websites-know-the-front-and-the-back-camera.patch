@@ -1,0 +1,20 @@
+diff --git a/media/capture/video/apple/video_capture_device_factory_apple.mm b/media/capture/video/apple/video_capture_device_factory_apple.mm
+index 48ee4a6ba3..fc477a6721 100644
+--- a/media/capture/video/apple/video_capture_device_factory_apple.mm
++++ b/media/capture/video/apple/video_capture_device_factory_apple.mm
+@@ -297,6 +297,15 @@ void VideoCaptureDeviceFactoryApple::GetDevicesInfo(
+       VideoCaptureDeviceDescriptor descriptor(
+           base::SysNSStringToUTF8(device.localizedName), device_id, model_id,
+           capture_api, control_support, device_transport_type);
++#if BUILDFLAG(IS_IOS)
++      // Solen: websites ask for the camera that looks at the user or away from
++      // them (`facingMode`), as readers of QR codes do.
++      if (device.position == AVCaptureDevicePositionFront) {
++        descriptor.facing = MEDIA_VIDEO_FACING_USER;
++      } else if (device.position == AVCaptureDevicePositionBack) {
++        descriptor.facing = MEDIA_VIDEO_FACING_ENVIRONMENT;
++      }
++#endif
+       if (IsDeviceBlocked(descriptor)) {
+         if (debug_logging_enabled) {
+           LOG(ERROR) << "Device is blocklisted";

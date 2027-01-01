@@ -1,0 +1,52 @@
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index 8f3f0fffc7..d8c105fd75 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -1551,6 +1551,31 @@ void LoadPicture(RenderFrameHost* frame,
+   }
+ }
+ 
++- (NSArray<NSArray<NSString*>*>*)pagesBehind:(BOOL)back {
++  NSMutableArray<NSArray<NSString*>*>* pages = [NSMutableArray array];
++  if (!_shell) {
++    return pages;
++  }
++  content::NavigationController& controller = [self contents]->GetController();
++  const int step = back ? -1 : 1;
++  for (int index = controller.GetLastCommittedEntryIndex() + step;
++       index >= 0 && index < controller.GetEntryCount(); index += step) {
++    content::NavigationEntry* entry = controller.GetEntryAtIndex(index);
++    // The website's own title, or its address if it has none.
++    [pages addObject:@[
++      base::SysUTF16ToNSString(entry->GetTitleForDisplay()),
++      base::SysUTF8ToNSString(entry->GetVirtualURL().spec())
++    ]];
++  }
++  return pages;
++}
++
++- (void)goBy:(NSInteger)pages {
++  if (_shell && [self contents]->GetController().CanGoToOffset(pages)) {
++    [self contents]->GetController().GoToOffset(pages);
++  }
++}
++
+ - (void)goBack {
+   if (self.canGoBack) {
+     [self contents]->GetController().GoBack();
+diff --git a/content/shell/browser/solen_ui_api.h b/content/shell/browser/solen_ui_api.h
+index 52bc888937..89cb8ac0b4 100644
+--- a/content/shell/browser/solen_ui_api.h
++++ b/content/shell/browser/solen_ui_api.h
+@@ -120,6 +120,11 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ - (nullable NSData*)past;
+ // Removes the pages for which `unwanted` is true, except the one on screen.
+ - (void)forgetPages:(BOOL (^)(NSString* address, NSDate* time))unwanted;
++// The pages that Back (or Forward) leads to, the nearest first: title and
++// address of each.
++- (NSArray<NSArray<NSString*>*>*)pagesBehind:(BOOL)back;
++// Goes so many pages on, or back if negative.
++- (void)goBy:(NSInteger)pages;
+ @end
+ 
+ @protocol SolenEngine <NSObject>

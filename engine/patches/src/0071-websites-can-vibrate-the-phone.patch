@@ -1,0 +1,231 @@
+diff --git a/services/device/device_service.cc b/services/device/device_service.cc
+index 5f46780ef2..7b08d9557d 100644
+--- a/services/device/device_service.cc
++++ b/services/device/device_service.cc
+@@ -39,6 +39,10 @@
+ #include "services/device/battery/battery_status_service.h"
+ #endif
+ 
++#if BUILDFLAG(IS_IOS)
++#include "services/device/vibration/vibration_manager_ios.h"  // Solen
++#endif
++
+ #if BUILDFLAG(ENABLE_COMPUTE_PRESSURE)
+ #include "services/device/compute_pressure/pressure_manager_impl.h"
+ #endif
+@@ -211,6 +215,8 @@ void DeviceService::BindVibrationManager(
+     mojo::PendingRemote<mojom::VibrationManagerListener> listener) {
+ #if BUILDFLAG(IS_ANDROID)
+   VibrationManagerAndroid::Create(std::move(receiver), std::move(listener));
++#elif BUILDFLAG(IS_IOS)
++  VibrationManagerIOS::Create(std::move(receiver), std::move(listener));  // Solen
+ #else
+   VibrationManagerImpl::Create(std::move(receiver), std::move(listener));
+ #endif
+diff --git a/services/device/vibration/BUILD.gn b/services/device/vibration/BUILD.gn
+index 390287a2c2..a9668a458e 100644
+--- a/services/device/vibration/BUILD.gn
++++ b/services/device/vibration/BUILD.gn
+@@ -34,4 +34,16 @@ source_set("vibration") {
+ 
+     deps += [ "//services/device/vibration/android:vibration_jni_headers" ]
+   }
++
++  # Solen: the motor of the iPhone.
++  if (is_ios) {
++    sources += [
++      "vibration_manager_ios.h",
++      "vibration_manager_ios.mm",
++    ]
++    frameworks = [
++      "CoreHaptics.framework",
++      "Foundation.framework",
++    ]
++  }
+ }
+diff --git a/services/device/vibration/vibration_manager_impl.cc b/services/device/vibration/vibration_manager_impl.cc
+index 1e321bbdad..de4e00e9ea 100644
+--- a/services/device/vibration/vibration_manager_impl.cc
++++ b/services/device/vibration/vibration_manager_impl.cc
+@@ -34,6 +34,7 @@ void VibrationManagerImpl::Vibrate(int64_t milliseconds,
+ }
+ 
+ void VibrationManagerImpl::Cancel(CancelCallback callback) {
++  PlatformCancel();  // Solen: nothing stopped the vibration.
+   VibrationManagerImpl::cancelled_for_testing_ = true;
+   std::move(callback).Run();
+ }
+diff --git a/services/device/vibration/vibration_manager_ios.h b/services/device/vibration/vibration_manager_ios.h
+new file mode 100644
+index 0000000000..f91b5b7a55
+--- /dev/null
++++ b/services/device/vibration/vibration_manager_ios.h
+@@ -0,0 +1,31 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Solen: navigator.vibrate() on the iPhone. See vibration_manager_ios.mm.
++
++#ifndef SERVICES_DEVICE_VIBRATION_VIBRATION_MANAGER_IOS_H_
++#define SERVICES_DEVICE_VIBRATION_VIBRATION_MANAGER_IOS_H_
++
++#include "mojo/public/cpp/bindings/pending_receiver.h"
++#include "mojo/public/cpp/bindings/pending_remote.h"
++#include "services/device/vibration/vibration_manager_impl.h"
++
++namespace device {
++
++class VibrationManagerIOS : public VibrationManagerImpl {
++ public:
++  static void Create(
++      mojo::PendingReceiver<mojom::VibrationManager> receiver,
++      mojo::PendingRemote<mojom::VibrationManagerListener> listener);
++
++  using VibrationManagerImpl::VibrationManagerImpl;
++
++ protected:
++  void PlatformVibrate(int64_t milliseconds) override;
++  void PlatformCancel() override;
++};
++
++}  // namespace device
++
++#endif  // SERVICES_DEVICE_VIBRATION_VIBRATION_MANAGER_IOS_H_
+diff --git a/services/device/vibration/vibration_manager_ios.mm b/services/device/vibration/vibration_manager_ios.mm
+new file mode 100644
+index 0000000000..c3b5f28f79
+--- /dev/null
++++ b/services/device/vibration/vibration_manager_ios.mm
+@@ -0,0 +1,131 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Solen: navigator.vibrate() on the iPhone, with Core Haptics. An iPad has no
++// motor; there nothing happens, as in Chrome on a computer.
++
++#include "services/device/vibration/vibration_manager_ios.h"
++
++#import <CoreHaptics/CoreHaptics.h>
++#import <Foundation/Foundation.h>
++
++#include <memory>
++#include <utility>
++
++#include "base/logging.h"
++#include "base/strings/sys_string_conversions.h"
++#include "mojo/public/cpp/bindings/self_owned_receiver.h"
++
++// The device has one motor, so there is one of these. Starting an engine takes a
++// moment, which no thread of the browser has to wait for; the queue keeps the
++// order of starting and stopping.
++@interface SolenVibration : NSObject
+++ (instancetype)shared;
++- (void)vibrate:(NSTimeInterval)seconds;
++- (void)cancel;
++@end
++
++@implementation SolenVibration {
++  dispatch_queue_t _queue;
++  CHHapticEngine* _engine;
++}
++
+++ (instancetype)shared {
++  static SolenVibration* shared = [[SolenVibration alloc] init];
++  return shared;
++}
++
++- (instancetype)init {
++  if ((self = [super init])) {
++    _queue = dispatch_queue_create("solen.vibration", DISPATCH_QUEUE_SERIAL);
++  }
++  return self;
++}
++
++- (void)vibrate:(NSTimeInterval)seconds {
++  if (seconds <= 0 ||
++      !CHHapticEngine.capabilitiesForHardware.supportsHaptics) {
++    return;
++  }
++  dispatch_async(_queue, ^{
++    [self stop];
++    // An engine for each vibration, which ends with it. One that is used again
++    // may be stopping by itself at that moment.
++    CHHapticEngine* engine = [[CHHapticEngine alloc] initAndReturnError:nil];
++    // Sound of the page and of other apps goes on.
++    engine.playsHapticsOnly = YES;
++    CHHapticEvent* event = [[CHHapticEvent alloc]
++        initWithEventType:CHHapticEventTypeHapticContinuous
++               parameters:@[
++                 [[CHHapticEventParameter alloc]
++                     initWithParameterID:CHHapticEventParameterIDHapticIntensity
++                                   value:1],
++                 [[CHHapticEventParameter alloc]
++                     initWithParameterID:CHHapticEventParameterIDHapticSharpness
++                                   value:0.4],
++               ]
++             relativeTime:0
++                 duration:seconds];
++    CHHapticPattern* pattern = [[CHHapticPattern alloc] initWithEvents:@[ event ]
++                                                            parameters:@[]
++                                                                 error:nil];
++    if (!pattern || ![engine startAndReturnError:nil]) {
++      return;
++    }
++    // iOS stops an engine at any time, for example for a call, and Core Haptics
++    // answers whatever comes after that with an exception instead of an error.
++    @try {
++      id<CHHapticPatternPlayer> player =
++          [engine createPlayerWithPattern:pattern error:nil];
++      [player startAtTime:CHHapticTimeImmediate error:nil];
++      [engine notifyWhenPlayersFinished:^CHHapticEngineFinishedAction(
++                  NSError* error) {
++        return CHHapticEngineFinishedActionStopEngine;
++      }];
++      self->_engine = engine;
++    } @catch (NSException* exception) {
++      LOG(WARNING) << "Vibration: "
++                   << base::SysNSStringToUTF8(exception.reason);
++    }
++  });
++}
++
++- (void)cancel {
++  dispatch_async(_queue, ^{
++    [self stop];
++  });
++}
++
++// Stops the engine, not the player: that is allowed when it has ended already.
++- (void)stop {
++  CHHapticEngine* engine = _engine;
++  _engine = nil;
++  [engine stopWithCompletionHandler:^(NSError* error) {
++    // Until then somebody has to keep it.
++    (void)engine;
++  }];
++}
++
++@end
++
++namespace device {
++
++// static
++void VibrationManagerIOS::Create(
++    mojo::PendingReceiver<mojom::VibrationManager> receiver,
++    mojo::PendingRemote<mojom::VibrationManagerListener> listener) {
++  mojo::MakeSelfOwnedReceiver(
++      std::make_unique<VibrationManagerIOS>(std::move(listener)),
++      std::move(receiver));
++}
++
++void VibrationManagerIOS::PlatformVibrate(int64_t milliseconds) {
++  [SolenVibration.shared vibrate:milliseconds / 1000.0];
++}
++
++void VibrationManagerIOS::PlatformCancel() {
++  [SolenVibration.shared cancel];
++}
++
++}  // namespace device

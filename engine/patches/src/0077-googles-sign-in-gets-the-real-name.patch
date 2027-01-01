@@ -1,0 +1,180 @@
+diff --git a/content/browser/renderer_host/navigation_request.cc b/content/browser/renderer_host/navigation_request.cc
+index b63c3ec0c8..ff064759b5 100644
+--- a/content/browser/renderer_host/navigation_request.cc
++++ b/content/browser/renderer_host/navigation_request.cc
+@@ -9608,6 +9608,11 @@ void NavigationRequest::OnWillRedirectRequestProcessed(
+ #else
+       CHECK(is_safe_to_delete_);
+       base::AutoReset<bool> resetter(&is_safe_to_delete_, false);
++#endif
++#if BUILDFLAG(IS_IOS)
++      // Solen: the User-Agent may change here, too; the request to the new
++      // address gets its headers only after this.
++      base::AutoReset<bool> resetter2(&ua_change_requires_reload_, false);
+ #endif
+       GetDelegate()->DidRedirectNavigation(this);
+ #if BUILDFLAG(IS_ANDROID)
+@@ -11635,7 +11640,8 @@ void NavigationRequest::SetIsOverridingUserAgent(bool override_ua) {
+     return;
+   }
+ 
+-  // This code assumes it is only called from DidStartNavigation().
++  // This code assumes it is only called from DidStartNavigation(), in Solen also
++  // from DidRedirectNavigation().
+   CHECK(!ua_change_requires_reload_);
+ 
+   commit_params_->is_overriding_user_agent = override_ua;
+diff --git a/content/shell/browser/solen_tabs_ios.h b/content/shell/browser/solen_tabs_ios.h
+index 3fd593219a..b37c08e318 100644
+--- a/content/shell/browser/solen_tabs_ios.h
++++ b/content/shell/browser/solen_tabs_ios.h
+@@ -45,6 +45,9 @@ struct ContextMenuParams;
+ // The Chrome Web Store offers its button only to computers, but its pages fit on
+ // a phone.
+ bool IsExtensionStore(const GURL& url);
++// Google lets people sign in only if the browser says its own name there and not
++// that of another one: support.google.com/accounts/answer/7675428.
++bool WantsRealName(const GURL& url);
+ 
+ // Connects content::Shell, one per tab, to the user interface. Without
+ // SolenUI.framework every function but HasSolenUI() does nothing.
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index 041090fc06..392f2ed88f 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -32,6 +32,7 @@
+ #include "base/memory/weak_ptr.h"
+ #include "base/memory_coordinator/memory_pressure_source.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
+ #include "base/strings/string_view_util.h"
+ #include "base/strings/strcat.h"
+ #include "base/strings/sys_string_conversions.h"
+@@ -114,6 +115,7 @@
+ #include "url/gurl.h"
+ #include "url/origin.h"
+ #include "url/scheme_host_port.h"
++#include "url/url_constants.h"
+ 
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+ #include "solen/extensions/extensions_switch.h"
+@@ -132,8 +134,11 @@
+ - (void)barMoved:(CGFloat)part;
+ // Without loading the page again.
+ - (void)useDesktopSite:(BOOL)desktopSite;
+-// Whether this page is asked for as the kind of device that this one is not.
++// Whether this page is asked for as something else than the engine says by
++// itself: as the other kind of device, or as Solen.
+ - (BOOL)isOtherSite:(const GURL&)url;
++// Chooses what such a page is told.
++- (void)introduceTo:(const GURL&)url;
+ @property(nonatomic) BOOL crashed;
+ // The address of a page that was removed because it needed too much memory.
+ @property(nonatomic, copy) NSString* removedAddress;
+@@ -201,8 +206,19 @@ class TabObserver : public WebContentsObserver {
+   void OnBackgroundColorChanged() override { [tab_ changed]; }
+   // What the interface opens says this itself.
+   void DidStartNavigation(NavigationHandle* handle) override {
+-    if (handle->IsInPrimaryMainFrame() && !handle->IsSameDocument() &&
+-        handle->IsRendererInitiated()) {
++    if (handle->IsInPrimaryMainFrame() && !handle->IsSameDocument()) {
++      [tab_ introduceTo:handle->GetURL()];
++      if (handle->IsRendererInitiated() || WantsRealName(handle->GetURL())) {
++        handle->SetIsOverridingUserAgent([tab_ isOtherSite:handle->GetURL()]);
++      }
++    }
++  }
++  // Websites send people to Google's sign-in and get them back this way.
++  void DidRedirectNavigation(NavigationHandle* handle) override {
++    const std::vector<GURL>& way = handle->GetRedirectChain();
++    if (handle->IsInPrimaryMainFrame() && way.size() > 1 &&
++        WantsRealName(way[way.size() - 2]) != WantsRealName(handle->GetURL())) {
++      [tab_ introduceTo:handle->GetURL()];
+       handle->SetIsOverridingUserAgent([tab_ isOtherSite:handle->GetURL()]);
+     }
+   }
+@@ -390,6 +406,10 @@ bool IsExtensionStore(const GURL& url) {
+            url.path().starts_with("/webstore")));
+ }
+ 
++bool WantsRealName(const GURL& url) {
++  return url.SchemeIs(url::kHttpsScheme) && url.host() == "accounts.google.com";
++}
++
+ std::u16string SolenText(const std::string& english) {
+   NSString* key = base::SysUTF8ToNSString(english);
+   NSBundle* words = [NSBundle bundleForClass:[(NSObject*)GetUi().ui class]];
+@@ -1164,6 +1184,37 @@ void PrepareOtherSite(WebContents* contents) {
+   contents->SetUserAgentOverride(ua, /*override_in_new_tabs=*/false);
+ }
+ 
++// Lets the pages of a tab be asked for as what this is: Solen on an iPhone or
++// an iPad. Other websites would answer that with what they have for Safari.
++void PrepareRealName(WebContents* contents, bool desktop) {
++  NSString* version = [NSBundle.mainBundle
++      objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
++  const std::string solen = base::SysNSStringToUTF8(version ?: @"1.0");
++  const std::string system =
++      base::SysNSStringToUTF8(UIDevice.currentDevice.systemVersion);
++  std::string system_in_agent;
++  base::ReplaceChars(system, ".", "_", &system_in_agent);
++  const bool tablet = IsDesktopByDefault();
++  blink::UserAgentOverride ua =
++      blink::UserAgentOverride::UserAgentOnly(base::StrCat(
++          {"Mozilla/5.0 (", tablet ? "iPad; CPU OS " : "iPhone; CPU iPhone OS ",
++           system_in_agent,
++           " like Mac OS X) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/",
++           version_info::GetMajorVersionNumber(), ".0.0.0 ",
++           desktop ? "" : "Mobile ", "Safari/537.36 Solen/", solen}));
++  blink::UserAgentMetadata metadata = GetShellUserAgentMetadata();
++  metadata.brand_version_list.emplace_back(
++      "Solen", solen.substr(0, solen.find('.')));
++  metadata.brand_full_version_list.emplace_back("Solen", solen);
++  metadata.platform = "iOS";
++  metadata.platform_version = system;
++  metadata.model = tablet ? "iPad" : "iPhone";
++  metadata.mobile = !desktop;
++  metadata.form_factors = {tablet ? "Tablet" : "Mobile"};
++  ua.ua_metadata_override = metadata;
++  contents->SetUserAgentOverride(ua, /*override_in_new_tabs=*/false);
++}
++
+ // The DevTools protocol for the interface.
+ class SolenDebugger : public DevToolsAgentHostClient {
+  public:
+@@ -1437,7 +1488,21 @@ void LoadPicture(RenderFrameHost* frame,
+   _desktopSite = desktopSite;
+ }
+ 
++- (void)introduceTo:(const GURL&)url {
++  if (!_shell) {
++    return;
++  }
++  if (content::WantsRealName(url)) {
++    content::PrepareRealName([self contents], _desktopSite);
++  } else {
++    content::PrepareOtherSite([self contents]);
++  }
++}
++
+ - (BOOL)isOtherSite:(const GURL&)url {
++  if (content::WantsRealName(url)) {
++    return YES;
++  }
+   const bool desktop = _desktopSite || content::IsExtensionStore(url);
+   return desktop != content::IsDesktopByDefault();
+ }
+diff --git a/third_party/blink/renderer/core/execution_context/navigator_base.cc b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+index 5816d5469b..d9e974cf26 100644
+--- a/third_party/blink/renderer/core/execution_context/navigator_base.cc
++++ b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+@@ -83,6 +83,9 @@ String NavigatorBase::platform() const {
+   if (agent.contains("Macintosh")) {
+     return "MacIntel";
+   }
++  if (agent.contains("iPad")) {
++    return "iPad";
++  }
+ #endif
+   return GetReducedNavigatorPlatform();
+ }

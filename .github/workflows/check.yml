@@ -1,0 +1,22 @@
+name: Check patches
+# Compiles only the files our patches touch, on top of the output of an earlier Engine run. Takes about half an hour.
+on:
+  workflow_dispatch:
+    inputs:
+      run: { description: "Engine run ID", required: true, type: string }
+      artifact: { description: "Partial artifact in that run", default: partial-1, type: string }
+permissions:
+  contents: read
+  actions: read
+jobs:
+  check:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - run: engine/build_round.sh prepare
+      - run: engine/build_round.sh sync
+      - uses: actions/download-artifact@v5
+        with: { name: "${{ inputs.artifact }}", run-id: "${{ inputs.run }}", github-token: "${{ github.token }}", path: "${{ runner.temp }}/engine/downloaded" }
+      - run: engine/build_round.sh restore
+      - run: engine/build_round.sh check

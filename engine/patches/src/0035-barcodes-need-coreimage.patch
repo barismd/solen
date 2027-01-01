@@ -1,0 +1,15 @@
+diff --git a/services/shape_detection/BUILD.gn b/services/shape_detection/BUILD.gn
+index 7a077af..77974ac 100644
+--- a/services/shape_detection/BUILD.gn
++++ b/services/shape_detection/BUILD.gn
+@@ -47,6 +47,10 @@ source_set("lib") {
+       "QuartzCore.framework",
+       "Vision.framework",
+     ]
++    if (is_ios) {
++      # On macOS it is a part of QuartzCore.
++      frameworks += [ "CoreImage.framework" ]
++    }
+   } else if (is_win) {
+     sources += [
+       "detection_utils_win.cc",

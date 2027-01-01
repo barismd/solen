@@ -1,0 +1,8 @@
+"NSBluetoothAlwaysUsageDescription" = "لتسجيل الدخول بمفتاح مرور من جهاز قريب، وللمواقع التي تسمح لها باستخدام أجهزة Bluetooth.";
+"NSCameraUsageDescription" = "للمواقع التي تسمح لها باستخدام الكاميرا.";
+"NSFaceIDUsageDescription" = "يحمي بياناتك المحفوظة.";
+"NSLocalNetworkUsageDescription" = "للمواقع التي تسمح لها بالوصول إلى أجهزة في شبكتك.";
+"NSLocationWhenInUseUsageDescription" = "للمواقع التي تسمح لها بمعرفة مكانك.";
+"NSMicrophoneUsageDescription" = "للمواقع التي تسمح لها باستخدام الميكروفون.";
+"NSPhotoLibraryAddUsageDescription" = "لحفظ صور المواقع ضمن صورك.";
+"NSPhotoLibraryUsageDescription" = "لرفع صورك إلى المواقع.";

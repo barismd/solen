@@ -1,0 +1,36 @@
+diff --git a/ui/accelerated_widget_mac/ca_layer_tree_coordinator.mm b/ui/accelerated_widget_mac/ca_layer_tree_coordinator.mm
+index cad678816f..e4510a308e 100644
+--- a/ui/accelerated_widget_mac/ca_layer_tree_coordinator.mm
++++ b/ui/accelerated_widget_mac/ca_layer_tree_coordinator.mm
+@@ -27,6 +27,12 @@
+ #include "ui/gl/gl_context.h"
+ #endif
+ 
++#if BUILDFLAG(IS_IOS)
++@interface CATransaction (SolenPrivate)
+++ (void)setCommittingContexts:(NSArray<CAContext*>*)contexts;
++@end
++#endif
++
+ namespace ui {
+ 
+ CALayerTreeCoordinator::CALayerTreeCoordinator(
+@@ -198,6 +204,18 @@ void CALayerTreeCoordinator::CommitPresentedFrameToCA(
+   // Update the CALayer hierarchy.
+   ScopedCAActionDisabler disabler;
+ 
++#if BUILDFLAG(IS_IOS)
++  // Solen: a commit lays out the layers of every context of the process. Here
++  // that includes the windows of UIKit, which only the main thread may lay out:
++  // a window that was made a moment ago (a menu, for example) ended the app.
++  // Frames commit only their own layers.
++  EnsureCAContextAndRootLayer();
++  if (ca_context_ && [CATransaction respondsToSelector:@selector
++                                    (setCommittingContexts:)]) {
++    [CATransaction setCommittingContexts:@[ ca_context_ ]];
++  }
++#endif
++
+   // Remove the committed frame which is displayed on the screen from the
+   // |presented_frames_| queue;
+   std::unique_ptr<CARendererLayerTree> current_tree;

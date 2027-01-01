@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Solen</title>
+<meta name="description" content="The real Chromium on iPhone and iPad: Blink and V8, and an interface made for iOS.">
+<meta property="og:title" content="Solen">
+<meta property="og:description" content="The real Chromium on iPhone and iPad: Blink and V8, and an interface made for iOS.">
+<meta property="og:image" content="https://barismd.github.io/solen/images/icon.png">
+<meta name="theme-color" content="#f6efe2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#17242b" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="images/logo-light.svg">
+<link rel="apple-touch-icon" href="images/icon.png">
+<style>
+:root { color-scheme: light dark; --text: #22343e; --dim: #586b75; --back: #fffdf9; --top: #f6efe2; --fill: #e9e0cf; --line: #22343e1f; --first: #33505f; --on: #fff; --mark: #a8703c }
+@media (prefers-color-scheme: dark) { :root { --text: #f0e3cb; --dim: #a9b3b6; --back: #17242b; --top: #1f323c; --fill: #22353f; --line: #f0e3cb24; --first: #f0e3cb; --on: #22343e; --mark: #d9a066 } }
+* { box-sizing: border-box }
+body { margin: 0; background: var(--back); color: var(--text); font: 17px/1.5 system-ui, -apple-system, sans-serif; -webkit-text-size-adjust: 100% }
+a { color: inherit; text-decoration: none }
+:is(a, select):focus-visible { outline: 3px solid var(--mark); outline-offset: 3px }
+.wrap { width: min(1080px, 100%); margin: auto; padding-inline: max(20px, env(safe-area-inset-left)) max(20px, env(safe-area-inset-right)) }
+.mast { background: linear-gradient(var(--top), var(--back)) }
+header { display: flex; align-items: center; gap: 20px; padding-block: 18px }
+.brand { display: flex; align-items: center; gap: 10px; margin-inline-end: auto; font-size: 20px; font-weight: 700 }
+.brand img { width: 34px; height: 34px; display: block }
+header a:not(.brand), select { color: var(--dim); font-size: 15px; font-weight: 600 }
+select { appearance: none; max-width: 9.5em; border: 0; background: none; font-family: inherit; text-align: end; text-align-last: end; cursor: pointer; padding: 10px 0 }
+select option { color: #22343e; background: #fff }
+.hero { text-align: center; padding-block: clamp(36px, 7vw, 76px) 0 }
+h1 { max-width: 15em; margin: 0 auto; font-size: clamp(38px, 6.4vw, 70px); line-height: 1.06; letter-spacing: -.035em; font-weight: 750; text-wrap: balance }
+.sub { margin: 20px auto 32px; color: var(--dim); font-size: clamp(18px, 2vw, 22px); text-wrap: balance }
+.install { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px }
+.install a { padding: 14px 22px; border-radius: 999px; background: var(--fill); font-weight: 650 }
+.install a.first { background: var(--first); color: var(--on) }
+.install a:hover { filter: brightness(1.06) }
+.needs { margin: 18px 0 0; color: var(--dim); font-size: 15px }
+.phones { display: flex; justify-content: center; align-items: center; gap: clamp(14px, 3vw, 36px); margin-top: clamp(40px, 6vw, 68px) }
+.phones picture { flex: none; width: min(27%, 262px); border-radius: 42px; padding: 7px; background: #0b0f12; box-shadow: 0 0 0 1.5px #7d888e, 0 24px 48px -20px #0c1a2166 }
+.phones picture:first-child { order: 1; width: min(31%, 300px); border-radius: 48px }
+.phones picture:last-child { order: 2 }
+.phones img { display: block; width: 100%; height: auto; aspect-ratio: 600 / 1298; border-radius: 36px }
+.phones picture:first-child img { border-radius: 42px }
+.features { display: grid; grid-template-columns: repeat(3, 1fr); gap: 40px 44px; margin: clamp(64px, 9vw, 110px) auto; padding-top: 0; list-style: none }
+.features svg { display: block; width: 30px; height: 30px; margin-bottom: 14px; fill: none; stroke: var(--mark); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
+h2 { margin: 0 0 6px; font-size: 20px; letter-spacing: -.01em; text-wrap: balance }
+.features p { margin: 0; color: var(--dim); font-size: 16px }
+footer { padding-block: 26px 40px; color: var(--dim); font-size: 14px }
+footer .wrap { border-top: 1px solid var(--line); padding-top: 24px }
+:is(:lang(ar), :lang(ja), :lang(zh)) h1 { letter-spacing: 0; line-height: 1.25 }
+@media (max-width: 760px) {
+  .features { grid-template-columns: 1fr; gap: 30px }
+  .features li { display: grid; grid-template-columns: 30px 1fr; column-gap: 16px }
+  .features svg { grid-row: span 2; margin: 0 }
+  .install { flex-direction: column; align-items: stretch; max-width: 360px; margin: auto }
+  /* One after the other, moved with a finger. */
+  .phones { justify-content: flex-start; margin-inline: -20px; padding: 4px 20px 40px; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none }
+  .phones::-webkit-scrollbar { display: none }
+  .phones picture, .phones picture:first-child { width: min(68vw, 270px); border-radius: 44px; scroll-snap-align: center }
+  .phones img, .phones picture:first-child img { border-radius: 38px }
+  .phones { gap: 18px }
+  .phones picture:first-child, .phones picture:last-child { order: 0 } .phones::before, .phones::after { content: ""; flex: none; width: calc(50vw - min(34vw, 135px) - 38px) }
+}
+</style>
+</head>
+<body>
+<div class="mast">
+<header class="wrap">
+<a class="brand" href="./"><picture><source media="(prefers-color-scheme: dark)" srcset="images/logo-dark.svg"><img src="images/logo-light.svg" alt=""></picture>Solen</a>
+<a href="https://github.com/barismd/solen">GitHub</a>
+<select id="language" aria-label="Language"></select>
+</header>
+<main class="wrap hero">
+<h1 data-text>The real Chromium on iPhone and iPad</h1>
+<p class="sub" data-text>Blink and V8, and an interface made for iOS.</p>
+<div class="install">
+<a class="first" id="baristore" data-text href="ashell://baristore%20open%20sourceapp.aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2JhcmlzbWQvQmFyaVN0b3JlL2FsdHNvdXJjZS9hcHBzLmpzb24.Y29tLnNvbGVuLmJyb3dzZXI">Add to BariStore</a>
+<a data-text href="https://altdirect.app/?url=https://raw.githubusercontent.com/barismd/BariStore/altsource/apps.json">SideStore, AltStore and others</a>
+<a data-text href="https://github.com/barismd/solen/releases/latest/download/Solen.ipa">Download IPA</a>
+</div>
+<p class="needs" data-text>iOS or iPadOS 27 or newer</p>
+<div class="phones">
+<picture><source media="(prefers-color-scheme: dark)" srcset="images/iphone-1-blink-dark.jpg"><img src="images/iphone-1-blink.jpg" alt="Blink, Wikipedia"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="images/iphone-2-store-dark.jpg"><img src="images/iphone-2-store.jpg" alt="uBlock Origin Lite, Chrome Web Store"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="images/iphone-3-github-dark.jpg"><img src="images/iphone-3-github.jpg" alt="Chromium, GitHub"></picture>
+</div>
+</main>
+</div>
+<ul class="features wrap">
+<li><svg viewBox="0 0 24 24"><path d="M9.5 4.5a2 2 0 1 1 4 0V6H18v4.5h1.5a2 2 0 1 1 0 4H18V20H5v-5.5h1.5a2 2 0 1 0 0-4H5V6h4.5z"/></svg><h2 data-text>Extensions</h2><p data-text>From the Chrome Web Store or from a file: content blockers, user scripts, side panels.</p></li>
+<li><svg viewBox="0 0 24 24"><path d="M13 2.5 5 13.5h6l-1 8 8-11h-6z"/></svg><h2 data-text>Fast Mode</h2><p data-text>JavaScript runs as machine code, signed on your device with your own certificate.</p></li>
+<li><svg viewBox="0 0 24 24"><rect x="3" y="7" width="14" height="13" rx="3"/><path d="M8 4h9.5A3.5 3.5 0 0 1 21 7.5V16"/></svg><h2 data-text>Tabs</h2><p data-text>Groups, an overview, pinned tabs, and two pages side by side on iPad.</p></li>
+<li><svg viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="3"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/></svg><h2 data-text>Private tabs</h2><p data-text>Kept apart from everything else, and deleted with the last one.</p></li>
+<li><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 2.7 3.8 5.7 3.8 9s-1.2 6.3-3.8 9c-2.6-2.7-3.8-5.7-3.8-9S9.400 5.700 12 3z"/></svg><h2 data-text>The modern web</h2><p data-text>WebGPU, WebAssembly with threads, notifications, picture in picture, files and camera.</p></li>
+<li><svg viewBox="0 0 24 24"><path d="M12 3.500v11m-4.500-4.500 4.500 4.500 4.500-4.500M4.500 19.500h15"/></svg><h2 data-text>Everyday things</h2><p data-text>Background downloads, a reader, translation on the device, passwords behind Face ID.</p></li>
+</ul>
+<footer><div class="wrap" data-text>Free, without ads and without tracking.</div></footer>
+<script src="languages.js"></script>
+<script>
+const parts = [...document.querySelectorAll("[data-text]")], english = parts.map(one => one.textContent), choice = document.getElementById("language");
+function show(name) {
+  const texts = languages[name].texts ?? english;
+  parts.forEach((one, at) => { one.textContent = texts[at]; });
+  document.documentElement.lang = choice.value = name;
+  document.documentElement.dir = name == "ar" ? "rtl" : "ltr";
+}
+for (const name in languages) choice.add(new Option(languages[name].name, name));
+choice.onchange = () => { try { localStorage.language = choice.value; } catch {} show(choice.value); };
+let kept; try { kept = localStorage.language; } catch {}
+const wanted = navigator.languages.map(tag => { const one = new Intl.Locale(tag).maximize(); return one.language == "zh" ? "zh-" + one.script : one.language; });
+show([kept, ...wanted].find(name => languages[name]) ?? "en");
+// GitHub does not allow such links in a README, so its button comes here.
+if (location.hash == "#baristore") location.href = document.getElementById("baristore").href;
+</script>
+</body>
+</html>

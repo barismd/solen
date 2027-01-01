@@ -1,0 +1,21 @@
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm b/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
+index 4bc91be39b..91eeecb2c5 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
+@@ -1803,8 +1803,15 @@ constexpr NSUInteger kContextLength = 2000;
+ }
+ 
+ - (void)showKeyboard:(bool)has_text withBounds:(CGRect)bounds {
+-  self.frame = bounds;
++  // Solen: the frame is not set to `bounds`. That moved the view to the start
++  // of the scroll view for a moment, where the keyboard did not cover it, and
++  // the page became high, lost its place and became low again.
+   [self reloadInputViews];
++  // The keyboard may have been there already. As on Android, the field has to
++  // be seen then too.
++  if (_view) {
++    _view->OnKeyboardVisibilityChanged();
++  }
+ }
+ 
+ @end

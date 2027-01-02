@@ -1,0 +1,80 @@
+diff --git a/ui/base/clipboard/clipboard_ios.mm b/ui/base/clipboard/clipboard_ios.mm
+index 92206cb..18c944f 100644
+--- a/ui/base/clipboard/clipboard_ios.mm
++++ b/ui/base/clipboard/clipboard_ios.mm
+@@ -41,6 +41,21 @@ NSData* GetDataWithTypeFromPasteboard(UIPasteboard* pasteboard,
+   return [items firstObject];
+ }
+ 
++// Solen: iOS and other apps name text "public.utf8-plain-text", not as
++// PlainTextType() does, so websites heard that there is none. iOS knows all its
++// names. A link that was copied alone is text too.
++NSString* GetTextFromPasteboard(UIPasteboard* pasteboard) {
++  if (NSString* text = pasteboard.string) {
++    return text;
++  }
++  if (NSData* data = GetDataWithTypeFromPasteboard(
++          pasteboard, ClipboardFormatType::PlainTextType().ToNSString())) {
++    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
++  }
++  NSURL* url = pasteboard.URL;
++  return url.fileURL ? nil : url.absoluteString;
++}
++
+ }  // namespace
+ 
+ Clipboard* Clipboard::Create() {
+@@ -98,8 +113,15 @@ void ClipboardIOS::GetAllAvailableFormats(
+     }
+   }
+ 
++  // Solen: see GetTextFromPasteboard().
++  if (GetTextFromPasteboard(GetPasteboard())) {
++    formats.insert(ClipboardFormatType::PlainTextType());
++  }
++
++  // Solen: ReadPng() converts every kind of picture.
+   if (formats.contains(ClipboardFormatType::PngType()) ||
+-      formats.contains(ClipboardFormatType::BitmapType())) {
++      formats.contains(ClipboardFormatType::BitmapType()) ||
++      GetPasteboard().hasImages) {
+     formats.insert(ClipboardFormatType::PngType());
+     formats.insert(ClipboardFormatType::BitmapType());
+   }
+@@ -132,6 +154,10 @@ void ClipboardIOS::GetStandardFormats(
+         if (available_formats.contains(ClipboardFormatType::FilenamesType())) {
+           types.push_back(kMimeTypeUriList16);
+         }
++        // Solen: as on macOS. Without it no website can paste a picture.
++        if (available_formats.contains(ClipboardFormatType::PngType())) {
++          types.push_back(kMimeTypePng16);
++        }
+         std::move(callback).Run(std::move(types));
+       };
+ 
+@@ -180,11 +206,7 @@ void ClipboardIOS::ReadText(ClipboardBuffer buffer,
+   RecordRead(ClipboardFormatMetric::kText);
+ 
+   std::u16string result;
+-  NSData* data = GetDataWithTypeFromPasteboard(
+-      GetPasteboard(), ClipboardFormatType::PlainTextType().ToNSString());
+-  if (data) {
+-    NSString* contents = [[NSString alloc] initWithData:data
+-                                               encoding:NSUTF8StringEncoding];
++  if (NSString* contents = GetTextFromPasteboard(GetPasteboard())) {
+     result.assign(base::SysNSStringToUTF16(contents));
+   }
+   std::move(callback).Run(std::move(result));
+@@ -201,11 +223,7 @@ void ClipboardIOS::ReadAsciiText(
+   RecordRead(ClipboardFormatMetric::kText);
+ 
+   std::string result;
+-  NSData* data = GetDataWithTypeFromPasteboard(
+-      GetPasteboard(), ClipboardFormatType::PlainTextType().ToNSString());
+-  if (data) {
+-    NSString* contents = [[NSString alloc] initWithData:data
+-                                               encoding:NSUTF8StringEncoding];
++  if (NSString* contents = GetTextFromPasteboard(GetPasteboard())) {
+     result.assign(base::SysNSStringToUTF8(contents));
+   }
+   std::move(callback).Run(std::move(result));

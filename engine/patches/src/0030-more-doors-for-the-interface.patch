@@ -1,0 +1,363 @@
+diff --git a/content/shell/browser/shell_download_manager_delegate.cc b/content/shell/browser/shell_download_manager_delegate.cc
+index b3de157..0f1859c 100644
+--- a/content/shell/browser/shell_download_manager_delegate.cc
++++ b/content/shell/browser/shell_download_manager_delegate.cc
+@@ -61,6 +61,9 @@ class SolenDownloadWatcher : public download::DownloadItem::Observer {
+   }
+ 
+   void OnDownloadUpdated(download::DownloadItem* item) override {
++    if (!item->GetTargetFilePath().empty()) {
++      SolenDownloadChanged(*item);
++    }
+     if (item->IsDone()) {
+       if (item->GetState() == download::DownloadItem::COMPLETE) {
+         SolenDownloadFinished(item->GetTargetFilePath().value());
+diff --git a/content/shell/browser/solen_tabs_ios.h b/content/shell/browser/solen_tabs_ios.h
+index e467437..de19c65 100644
+--- a/content/shell/browser/solen_tabs_ios.h
++++ b/content/shell/browser/solen_tabs_ios.h
+@@ -28,6 +28,10 @@ class AuthChallengeInfo;
+ class SSLInfo;
+ }
+ 
++namespace download {
++class DownloadItem;
++}
++
+ namespace content {
+ 
+ class Shell;
+@@ -52,6 +56,7 @@ void SolenTabFullscreen(Shell* shell, bool fullscreen);
+ void StartSolenUI(const GURL& incoming);
+ void OpenInSolenUI(const GURL& url);
+ void SolenDownloadFinished(const std::string& path);
++void SolenDownloadChanged(const download::DownloadItem& item);
+ 
+ // Nothing if the interface does not decide about this kind of permission.
+ std::optional<blink::mojom::PermissionStatus> SolenPermissionStatus(
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index e693a55..87a24c4 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -15,7 +15,9 @@
+ 
+ #include "base/apple/foundation_util.h"
+ #include "base/files/file_path.h"
++#include "base/containers/span.h"
+ #include "base/functional/bind.h"
++#include "base/json/json_writer.h"
+ #include "base/logging.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/ref_counted.h"
+@@ -23,13 +25,20 @@
+ #include "base/scoped_observation.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/strings/string_view_util.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/values.h"
+ #include "base/version_info/version_info.h"
++#include "components/download/public/common/download_item.h"
+ #include "components/embedder_support/user_agent_utils.h"
+ #include "content/public/browser/browser_thread.h"
++#include "content/public/browser/browsing_data_filter_builder.h"
+ #include "content/public/browser/browsing_data_remover.h"
+ #include "content/public/browser/context_menu_params.h"
++#include "content/public/browser/devtools_agent_host.h"
++#include "content/public/browser/devtools_agent_host_client.h"
++#include "content/public/browser/download_manager.h"
++#include "content/public/browser/host_zoom_map.h"
+ #include "content/public/browser/media_session.h"
+ #include "content/public/browser/navigation_controller.h"
+ #include "content/public/browser/navigation_entry.h"
+@@ -41,6 +50,7 @@
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_observer.h"
+ #include "components/viz/common/frame_sinks/copy_output_result.h"
++#include "content/public/common/isolated_world_ids.h"
+ #include "content/public/common/stop_find_action.h"
+ #include "content/shell/browser/shell.h"
+ #include "content/shell/browser/shell_browser_context.h"
+@@ -49,11 +59,13 @@
+ #include "extensions/buildflags/buildflags.h"
+ #include "net/base/auth.h"
+ #include "net/base/net_errors.h"
++#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
+ #include "net/cert/cert_status_flags.h"
+ #include "net/cert/x509_certificate.h"
+ #include "net/ssl/ssl_info.h"
+ #include "services/device/public/cpp/geolocation/geolocation_system_permission_manager.h"
+ #include "services/device/public/mojom/screen_orientation_lock_types.mojom.h"
++#include "third_party/blink/public/common/page/page_zoom.h"
+ #include "third_party/blink/public/common/permissions/permission_utils.h"
+ #include "skia/ext/skia_utils_ios.h"
+ #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
+@@ -395,6 +407,39 @@ void SolenDownloadFinished(const std::string& path) {
+   [GetUi().ui downloadDidFinish:base::SysUTF8ToNSString(path)];
+ }
+ 
++void SolenDownloadChanged(const download::DownloadItem& item) {
++  if (![GetUi().ui respondsToSelector:@selector(downloadDidChange:)]) {
++    return;
++  }
++  NSString* state = @"running";
++  switch (item.GetState()) {
++    case download::DownloadItem::IN_PROGRESS:
++      state = item.IsPaused() ? @"paused" : @"running";
++      break;
++    case download::DownloadItem::COMPLETE:
++      state = @"done";
++      break;
++    case download::DownloadItem::CANCELLED:
++      state = @"cancelled";
++      break;
++    case download::DownloadItem::INTERRUPTED:
++      state = item.CanResume() ? @"interrupted" : @"failed";
++      break;
++    case download::DownloadItem::MAX_DOWNLOAD_STATE:
++      break;
++  }
++  const base::FilePath path = item.GetTargetFilePath();
++  [GetUi().ui downloadDidChange:@{
++    @"id" : base::SysUTF8ToNSString(item.GetGuid()),
++    @"name" : base::SysUTF8ToNSString(path.BaseName().value()),
++    @"path" : base::SysUTF8ToNSString(path.value()),
++    @"address" : base::SysUTF8ToNSString(item.GetURL().spec()),
++    @"received" : @(item.GetReceivedBytes()),
++    @"total" : @(item.GetTotalBytes()),
++    @"state" : state,
++  }];
++}
++
+ namespace {
+ 
+ NSString* PermissionName(blink::PermissionType type) {
+@@ -703,7 +748,60 @@ void ConnectExtensions() {
+ 
+ }  // namespace content
+ 
++namespace content {
++namespace {
++
++// The DevTools protocol for the interface.
++class SolenDebugger : public DevToolsAgentHostClient {
++ public:
++  using Receive = void (^)(NSString* _Nullable);
++  SolenDebugger(WebContents* contents, Receive receive)
++      : host_(DevToolsAgentHost::GetOrCreateFor(contents)), receive_(receive) {
++    attached_ = host_->AttachClient(this);
++  }
++  ~SolenDebugger() override {
++    if (attached_) {
++      host_->DetachClient(this);
++    }
++  }
++  bool attached() const { return attached_; }
++  void Send(const std::string& message) {
++    if (attached_) {
++      host_->DispatchProtocolMessage(this, base::as_byte_span(message));
++    }
++  }
++
++  // DevToolsAgentHostClient:
++  void DispatchProtocolMessage(DevToolsAgentHost* host,
++                               base::span<const uint8_t> message) override {
++    // Later, because the interface may answer by ending the connection.
++    Receive receive = receive_;
++    NSString* text = base::SysUTF8ToNSString(base::as_string_view(message));
++    dispatch_async(dispatch_get_main_queue(), ^{
++      if (text) {
++        receive(text);
++      }
++    });
++  }
++  void AgentHostClosed(DevToolsAgentHost* host) override {
++    attached_ = false;
++    Receive receive = receive_;
++    dispatch_async(dispatch_get_main_queue(), ^{
++      receive(nil);
++    });
++  }
++
++ private:
++  scoped_refptr<DevToolsAgentHost> host_;
++  Receive receive_;
++  bool attached_ = false;
++};
++
++}  // namespace
++}  // namespace content
++
+ @implementation SolenTabImpl {
++  std::unique_ptr<content::SolenDebugger> _debugger;
+   raw_ptr<content::Shell> _shell;
+   std::unique_ptr<content::TabObserver> _observer;
+   UIView* _view;
+@@ -916,6 +1014,66 @@ void ConnectExtensions() {
+   }
+ }
+ 
++- (double)zoom {
++  return _shell ? blink::ZoomLevelToZoomFactor(
++                      content::HostZoomMap::GetZoomLevel([self contents]))
++                : 1;
++}
++
++- (void)setZoom:(double)zoom {
++  if (_shell && zoom > 0) {
++    content::HostZoomMap::SetZoomLevel([self contents],
++                                       blink::ZoomFactorToZoomLevel(zoom));
++  }
++}
++
++- (BOOL)muted {
++  return _shell && [self contents]->IsAudioMuted();
++}
++
++- (void)setMuted:(BOOL)muted {
++  if (_shell) {
++    [self contents]->SetAudioMuted(muted);
++  }
++}
++
++- (void)runScript:(NSString*)script
++       completion:(void (^)(NSString* result))completion {
++  content::RenderFrameHost* frame =
++      _shell ? [self contents]->GetPrimaryMainFrame() : nullptr;
++  if (!frame || !frame->IsRenderFrameLive()) {
++    completion(@"null");
++    return;
++  }
++  frame->ExecuteJavaScriptInIsolatedWorld(
++      base::SysNSStringToUTF16(script),
++      base::BindOnce(^(base::Value value) {
++        const std::optional<std::string> text = base::WriteJson(value);
++        completion((text ? base::SysUTF8ToNSString(*text) : nil) ?: @"null");
++      }),
++      content::ISOLATED_WORLD_ID_CONTENT_END + 7);
++}
++
++- (BOOL)attachDebugger:(void (^)(NSString* _Nullable message))receive {
++  _debugger.reset();
++  if (!_shell) {
++    return NO;
++  }
++  _debugger =
++      std::make_unique<content::SolenDebugger>([self contents], receive);
++  return _debugger->attached();
++}
++
++- (void)sendToDebugger:(NSString*)message {
++  if (_debugger) {
++    _debugger->Send(base::SysNSStringToUTF8(message));
++  }
++}
++
++- (void)detachDebugger {
++  _debugger.reset();
++}
++
+ - (void)setShown:(BOOL)shown {
+   if (!_shell) {
+     return;
+@@ -1038,6 +1196,53 @@ void ConnectExtensions() {
+   completion();
+ }
+ 
++- (void)clearBrowsingDataSince:(NSDate*)date
++                          host:(NSString*)host
++                    completion:(void (^)(void))completion {
++  using Remover = content::BrowsingDataRemover;
++  const base::Time since = date ? base::Time::FromNSDate(date) : base::Time();
++  const uint64_t what = Remover::DATA_TYPE_COOKIES | Remover::DATA_TYPE_CACHE |
++                        Remover::DATA_TYPE_DOM_STORAGE;
++  const uint64_t where = Remover::ORIGIN_TYPE_UNPROTECTED_WEB |
++                         Remover::ORIGIN_TYPE_PROTECTED_WEB;
++  Remover* remover = content::ShellContentBrowserClient::Get()
++                         ->browser_context()
++                         ->GetBrowsingDataRemover();
++  if (host.length) {
++    const std::string name = base::SysNSStringToUTF8(host);
++    const std::string site =
++        net::registry_controlled_domains::GetDomainAndRegistry(
++            name,
++            net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES);
++    auto filter = content::BrowsingDataFilterBuilder::Create(
++        content::BrowsingDataFilterBuilder::Mode::kDelete);
++    filter->AddRegisterableDomain(site.empty() ? name : site);
++    remover->RemoveWithFilter(since, base::Time::Max(), what, where,
++                              std::move(filter));
++  } else {
++    remover->Remove(since, base::Time::Max(), what, where);
++  }
++  completion();
++}
++
++- (void)download:(NSString*)download action:(NSString*)action {
++  download::DownloadItem* item =
++      content::ShellContentBrowserClient::Get()
++          ->browser_context()
++          ->GetDownloadManager()
++          ->GetDownloadByGuid(base::SysNSStringToUTF8(download));
++  if (!item) {
++    return;
++  }
++  if ([action isEqualToString:@"pause"]) {
++    item->Pause();
++  } else if ([action isEqualToString:@"resume"] && item->CanResume()) {
++    item->Resume(/*user_resume=*/true);
++  } else if ([action isEqualToString:@"cancel"]) {
++    item->Cancel(/*user_cancel=*/true);
++  }
++}
++
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+ 
+ - (NSArray<NSDictionary<NSString*, id>*>*)extensions {
+diff --git a/content/shell/browser/solen_ui_api.h b/content/shell/browser/solen_ui_api.h
+index 0d66f23..64a7746 100644
+--- a/content/shell/browser/solen_ui_api.h
++++ b/content/shell/browser/solen_ui_api.h
+@@ -69,6 +69,18 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ @property(nonatomic, readonly) BOOL canAcceptCertificate;
+ // Loads the page with this certificate, which is trusted until Solen ends.
+ - (void)acceptCertificate;
++// 1 is the normal size; holds for every page of the website until Solen ends.
++@property(nonatomic) double zoom;
++@property(nonatomic) BOOL muted;
++// Runs beside the page's own scripts, which cannot see it, and answers with the
++// value of the last expression as JSON.
++- (void)runScript:(NSString*)script
++       completion:(void (^)(NSString* result))completion;
++// Chromium's DevTools protocol, one JSON object per message. `receive` gets
++// answers and events; nil says that the page is gone. Returns whether it worked.
++- (BOOL)attachDebugger:(void (^)(NSString* _Nullable message))receive;
++- (void)sendToDebugger:(NSString*)message;
++- (void)detachDebugger;
+ @end
+ 
+ @protocol SolenEngine <NSObject>
+@@ -78,6 +90,12 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ // Cookies, storage and cache of the normal tabs.
+ - (void)clearBrowsingData:(void (^)(void))completion;
+ @optional
++// Only what is newer than `date`, and only of this website, if they are given.
++- (void)clearBrowsingDataSince:(nullable NSDate*)date
++                          host:(nullable NSString*)host
++                    completion:(void (^)(void))completion;
++// `action`: "pause", "resume" or "cancel". `download`: its id.
++- (void)download:(NSString*)download action:(NSString*)action;
+ // The system switched between light and dark.
+ - (void)appearanceDidChange;
+ 
+@@ -159,6 +177,10 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+                              image:(nullable NSString*)image;
+ 
+ @optional
++// While something is downloaded: id, name, path, address (all text), received,
++// total (bytes, 0 if unknown), and state: "running", "paused", "done",
++// "interrupted" (can be resumed), "failed" or "cancelled".
++- (void)downloadDidChange:(NSDictionary<NSString*, id>*)download;
+ // A page in full screen wants to be seen this way; all orientations end that.
+ - (void)holdOrientations:(UIInterfaceOrientationMask)orientations;
+ // A chrome.* function that the interface implements. `extensionId` is empty for

@@ -1,0 +1,8 @@
+"NSBluetoothAlwaysUsageDescription" = "Pour vous connecter avec la clé d’accès d’un appareil proche, et pour les sites que vous autorisez à utiliser des appareils Bluetooth.";
+"NSCameraUsageDescription" = "Pour les sites que vous autorisez à utiliser l’appareil photo.";
+"NSFaceIDUsageDescription" = "Protège vos données enregistrées.";
+"NSLocalNetworkUsageDescription" = "Pour les sites que vous autorisez à accéder aux appareils de votre réseau.";
+"NSLocationWhenInUseUsageDescription" = "Pour les sites que vous autorisez à voir votre position.";
+"NSMicrophoneUsageDescription" = "Pour les sites que vous autorisez à utiliser le micro.";
+"NSPhotoLibraryAddUsageDescription" = "Pour enregistrer dans vos photos les images des sites.";
+"NSPhotoLibraryUsageDescription" = "Pour envoyer vos photos sur des sites.";

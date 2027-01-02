@@ -1,0 +1,297 @@
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios_uiview.h b/content/browser/renderer_host/render_widget_host_view_ios_uiview.h
+index 9bc7a513e8..433f03d6bb 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios_uiview.h
++++ b/content/browser/renderer_host/render_widget_host_view_ios_uiview.h
+@@ -19,6 +19,7 @@
+ #include "third_party/blink/public/mojom/input/input_handler.mojom-forward.h"
+ #include "ui/accelerated_widget_mac/ca_layer_frame_sink_provider.h"
+ #include "ui/gfx/geometry/vector2d_f.h"
++#include "ui/gfx/range/range.h"
+ 
+ inline constexpr CGFloat kInputAccessoryToolbarBottomMargin = 8;
+ 
+@@ -43,6 +44,13 @@ inline constexpr CGFloat kInputAccessoryToolbarBottomMargin = 8;
+   CGFloat _keyboardHeight;
+   SolenUndoManager* _undoManager;
+   SolenSelectionHandles* _selectionHandles;
++  // Solen: the text field as the keyboard has to see it: what the page said
++  // last and what the keyboard did since, and how many of the keyboard's changes
++  // the page has not yet shown.
++  std::u16string _knownText;
++  gfx::Range _knownSelection;
++  gfx::Range _knownMarked;
++  int _ownChanges;
+ }
+ 
+ - (instancetype)initWithWidget:
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm b/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
+index b72aa89d96..08f8d282da 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
+@@ -12,6 +12,7 @@
+ #include "components/input/web_input_event_builders_ios.h"
+ #include "components/strings/grit/components_strings.h"
+ #include "content/browser/renderer_host/ios_extended_text_input_traits.h"
++#include "mojo/public/cpp/bindings/callback_helpers.h"
+ #include "ui/accessibility/platform/browser_accessibility_manager.h"
+ #include "ui/base/device_form_factor.h"
+ #include "ui/base/ime/text_input_flags.h"
+@@ -28,6 +29,9 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ // Solen: also in InputMethodController::TextInputFlags().
+ constexpr uint32_t kCanUndoFlag = 1 << 20;
+ constexpr uint32_t kCanRedoFlag = 1 << 21;
++
++// Solen: iOS asks for the sentences around the caret; this is always more.
++constexpr NSUInteger kContextLength = 2000;
+ }  // namespace
+ 
+ // Solen: the arrows above the keyboard, a shake and a swipe with three fingers
+@@ -657,6 +661,8 @@ constexpr uint32_t kCanRedoFlag = 1 << 21;
+   CHECK(_view);
+   _view->ImeFinishComposingText(false);
+   _markedText.clear();
++  _knownMarked = gfx::Range();
++  [self noteOwnChange];
+ }
+ 
+ - (CGRect)selectionClipRect {
+@@ -673,6 +679,136 @@ constexpr uint32_t kCanRedoFlag = 1 << 21;
+   return _extendedTextInputTraits;
+ }
+ 
++// Solen: the keyboard's own change of `range` is on its way to the page. The
++// keyboard asks for the text at once, and iOS stops the main thread until it has
++// the answer, so what the change does is written down here.
++- (void)replaceKnown:(gfx::Range)range withText:(const std::u16string&)text {
++  const size_t length = _knownText.length();
++  const size_t start = std::min(range.GetMin(), length);
++  const size_t end = std::min(range.GetMax(), length);
++  _knownText.replace(start, end - start, text);
++  _knownSelection = gfx::Range(start + text.length());
++  _knownMarked = gfx::Range();
++}
++
++// What an insertion replaces.
++- (gfx::Range)knownTarget {
++  return _knownMarked.is_empty() ? _knownSelection : _knownMarked;
++}
++
++// From here to the frame that shows the change, what the page says about its
++// text may be older than what is known.
++- (void)noteOwnChange {
++  if (!_view) {
++    return;
++  }
++  __weak RenderWidgetUIView* weakSelf = self;
++  ++_ownChanges;
++  // This goes the way of the changes, so it comes back after them.
++  _view->RectForEditFieldChars(
++      gfx::Range(0, 0),
++      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++          base::BindOnce(
++              [](RenderWidgetUIView* __weak view, const gfx::Rect& rect) {
++                [view ownChangeMade];
++              },
++              weakSelf),
++          gfx::Rect()));
++}
++
++- (void)ownChangeMade {
++  if (!_view) {
++    return;
++  }
++  __weak RenderWidgetUIView* weakSelf = self;
++  _view->host()->InsertVisualStateCallback(base::BindOnce(
++      [](RenderWidgetUIView* __weak view, bool drawn) {
++        [view ownChangeShown];
++      },
++      weakSelf));
++}
++
++- (void)ownChangeShown {
++  --_ownChanges;
++  // The page may have refused the change or made more of it.
++  if (const ui::mojom::TextInputState* state = [self editState]) {
++    [self noteText:*state];
++  }
++}
++
++// What is written around the caret. Suggestions and corrections need it.
++- (BETextDocumentContext*)documentContext {
++  const ui::mojom::TextInputState* state = [self editState];
++  if (!state || state->type == ui::TextInputType::TEXT_INPUT_TYPE_NONE ||
++      state->type == ui::TextInputType::TEXT_INPUT_TYPE_PASSWORD ||
++      !state->value.has_value()) {
++    return nil;
++  }
++  NSString* text = base::SysUTF16ToNSString(_knownText);
++  NSUInteger length = text.length;
++  NSUInteger start = std::min<NSUInteger>(_knownSelection.GetMin(), length);
++  NSUInteger end = std::min<NSUInteger>(_knownSelection.GetMax(), length);
++  NSString* marked = nil;
++  NSRange selectedInMarked = NSMakeRange(NSNotFound, 0);
++  if (!_knownMarked.is_empty() && _knownMarked.GetMin() <= start &&
++      _knownMarked.GetMax() >= end && _knownMarked.GetMax() <= length) {
++    NSUInteger markedStart = _knownMarked.GetMin();
++    NSUInteger markedEnd = _knownMarked.GetMax();
++    marked = [text
++        substringWithRange:NSMakeRange(markedStart, markedEnd - markedStart)];
++    selectedInMarked = NSMakeRange(start - markedStart, end - start);
++    start = markedStart;
++    end = markedEnd;
++  }
++  NSUInteger first = start > kContextLength ? start - kContextLength : 0;
++  NSUInteger last = std::min(end + kContextLength, length);
++  if (first > 0) {
++    first = [text rangeOfComposedCharacterSequenceAtIndex:first].location;
++  }
++  if (last < length) {
++    last = [text rangeOfComposedCharacterSequenceAtIndex:last].location;
++  }
++  // The end may lie inside of a character of several parts.
++  first = std::min(first, start);
++  last = std::max(last, end);
++  return [[BETextDocumentContext alloc]
++          initWithSelectedText:marked || start == end
++                                   ? nil
++                                   : [text substringWithRange:NSMakeRange(
++                                                                  start,
++                                                                  end - start)]
++                 contextBefore:[text substringWithRange:NSMakeRange(
++                                                            first,
++                                                            start - first)]
++                  contextAfter:[text substringWithRange:NSMakeRange(
++                                                            end, last - end)]
++                    markedText:marked
++      selectedRangeInMarkedText:selectedInMarked];
++}
++
++// If the page or a touch changed the text or moved the caret, the keyboard has
++// to ask again.
++- (void)noteText:(const ui::mojom::TextInputState&)state {
++  if (state.type == ui::TextInputType::TEXT_INPUT_TYPE_NONE) {
++    _knownText.clear();
++    _knownSelection = gfx::Range();
++    _knownMarked = gfx::Range();
++    return;
++  }
++  if (_ownChanges > 0) {
++    return;
++  }
++  std::u16string text = state.value.value_or(std::u16string());
++  _knownMarked = state.composition.value_or(gfx::Range());
++  if (text == _knownText && state.selection == _knownSelection) {
++    return;
++  }
++  _knownText = std::move(text);
++  _knownSelection = state.selection;
++  [be_text_input_delegate_ selectionWillChangeForTextInput:self];
++  [be_text_input_delegate_ selectionDidChangeForTextInput:self];
++}
++
+ - (void)handleEditCommands:(const std::vector<std::string>&)commands {
+   if (!_view) {
+     return;
+@@ -687,6 +823,7 @@ constexpr uint32_t kCanRedoFlag = 1 << 21;
+       editCommands.push_back(blink::mojom::EditCommand::New(command, ""));
+     }
+     _view->ForwardKeyboardEventWithCommands(*event, std::move(editCommands));
++    [self noteOwnChange];
+     return;
+   }
+   // No pending key event - execute the edit commands directly. This handles
+@@ -694,6 +831,7 @@ constexpr uint32_t kCanRedoFlag = 1 << 21;
+   for (const auto& command : commands) {
+     _view->ExecuteEditCommand(command);
+   }
++  [self noteOwnChange];
+ }
+ 
+ - (std::string)moveSelectionCommand:(UITextLayoutDirection)direction {
+@@ -994,6 +1132,12 @@ constexpr uint32_t kCanRedoFlag = 1 << 21;
+     _view->ExtendSelectionAndReplace(originalText.length, 0,
+                                      base::SysNSStringToUTF16(replacementText));
+   }
++  const size_t caret = _knownSelection.GetMax();
++  [self replaceKnown:gfx::Range(caret - std::min<size_t>(originalText.length,
++                                                         caret),
++                                caret)
++            withText:base::SysNSStringToUTF16(replacementText)];
++  [self noteOwnChange];
+   return YES;
+ }
+ 
+@@ -1013,7 +1157,7 @@ constexpr uint32_t kCanRedoFlag = 1 << 21;
+ 
+ - (void)requestTextContextForAutocorrectionWithCompletionHandler:
+     (void (^)(BETextDocumentContext* context))completionHandler {
+-  completionHandler(nil);
++  completionHandler([self documentContext]);
+ }
+ 
+ - (void)requestTextRectsForString:(NSString*)input
+@@ -1254,7 +1398,7 @@ constexpr uint32_t kCanRedoFlag = 1 << 21;
+ - (void)requestDocumentContext:(BETextDocumentRequest*)request
+              completionHandler:
+                  (void (^)(BETextDocumentContext*))completionHandler {
+-  completionHandler(nil);
++  completionHandler([self documentContext]);
+ }
+ 
+ - (void)willInsertFinalDictationResult {
+@@ -1344,6 +1488,9 @@ constexpr uint32_t kCanRedoFlag = 1 << 21;
+     // are dispatched to JavaScript with the correct text.
+     event->SetType(blink::WebInputEvent::Type::kKeyDown);
+     _view->SendKeyEvent(*event);
++    [self replaceKnown:[self knownTarget]
++              withText:base::SysNSStringToUTF16(text)];
++    [self noteOwnChange];
+     return;
+   }
+   if (text.length == 0) {
+@@ -1353,10 +1500,21 @@ constexpr uint32_t kCanRedoFlag = 1 << 21;
+   _markedText.clear();
+   _view->ImeCommitText(base::SysNSStringToUTF16(text),
+                        gfx::Range::InvalidRange(), 0);
++  [self replaceKnown:[self knownTarget]
++            withText:base::SysNSStringToUTF16(text)];
++  [self noteOwnChange];
+ }
+ 
+ - (void)deleteBackward {
+   [self handleEditCommands:{"deleteBackward"}];
++  gfx::Range gone = [self knownTarget];
++  if (gone.is_empty() && gone.GetMin() > 0 &&
++      gone.GetMin() <= _knownText.length()) {
++    NSRange character = [base::SysUTF16ToNSString(_knownText)
++        rangeOfComposedCharacterSequenceAtIndex:gone.GetMin() - 1];
++    gone = gfx::Range(character.location, gone.GetMin());
++  }
++  [self replaceKnown:gone withText:std::u16string()];
+ }
+ 
+ - (void)selectAll:(nullable id)sender {
+@@ -1407,6 +1565,15 @@ constexpr uint32_t kCanRedoFlag = 1 << 21;
+   _view->ImeSetComposition(_markedText, imeTextSpans,
+                            gfx::Range::InvalidRange(), selectedRange.location,
+                            selectedRange.location + selectedRange.length);
++  const size_t start = [self knownTarget].GetMin();
++  [self replaceKnown:[self knownTarget] withText:_markedText];
++  _knownMarked = gfx::Range(start, start + _markedText.length());
++  if (selectedRange.location != NSNotFound &&
++      NSMaxRange(selectedRange) <= _markedText.length()) {
++    _knownSelection = gfx::Range(start + selectedRange.location,
++                                 start + NSMaxRange(selectedRange));
++  }
++  [self noteOwnChange];
+ }
+ 
+ - (nullable UITextRange*)textRangeFromPosition:(UITextPosition*)fromPosition
+@@ -1599,6 +1766,7 @@ constexpr uint32_t kCanRedoFlag = 1 << 21;
+     [self showKeyboard:(state.value && !state.value->empty())
+             withBounds:bounds];
+   }
++  [self noteText:state];
+ }
+ 
+ - (void)handlePreviousAccessoryAction {

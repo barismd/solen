@@ -1,0 +1,67 @@
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios.h b/content/browser/renderer_host/render_widget_host_view_ios.h
+index b7d844fe7d..04404d4918 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios.h
++++ b/content/browser/renderer_host/render_widget_host_view_ios.h
+@@ -203,6 +203,8 @@ class CONTENT_EXPORT RenderWidgetHostViewIOS
+   void SetActive(bool active);
+   void OnTouchEvent(blink::WebTouchEvent event);
+   void UpdateNativeViewTree(gfx::NativeView view);
++  // Solen: for a page that comes back from the back/forward cache.
++  void AttachAgain(gfx::NativeView view);
+ 
+   void InjectTouchEvent(const blink::WebTouchEvent& event,
+                         const ui::LatencyInfo& latency_info);
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios.mm b/content/browser/renderer_host/render_widget_host_view_ios.mm
+index ff46625c2c..c71868f378 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios.mm
+@@ -816,6 +816,25 @@ void RenderWidgetHostViewIOS::UpdateNativeViewTree(gfx::NativeView view) {
+   }
+ }
+ 
++void RenderWidgetHostViewIOS::AttachAgain(gfx::NativeView view) {
++  // The scroll view and the bar still are as the other page left them, and this
++  // page reports only what changes.
++  const gfx::PointF offset = last_root_scroll_offset_.value_or(gfx::PointF());
++  UIScrollView* scroll_view = (UIScrollView*)view.Get();
++  // First the size: iOS moves the view back if it is beyond the end of what it
++  // takes for the page.
++  [scroll_view setContentSize:host()
++                                  ->render_frame_metadata_provider()
++                                  ->LastRenderFrameMetadata()
++                                  .root_layer_size.ToCGSize()];
++  UpdateNativeViewTree(view);
++  ApplyRootScrollOffsetChanged(offset, /*force=*/true);
++  if (host()->delegate()) {
++    host()->delegate()->SetTopControlsShownRatio(host(), 1);
++  }
++  host()->SynchronizeVisualProperties();
++}
++
+ void RenderWidgetHostViewIOS::ImeSetComposition(
+     const std::u16string& text,
+     const std::vector<ui::ImeTextSpan>& spans,
+diff --git a/content/browser/web_contents/web_contents_view_ios.mm b/content/browser/web_contents/web_contents_view_ios.mm
+index bcf50750d7..698d789fe1 100644
+--- a/content/browser/web_contents/web_contents_view_ios.mm
++++ b/content/browser/web_contents/web_contents_view_ios.mm
+@@ -270,8 +270,18 @@ void WebContentsViewIOS::RenderViewHostChanged(RenderViewHost* old_host,
+           gfx::NativeView());
+     }
+   }
++  // Solen: a page that comes back from the back/forward cache has its view
++  // already, and CreateViewForWidget() does not run again. As on Android it is
++  // attached here; without that it stayed gray, with a size of 0.
++  auto* view = new_host->GetWidget()->GetView();
++  if (view && view->GetNativeView() &&
++      view->GetNativeView().Get().superview != GetNativeView().Get()) {
++    static_cast<RenderWidgetHostViewIOS*>(view)->AttachAgain(GetNativeView());
++  }
++  // Solen: a page begins with the bar, so it must not begin by hiding it: a
++  // page from the cache took itself for higher than what is seen of it.
+   web_contents_->UpdateBrowserControlsState(cc::BrowserControlsState::kBoth,
+-                                            cc::BrowserControlsState::kHidden,
++                                            cc::BrowserControlsState::kShown,
+                                             false, std::nullopt);
+ }
+ 

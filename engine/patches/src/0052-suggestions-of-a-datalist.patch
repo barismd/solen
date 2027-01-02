@@ -1,0 +1,161 @@
+diff --git a/third_party/blink/renderer/core/page/chrome_client_impl.cc b/third_party/blink/renderer/core/page/chrome_client_impl.cc
+index 5967f4a5fd..7f6f7b784a 100644
+--- a/third_party/blink/renderer/core/page/chrome_client_impl.cc
++++ b/third_party/blink/renderer/core/page/chrome_client_impl.cc
+@@ -38,6 +38,7 @@
+ #include "base/check.h"
+ #include "base/debug/alias.h"
+ #include "base/feature_list.h"
++#include "base/no_destructor.h"
+ #include "build/build_config.h"
+ #include "cc/animation/animation_host.h"
+ #include "cc/animation/animation_timeline.h"
+@@ -69,6 +70,7 @@
+ #include "third_party/blink/renderer/core/dom/element.h"
+ #include "third_party/blink/renderer/core/dom/node.h"
+ #include "third_party/blink/renderer/core/events/web_input_event_conversion.h"
++#include "third_party/blink/renderer/core/execution_context/execution_context_lifecycle_observer.h"
+ #include "third_party/blink/renderer/core/exported/web_dev_tools_agent_impl.h"
+ #include "third_party/blink/renderer/core/exported/web_page_popup_impl.h"
+ #include "third_party/blink/renderer/core/exported/web_plugin_container_impl.h"
+@@ -96,11 +98,13 @@
+ #include "third_party/blink/renderer/core/html/forms/html_form_control_element.h"
+ #include "third_party/blink/renderer/core/html/forms/html_form_element.h"
+ #include "third_party/blink/renderer/core/html/forms/html_input_element.h"
++#include "third_party/blink/renderer/core/html/forms/html_option_element.h"
+ #include "third_party/blink/renderer/core/html/forms/internal_popup_menu.h"
+ #include "third_party/blink/renderer/core/html/html_embed_element.h"
+ #include "third_party/blink/renderer/core/html/html_object_element.h"
+ #include "third_party/blink/renderer/core/inspector/dev_tools_emulator.h"
+ #include "third_party/blink/renderer/core/layout/hit_test_result.h"
++#include "third_party/blink/renderer/core/layout/layout_box.h"
+ #include "third_party/blink/renderer/core/layout/layout_embedded_content.h"
+ #include "third_party/blink/renderer/core/loader/document_loader.h"
+ #include "third_party/blink/renderer/core/loader/frame_load_request.h"
+@@ -124,14 +128,116 @@
+ #include "third_party/blink/renderer/platform/widget/frame_widget.h"
+ #include "third_party/blink/renderer/platform/wtf/casting.h"
+ #include "third_party/blink/renderer/platform/wtf/text/character_names.h"
++#include "third_party/blink/renderer/platform/wtf/text/strcat.h"
+ #include "third_party/blink/renderer/platform/wtf/text/string_builder.h"
+ #include "third_party/blink/renderer/platform/wtf/text/string_concatenate.h"
+ #include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/geometry/rect_conversions.h"
+ 
+ namespace blink {
+ 
+ namespace {
+ 
++#if BUILDFLAG(IS_IOS)
++// Solen: the suggestions of a <datalist>, in the menu that also shows <select>.
++// Other browsers show them with the part of autofill that is above content/.
++class DataListMenu final : public GarbageCollected<DataListMenu>,
++                           public mojom::blink::PopupMenuClient,
++                           public ExecutionContextLifecycleObserver {
++ public:
++  static void Show(HTMLInputElement& input) {
++    LocalFrame* frame = input.GetDocument().GetFrame();
++    LayoutBox* box = input.GetLayoutBox();
++    const HeapVector<Member<HTMLOptionElement>> options =
++        input.FilteredDataListOptions();
++    if (!frame || !box || options.empty()) {
++      return;
++    }
++    Vector<String> values;
++    Vector<mojom::blink::MenuItemPtr> items;
++    for (const Member<HTMLOptionElement>& option : options) {
++      const String value = option->value(), label = option->label();
++      auto item = mojom::blink::MenuItem::New();
++      item->type = mojom::blink::MenuItem::Type::kOption;
++      item->label = label.empty() || label == value
++                        ? value
++                        : StrCat({value, " (", label, ")"});
++      item->enabled = true;
++      items.push_back(std::move(item));
++      values.push_back(value);
++    }
++    gfx::RectF bounds(frame->View()->FrameToViewport(ToEnclosingRect(
++        box->LocalToAbsoluteRect(box->PhysicalBorderBoxRect()))));
++    bounds.InvScale(ExternalPopupMenu::GetDprForSizeAdjustment(input));
++
++    // There is one menu at a time. It closes with its connection.
++    Open() = MakeGarbageCollected<DataListMenu>(input, std::move(values));
++    frame->GetLocalFrameHostRemote().ShowPopupMenu(
++        Open()->receiver_.BindNewPipeAndPassRemote(
++            input.GetExecutionContext()->GetTaskRunner(
++                TaskType::kInternalUserInteraction)),
++        gfx::ToRoundedRect(bounds), /*font_size=*/16, /*selected_item=*/-1,
++        std::move(items), /*right_aligned=*/false,
++        /*allow_multiple_selection=*/false);
++  }
++
++  DataListMenu(HTMLInputElement& input, Vector<String> values)
++      : ExecutionContextLifecycleObserver(input.GetExecutionContext()),
++        input_(input),
++        values_(std::move(values)),
++        receiver_(this, input.GetExecutionContext()) {}
++
++  void DidAcceptIndices(const Vector<int32_t>& indices) override {
++    HTMLInputElement* input = input_;
++    LocalFrame* frame = input->GetDocument().GetFrame();
++    const wtf_size_t index =
++        indices.empty() ? kNotFound : static_cast<wtf_size_t>(indices.back());
++    const String chosen = index < values_.size() ? values_[index] : String();
++    Close();
++    if (!frame || chosen.IsNull()) {
++      return;
++    }
++    frame->NotifyUserActivation(
++        mojom::blink::UserActivationNotificationType::kInteraction);
++    String value = chosen;
++    if (input->Multiple() &&
++        input->FormControlType() == mojom::blink::FormControlType::kInputEmail) {
++      // Only the last address is replaced.
++      const String typed = input->Value();
++      const auto comma = typed.rfind(',');
++      if (comma != String::npos) {
++        value = StrCat({StringView(typed, 0, comma + 1), chosen});
++      }
++    }
++    input->SetAutofillValue(value, WebAutofillState::kNotFilled);
++  }
++  void DidCancel() override { Close(); }
++  void ContextDestroyed() override { Close(); }
++
++  void Trace(Visitor* visitor) const override {
++    visitor->Trace(input_);
++    visitor->Trace(receiver_);
++    ExecutionContextLifecycleObserver::Trace(visitor);
++  }
++
++ private:
++  static Persistent<DataListMenu>& Open() {
++    static base::NoDestructor<Persistent<DataListMenu>> open;
++    return *open;
++  }
++  void Close() {
++    receiver_.reset();
++    if (Open() == this) {
++      Open() = nullptr;
++    }
++  }
++
++  Member<HTMLInputElement> input_;
++  Vector<String> values_;
++  HeapMojoReceiver<mojom::blink::PopupMenuClient, DataListMenu> receiver_;
++};
++#endif  // BUILDFLAG(IS_IOS)
++
+ const char* UIElementTypeToString(ChromeClient::UIElementType ui_element_type) {
+   switch (ui_element_type) {
+     case ChromeClient::UIElementType::kAlertDialog:
+@@ -1410,6 +1516,9 @@ void ChromeClientImpl::OpenTextDataListChooser(HTMLInputElement& input) {
+           AutofillClientFromFrame(input.GetDocument().GetFrame())) {
+     fill_client->OpenTextDataListChooser(WebInputElement(&input));
+   }
++#if BUILDFLAG(IS_IOS)
++  DataListMenu::Show(input);
++#endif
+ }
+ 
+ void ChromeClientImpl::TextFieldDataListChanged(HTMLInputElement& input) {

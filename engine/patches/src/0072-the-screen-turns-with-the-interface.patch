@@ -1,0 +1,171 @@
+diff --git a/content/browser/web_contents/web_contents_impl.cc b/content/browser/web_contents/web_contents_impl.cc
+index 3b40003faa..eb1397ac10 100644
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -12923,6 +12923,11 @@ FrameTree* WebContentsImpl::LoadingTree() {
+ }
+ 
+ void WebContentsImpl::DidChangeScreenOrientation() {
++#if BUILDFLAG(IS_IOS)
++  // Solen: only Android calls OnScreenOrientationChange(), and
++  // screen.orientation.lock() waits for this.
++  screen_orientation_provider_->OnOrientationChange();
++#endif
+   last_screen_orientation_change_time_ = ui::EventTimeForNow();
+ }
+ 
+diff --git a/ui/display/ios/screen_ios.mm b/ui/display/ios/screen_ios.mm
+index 4d4f22c112..44e9e14e08 100644
+--- a/ui/display/ios/screen_ios.mm
++++ b/ui/display/ios/screen_ios.mm
+@@ -18,6 +18,45 @@
+ #include "ui/display/util/display_util.h"
+ #include "ui/gfx/native_ui_types.h"
+ 
++#if !BUILDFLAG(IS_IOS_TVOS)
++// Solen: tells when the interface of a scene turns. It also does so without the
++// device, for a page that locks the orientation.
++@interface SolenTurnObserver : NSObject
++- (instancetype)initWithScene:(UIWindowScene*)scene block:(void (^)())block;
++- (void)end;
++@property(nonatomic, readonly) UIWindowScene* scene;
++@end
++
++@implementation SolenTurnObserver {
++  void (^_block)();
++}
++
++- (instancetype)initWithScene:(UIWindowScene*)scene block:(void (^)())block {
++  if ((self = [super init])) {
++    _scene = scene;
++    _block = block;
++    [scene addObserver:self
++            forKeyPath:@"effectiveGeometry"
++               options:0
++               context:nullptr];
++  }
++  return self;
++}
++
++- (void)observeValueForKeyPath:(NSString*)path
++                      ofObject:(id)object
++                        change:(NSDictionary*)change
++                       context:(void*)context {
++  _block();
++}
++
++- (void)end {
++  [_scene removeObserver:self forKeyPath:@"effectiveGeometry"];
++}
++
++@end
++#endif
++
+ namespace display {
+ namespace {
+ 
+@@ -39,11 +78,26 @@ NSArray<UIScreen*>* GetAllActiveScreens() {
+ #endif
+ }
+ 
++#if !BUILDFLAG(IS_IOS_TVOS)
++// Solen: the scene of the screen that GetAllActiveScreens() names.
++UIWindowScene* GetActiveScene() {
++#if !BUILDFLAG(IS_IOS_APP_EXTENSION)
++  for (UIScene* scene in UIApplication.sharedApplication.connectedScenes) {
++    auto* window_scene = base::apple::ObjCCastStrict<UIWindowScene>(scene);
++    if (window_scene.windows.count) {
++      return window_scene;
++    }
++  }
++#endif
++  return nil;
++}
++#endif
++
+ class ScreenIos : public ScreenBase {
+  public:
+   ScreenIos() {
+     base::WeakPtr<ScreenIos> weak_this = weak_factory_.GetWeakPtr();
+-    auto update_block = ^(NSNotification* notification) {
++    update_block_ = ^(NSNotification* notification) {
+       if (!base::SingleThreadTaskRunner::HasCurrentDefault()) {
+         return;
+       }
+@@ -59,13 +113,13 @@ class ScreenIos : public ScreenBase {
+         addObserverForName:UIDeviceOrientationDidChangeNotification
+                     object:nil
+                      queue:nil
+-                usingBlock:update_block];
++                usingBlock:update_block_];
+ #endif
+     window_key_observer_ =
+         [default_center addObserverForName:UIWindowDidBecomeKeyNotification
+                                     object:nil
+                                      queue:nil
+-                                usingBlock:update_block];
++                                usingBlock:update_block_];
+     ScreenChanged();
+   }
+ 
+@@ -76,6 +130,7 @@ class ScreenIos : public ScreenBase {
+     NSNotificationCenter* default_center = NSNotificationCenter.defaultCenter;
+ #if !BUILDFLAG(IS_IOS_TVOS)
+     [default_center removeObserver:orientation_observer_];
++    [turn_observer_ end];
+ #endif
+     [default_center removeObserver:window_key_observer_];
+   }
+@@ -116,21 +171,33 @@ class ScreenIos : public ScreenBase {
+     display.set_device_scale_factor(scale);
+ 
+ #if !BUILDFLAG(IS_IOS_TVOS)
++    // Solen: the turn of the interface, not of the device. The device may lie on
++    // a table, or the user or the page may have locked the orientation.
++    UIWindowScene* scene = GetActiveScene();
++    if (scene != turn_observer_.scene) {
++      [turn_observer_ end];
++      void (^update)(NSNotification*) = update_block_;
++      turn_observer_ = scene ? [[SolenTurnObserver alloc]
++                                   initWithScene:scene
++                                           block:^{
++                                             update(nil);
++                                           }]
++                             : nil;
++    }
+     Display::Rotation rotation = Display::ROTATE_0;
+-    switch (UIDevice.currentDevice.orientation) {
+-      case UIDeviceOrientationPortrait:
+-      case UIDeviceOrientationFaceUp:
+-      case UIDeviceOrientationFaceDown:
+-      case UIDeviceOrientationUnknown:
++    switch (scene.effectiveGeometry.interfaceOrientation) {
++      case UIInterfaceOrientationPortrait:
++      case UIInterfaceOrientationUnknown:
+         rotation = Display::ROTATE_0;
+         break;
+-      case UIDeviceOrientationPortraitUpsideDown:
++      case UIInterfaceOrientationPortraitUpsideDown:
+         rotation = Display::ROTATE_180;
+         break;
+-      case UIDeviceOrientationLandscapeLeft:
++      // UIKit names the side of the home button here, for the device the other.
++      case UIInterfaceOrientationLandscapeRight:
+         rotation = Display::ROTATE_90;
+         break;
+-      case UIDeviceOrientationLandscapeRight:
++      case UIInterfaceOrientationLandscapeLeft:
+         rotation = Display::ROTATE_270;
+         break;
+     }
+@@ -145,8 +212,10 @@ class ScreenIos : public ScreenBase {
+ 
+ #if !BUILDFLAG(IS_IOS_TVOS)
+   id __strong orientation_observer_;
++  SolenTurnObserver* __strong turn_observer_;
+ #endif
+   id __strong window_key_observer_;
++  void (^__strong update_block_)(NSNotification*);
+   base::WeakPtrFactory<ScreenIos> weak_factory_{this};
+ };
+ 

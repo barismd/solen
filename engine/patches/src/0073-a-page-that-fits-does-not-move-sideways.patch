@@ -1,0 +1,19 @@
+diff --git a/third_party/blink/renderer/platform/widget/input/elastic_overscroll_controller.cc b/third_party/blink/renderer/platform/widget/input/elastic_overscroll_controller.cc
+index 1b7b77f1f5..17b711d782 100644
+--- a/third_party/blink/renderer/platform/widget/input/elastic_overscroll_controller.cc
++++ b/third_party/blink/renderer/platform/widget/input/elastic_overscroll_controller.cc
+@@ -259,6 +259,14 @@ void ElasticOverscrollController::Overscroll(
+     adjusted_overscroll_delta.set_y(0);
+   }
+ 
++#if BUILDFLAG(IS_IOS)
++  // Solen: as everywhere on iOS, a page that fits does not move sideways. It
++  // does move up and down, also to be reloaded.
++  if (!CanScrollHorizontally(entry.target_scroller_id)) {
++    adjusted_overscroll_delta.set_x(0);
++  }
++#endif
++
+   if (!kOverscrollNonScrollableDirection) {
+     // Check whether each direction is scrollable and 0 out the overscroll if it
+     // is not.

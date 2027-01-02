@@ -1,0 +1,99 @@
+diff --git a/base/power_monitor/power_monitor_device_source.h b/base/power_monitor/power_monitor_device_source.h
+index c791858e98..e247d5ddc3 100644
+--- a/base/power_monitor/power_monitor_device_source.h
++++ b/base/power_monitor/power_monitor_device_source.h
+@@ -36,6 +36,12 @@
+ 
+ namespace base {
+ 
++#if BUILDFLAG(IS_IOS)
++// Whether the app is in the background, where iOS refuses all work of the
++// graphics processor. Any thread may ask.
++BASE_EXPORT bool IsAppInBackground();
++#endif
++
+ // A class used to monitor the power state change and notify the observers about
+ // the change event.
+ class BASE_EXPORT PowerMonitorDeviceSource : public PowerMonitorSource {
+diff --git a/base/power_monitor/power_monitor_device_source_ios.mm b/base/power_monitor/power_monitor_device_source_ios.mm
+index eb23611f26..9e6fe2e7f6 100644
+--- a/base/power_monitor/power_monitor_device_source_ios.mm
++++ b/base/power_monitor/power_monitor_device_source_ios.mm
+@@ -5,9 +5,20 @@
+ #include "base/power_monitor/power_monitor_device_source.h"
+ 
+ #import <UIKit/UIKit.h>
++#include <time.h>
++
++#include <atomic>
+ 
+ namespace base {
+ 
++namespace {
++std::atomic<bool> g_in_background{false};
++}  // namespace
++
++bool IsAppInBackground() {
++  return g_in_background;
++}
++
+ PowerStateObserver::BatteryPowerStatus
+ PowerMonitorDeviceSource::GetBatteryPowerStatus() const {
+ #if TARGET_OS_SIMULATOR
+@@ -27,19 +38,54 @@ PowerMonitorDeviceSource::GetBatteryPowerStatus() const {
+ 
+ void PowerMonitorDeviceSource::PlatformInit() {
+   NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
++  // Solen: upstream reports every move to the background as if the device went
++  // to sleep, which stops sound, picture in picture and network connections.
++  // This app may go on running there, so look whether iOS really froze it: a
++  // timer that fires much too late means it did, and connections are dead.
++  __block dispatch_source_t timer = nil;
++  __block uint64_t last_beat = 0;
++  void (^beat)(void) = ^{
++    // Unlike base::TimeTicks this clock goes on while the device sleeps.
++    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
++    const bool frozen = last_beat && now - last_beat > 20 * NSEC_PER_SEC;
++    last_beat = now;
++    if (frozen) {
++      ProcessPowerEvent(SUSPEND_EVENT);
++      ProcessPowerEvent(RESUME_EVENT);
++    }
++  };
+   id foreground =
+       [nc addObserverForName:UIApplicationWillEnterForegroundNotification
+                       object:nil
+                        queue:nil
+                   usingBlock:^(NSNotification* notification) {
+-                    ProcessPowerEvent(RESUME_EVENT);
++                    g_in_background = false;
++                    beat();
++                    last_beat = 0;
++                    if (timer) {
++                      dispatch_source_cancel(timer);
++                      timer = nil;
++                    }
+                   }];
+   id background =
+       [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
+                       object:nil
+                        queue:nil
+                   usingBlock:^(NSNotification* notification) {
+-                    ProcessPowerEvent(SUSPEND_EVENT);
++                    g_in_background = true;
++                    last_beat = 0;
++                    beat();
++                    if (timer) {
++                      return;
++                    }
++                    timer = dispatch_source_create(
++                        DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
++                        dispatch_get_main_queue());
++                    dispatch_source_set_timer(
++                        timer, dispatch_time(DISPATCH_TIME_NOW, 0),
++                        5 * NSEC_PER_SEC, NSEC_PER_SEC);
++                    dispatch_source_set_event_handler(timer, beat);
++                    dispatch_resume(timer);
+                   }];
+   notification_observers_.push_back(foreground);
+   notification_observers_.push_back(background);

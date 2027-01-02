@@ -1,0 +1,160 @@
+diff --git a/components/input/web_input_event_builders_ios.mm b/components/input/web_input_event_builders_ios.mm
+index b14ecfe512..d317733208 100644
+--- a/components/input/web_input_event_builders_ios.mm
++++ b/components/input/web_input_event_builders_ios.mm
+@@ -320,7 +320,10 @@ blink::WebTouchEvent WebTouchEventBuilder::Build(
+     UIView* view,
+     const std::optional<gfx::Vector2dF>& view_offset) {
+   blink::WebTouchEvent result(type, ModifiersFromEvent(event.modifierFlags),
+-                              ui::EventTimeStampFromSeconds([event timestamp]));
++                              // Solen: a page that leaves the screen ends its
++                              // touches without an event.
++                              ui::EventTimeStampFromSeconds(
++                                  event ? [event timestamp] : touch.timestamp));
+   // TODO(dtapuska): Enable
+   //   ui::ComputeEventLatencyOS(event);
+   result.dispatch_type =
+@@ -336,6 +339,10 @@ blink::WebTouchEvent WebTouchEventBuilder::Build(
+   }
+   UNSAFE_TODO(result.touches[touch_index]) =
+       CreateWebTouchPoint(view, touch, /*was_changed=*/true, view_offset);
++  if (type == blink::WebInputEvent::Type::kTouchCancel) {
++    // Solen: the finger may still be down.
++    result.touches[0].state = blink::WebTouchPoint::State::kStateCancelled;
++  }
+   ++touch_index;
+   if (type == blink::WebInputEvent::Type::kTouchCancel ||
+       type == blink::WebInputEvent::Type::kTouchEnd) {
+@@ -347,7 +354,9 @@ blink::WebTouchEvent WebTouchEventBuilder::Build(
+   // it all already.
+   for (size_t i = 0; i < MAX_POINTERS; ++i) {
+     if (!UNSAFE_TODO(g_active_touches[i]) ||
+-        UNSAFE_TODO(g_active_touches[i]) == touch) {
++        UNSAFE_TODO(g_active_touches[i]) == touch ||
++        // Solen: a finger on another page is no finger on this one.
++        UNSAFE_TODO(g_active_touches[i]).view != touch.view) {
+       continue;
+     }
+     UNSAFE_TODO(result.touches[touch_index]) =
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios_uiview.h b/content/browser/renderer_host/render_widget_host_view_ios_uiview.h
+index fbff0c5477..a077ad9b4f 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios_uiview.h
++++ b/content/browser/renderer_host/render_widget_host_view_ios_uiview.h
+@@ -35,6 +35,8 @@ inline constexpr CGFloat kInputAccessoryToolbarBottomMargin = 8;
+   std::u16string _markedText;
+   std::optional<input::NativeWebKeyboardEvent> _currentKeyDownEvent;
+   std::optional<gfx::Vector2dF> _viewOffsetDuringTouchSequence;
++  // Solen: the touches whose start this page has heard, but not their end.
++  NSMutableSet<UITouch*>* _touches;
+   CGFloat _keyboardHeight;
+ }
+ 
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm b/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
+index cf4b93d60c..bcbdf11b2f 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
+@@ -134,6 +134,7 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+     text_interaction_ = [[BETextInteraction alloc] init];
+     [self addInteraction:text_interaction_];
+     self.multipleTouchEnabled = YES;
++    _touches = [[NSMutableSet alloc] init];
+     self.autoresizingMask =
+         UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+     [self initializeInputAccessory];
+@@ -160,6 +161,13 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ 
+ - (void)willMoveToWindow:(UIWindow*)newWindow {
+   [super willMoveToWindow:newWindow];
++  if (newWindow != self.window) {
++    for (UITouch* touch in [_touches allObjects]) {
++      [self endTouch:touch
++                with:blink::WebInputEvent::Type::kTouchCancel
++               event:nil];
++    }
++  }
+   NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
+   [center removeObserver:self
+                     name:UISceneDidEnterBackgroundNotification
+@@ -299,9 +307,13 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+     [self becomeFirstResponder];
+   }
+   for (UITouch* touch in touches) {
++    if (!_view) {
++      return;
++    }
+     blink::WebTouchEvent webTouchEvent = input::WebTouchEventBuilder::Build(
+         blink::WebInputEvent::Type::kTouchStart, touch, event, self,
+         _viewOffsetDuringTouchSequence);
++    [_touches addObject:touch];
+     if (!_viewOffsetDuringTouchSequence) {
+       _viewOffsetDuringTouchSequence =
+           webTouchEvent.touches[0].PositionInWidget() -
+@@ -312,24 +324,18 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ }
+ 
+ - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+-  if (!_view) {
+-    return;
+-  }
+   for (UITouch* touch in touches) {
+-    _view->OnTouchEvent(input::WebTouchEventBuilder::Build(
+-        blink::WebInputEvent::Type::kTouchEnd, touch, event, self,
+-        _viewOffsetDuringTouchSequence));
+-  }
+-  if (event.allTouches.count == 1) {
+-    _viewOffsetDuringTouchSequence.reset();
++    [self endTouch:touch
++              with:blink::WebInputEvent::Type::kTouchEnd
++             event:event];
+   }
+ }
+ 
+ - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+-  if (!_view) {
+-    return;
+-  }
+   for (UITouch* touch in touches) {
++    if (!_view || ![_touches containsObject:touch]) {
++      continue;
++    }
+     _view->OnTouchEvent(input::WebTouchEventBuilder::Build(
+         blink::WebInputEvent::Type::kTouchMove, touch, event, self,
+         _viewOffsetDuringTouchSequence));
+@@ -337,15 +343,31 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ }
+ 
+ - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+-  if (!_view) {
++  for (UITouch* touch in touches) {
++    [self endTouch:touch
++              with:blink::WebInputEvent::Type::kTouchCancel
++             event:event];
++  }
++}
++
++// Solen: every touch ends exactly once, whatever comes first: UIKit's word,
++// which may be late because a gesture still waits for a second tap, or the page
++// leaving the screen. The builder counts the touches of all pages.
++- (void)endTouch:(UITouch*)touch
++            with:(blink::WebInputEvent::Type)type
++           event:(UIEvent*)event {
++  if (![_touches containsObject:touch]) {
+     return;
+   }
+-  for (UITouch* touch in touches) {
+-    _view->OnTouchEvent(input::WebTouchEventBuilder::Build(
+-        blink::WebInputEvent::Type::kTouchCancel, touch, event, self,
+-        _viewOffsetDuringTouchSequence));
++  blink::WebTouchEvent webTouchEvent = input::WebTouchEventBuilder::Build(
++      type, touch, event, self, _viewOffsetDuringTouchSequence);
++  [_touches removeObject:touch];
++  if (_touches.count == 0) {
++    _viewOffsetDuringTouchSequence.reset();
++  }
++  if (_view) {
++    _view->OnTouchEvent(std::move(webTouchEvent));
+   }
+-  _viewOffsetDuringTouchSequence.reset();
+ }
+ 
+ - (void)observeValueForKeyPath:(NSString*)keyPath

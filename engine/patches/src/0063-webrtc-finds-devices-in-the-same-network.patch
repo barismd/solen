@@ -1,0 +1,212 @@
+diff --git a/services/network/mdns_responder.cc b/services/network/mdns_responder.cc
+index 94d70210f4..026fece7ea 100644
+--- a/services/network/mdns_responder.cc
++++ b/services/network/mdns_responder.cc
+@@ -15,6 +15,7 @@
+ #include "base/functional/bind.h"
+ #include "base/logging.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/memory/raw_ptr_exclusion.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "base/strings/stringprintf.h"
+@@ -37,6 +38,11 @@
+ #include "net/socket/datagram_server_socket.h"
+ #include "net/socket/udp_server_socket.h"
+ 
++#if BUILDFLAG(IS_IOS)
++#include <dispatch/dispatch.h>
++#include <dns_sd.h>
++#endif
++
+ // TODO(qingsi): Several features to implement:
+ //
+ // 1) Support parsing a query with multiple questions in the wire format to a
+@@ -929,6 +935,115 @@ int MdnsResponderManager::SocketHandler::HandlePacket(int result) {
+   return result;
+ }
+ 
++#if BUILDFLAG(IS_IOS)
++// Solen: the names that iOS's own mDNS service announces for one responder.
++// They end with the connection to the service.
++class MdnsResponder::SystemNames {
++ public:
++  SystemNames() : state_(new State) {}
++  SystemNames(const SystemNames&) = delete;
++  SystemNames& operator=(const SystemNames&) = delete;
++  ~SystemNames() {
++    State* state = state_;
++    dispatch_async(Queue(), ^{
++      Disconnect(state);
++      delete state;
++    });
++  }
++
++  void Add(const std::string& name, const net::IPAddress& address) {
++    State* state = state_;
++    const std::string key = name;
++    const net::IPAddress value = address;
++    dispatch_async(Queue(), ^{
++      state->addresses[key] = value;
++      if (state->service && Register(state, key, value)) {
++        return;
++      }
++      // The first name, or iOS ended the connection while the app slept.
++      Disconnect(state);
++      if (DNSServiceCreateConnection(&state->service) !=
++          kDNSServiceErr_NoError) {
++        state->service = nullptr;
++        return;
++      }
++      DNSServiceSetDispatchQueue(state->service, Queue());
++      for (const auto& pair : state->addresses) {
++        Register(state, pair.first, pair.second);
++      }
++    });
++  }
++
++  void Remove(const std::string& name) {
++    State* state = state_;
++    const std::string key = name;
++    dispatch_async(Queue(), ^{
++      state->addresses.erase(key);
++      auto it = state->records.find(key);
++      if (it == state->records.end()) {
++        return;
++      }
++      DNSServiceRemoveRecord(state->service, it->second, 0);
++      state->records.erase(it);
++    });
++  }
++
++ private:
++  // Only used on Queue().
++  struct State {
++    RAW_PTR_EXCLUSION DNSServiceRef service = nullptr;
++    std::map<std::string, net::IPAddress> addresses;
++    std::map<std::string, DNSRecordRef> records;
++  };
++
++  static dispatch_queue_t Queue() {
++    static dispatch_queue_t queue =
++        dispatch_queue_create("solen.mdns", DISPATCH_QUEUE_SERIAL);
++    return queue;
++  }
++
++  static void Disconnect(State* state) {
++    if (state->service) {
++      DNSServiceRefDeallocate(state->service);
++    }
++    state->service = nullptr;
++    state->records.clear();
++  }
++
++  static bool Register(State* state,
++                       const std::string& name,
++                       const net::IPAddress& address) {
++    DNSRecordRef record = nullptr;
++    // The names are random, so nobody has to be asked whether they are free.
++    const DNSServiceErrorType error = DNSServiceRegisterRecord(
++        state->service, &record, kDNSServiceFlagsKnownUnique,
++        kDNSServiceInterfaceIndexAny, name.c_str(),
++        address.IsIPv4() ? kDNSServiceType_A : kDNSServiceType_AAAA,
++        kDNSServiceClass_IN, static_cast<uint16_t>(address.size()),
++        address.bytes().data(),
++        static_cast<uint32_t>(kDefaultTtlForRecordWithHostname.InSeconds()),
++        &OnRegistered, nullptr);
++    if (error != kDNSServiceErr_NoError) {
++      return false;
++    }
++    state->records[name] = record;
++    return true;
++  }
++
++  static void OnRegistered(DNSServiceRef,
++                           DNSRecordRef,
++                           DNSServiceFlags,
++                           DNSServiceErrorType error,
++                           void*) {
++    if (error != kDNSServiceErr_NoError) {
++      LOG(ERROR) << "iOS did not register a name for WebRTC: " << error;
++    }
++  }
++
++  RAW_PTR_EXCLUSION State* const state_;  // Deleted on Queue().
++};
++#endif
++
+ MdnsResponder::MdnsResponder(
+     mojo::PendingReceiver<mojom::MdnsResponder> receiver,
+     MdnsResponderManager* manager)
+@@ -969,6 +1084,12 @@ void MdnsResponder::CreateNameForAddress(
+     name_addr_map_[name] = address;
+     DCHECK(name_refcount_map_.find(name) == name_refcount_map_.end());
+     name_refcount_map_[name] = 1;
++#if BUILDFLAG(IS_IOS)
++    if (!system_names_) {
++      system_names_ = std::make_unique<SystemNames>();
++    }
++    system_names_->Add(name, address);
++#endif
+     // RFC 6762, Section 8.3.
+     //
+     // Send mDNS announcements, one second apart, for the newly created
+@@ -1013,6 +1134,9 @@ void MdnsResponder::RemoveNameForAddress(
+     // responders.
+     bool rv = manager_->RemoveName(name);
+     DCHECK(rv);
++#if BUILDFLAG(IS_IOS)
++    system_names_->Remove(name);
++#endif
+     name_refcount_map_.erase(name);
+     name_addr_map_.erase(it);
+   }
+diff --git a/services/network/mdns_responder.h b/services/network/mdns_responder.h
+index d3a6bf394d..c452515982 100644
+--- a/services/network/mdns_responder.h
++++ b/services/network/mdns_responder.h
+@@ -17,6 +17,7 @@
+ #include "base/memory/ref_counted.h"
+ #include "base/time/default_tick_clock.h"
+ #include "base/time/time.h"
++#include "build/build_config.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+ #include "mojo/public/cpp/bindings/receiver.h"
+ #include "net/dns/dns_query.h"
+@@ -303,6 +304,12 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) MdnsResponder
+   std::map<std::string, net::IPAddress> name_addr_map_;
+   std::map<std::string, uint16_t> name_refcount_map_;
+   raw_ptr<MdnsResponderManager::NameGenerator> name_generator_;
++#if BUILDFLAG(IS_IOS)
++  // Solen: iOS drops what an app sends to the multicast address, so its own
++  // service announces the names of this responder.
++  class SystemNames;
++  std::unique_ptr<SystemNames> system_names_;
++#endif
+ };
+ 
+ }  // namespace network
+diff --git a/services/network/p2p/socket_manager.cc b/services/network/p2p/socket_manager.cc
+index ecebfc3798..447aafb976 100644
+--- a/services/network/p2p/socket_manager.cc
++++ b/services/network/p2p/socket_manager.cc
+@@ -15,6 +15,7 @@
+ #include "base/memory/raw_ptr.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/task/thread_pool.h"
++#include "build/build_config.h"
+ #include "net/base/address_family.h"
+ #include "net/base/address_list.h"
+ #include "net/base/net_errors.h"
+@@ -118,7 +119,11 @@ class P2PSocketManager::DnsRequest {
+ #if BUILDFLAG(ENABLE_MDNS)
+       // HostResolver/MDnsClient expects a key without a trailing dot.
+       host.set_host(host_name_.substr(0, host_name_.size() - 1));
++#if !BUILDFLAG(IS_IOS)
++      // Solen: iOS gives an app no multicast, but its own resolver knows how to
++      // ask for these names.
+       parameters.source = net::HostResolverSource::MULTICAST_DNS;
++#endif
+ #endif  // ENABLE_MDNS
+     }
+     if (family.has_value()) {

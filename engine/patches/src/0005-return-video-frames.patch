@@ -1,0 +1,50 @@
+diff --git a/ui/gfx/gpu_memory_buffer_handle.cc b/ui/gfx/gpu_memory_buffer_handle.cc
+index 42aac69fdc..85cf80db11 100644
+--- a/ui/gfx/gpu_memory_buffer_handle.cc
++++ b/ui/gfx/gpu_memory_buffer_handle.cc
+@@ -121,7 +121,9 @@ GpuMemoryBufferHandle::GpuMemoryBufferHandle(ScopedIOSurface io_surface)
+       io_surface_(std::move(io_surface)) {
+   CHECK(io_surface_);
+ #if BUILDFLAG(IS_IOS)
+-  io_surface_mach_port_.reset(IOSurfaceCreateMachPort(io_surface_.get()));
++  // Solen: no mach port here. A live port counts as a use of the IOSurface, so
++  // IOSurfaceIsInUse() would stay true and overlays would never be released.
++  // The port is created when the handle is sent.
+   ExportIOSurfaceSharedMemoryRegion(
+       io_surface_.get(), io_surface_shared_memory_region_,
+       io_surface_plane_strides_, io_surface_plane_offsets_);
+diff --git a/ui/gfx/mojom/native_handle_types_mojom_traits.cc b/ui/gfx/mojom/native_handle_types_mojom_traits.cc
+index 22313e64a5..e533b77848 100644
+--- a/ui/gfx/mojom/native_handle_types_mojom_traits.cc
++++ b/ui/gfx/mojom/native_handle_types_mojom_traits.cc
+@@ -246,8 +246,13 @@ IOSurfaceHandle UnionTraits<gfx::mojom::GpuMemoryBufferPlatformHandleDataView,
+   IOSurfaceHandle io_surface_handle;
+   gfx::ScopedRefCountedIOSurfaceMachPort io_surface_mach_port;
+ #if BUILDFLAG(IS_IOS)
+-  io_surface_handle.mach_send_right.reset(
+-      gmb_handle.io_surface_mach_port_.release());
++  if (gmb_handle.io_surface_) {
++    io_surface_handle.mach_send_right.reset(
++        IOSurfaceCreateMachPort(gmb_handle.io_surface_.get()));
++  } else {
++    io_surface_handle.mach_send_right.reset(
++        gmb_handle.io_surface_mach_port_.release());
++  }
+   io_surface_handle.shared_memory_region =
+       std::move(gmb_handle.io_surface_shared_memory_region_);
+   io_surface_handle.plane_strides = gmb_handle.io_surface_plane_strides_;
+@@ -283,8 +288,12 @@ bool UnionTraits<gfx::mojom::GpuMemoryBufferPlatformHandleDataView,
+         gmb_handle->io_surface_.reset();
+       }
+ #if BUILDFLAG(IS_IOS)
+-      gmb_handle->io_surface_mach_port_.reset(
+-          io_surface_handle.mach_send_right.release());
++      // Solen: keep the port only if the IOSurface could not be opened here (a
++      // sandboxed renderer). Otherwise it closes with `io_surface_handle`.
++      if (!gmb_handle->io_surface_) {
++        gmb_handle->io_surface_mach_port_.reset(
++            io_surface_handle.mach_send_right.release());
++      }
+       gmb_handle->io_surface_shared_memory_region_ =
+           std::move(io_surface_handle.shared_memory_region);
+       gmb_handle->io_surface_plane_strides_ = io_surface_handle.plane_strides;

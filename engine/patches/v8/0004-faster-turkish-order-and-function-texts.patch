@@ -1,0 +1,156 @@
+diff --git a/src/objects/intl-objects.cc b/src/objects/intl-objects.cc
+index f0b12c88..98520ded 100644
+--- a/src/objects/intl-objects.cc
++++ b/src/objects/intl-objects.cc
+@@ -5,6 +5,8 @@
+ #include "src/objects/intl-objects.h"
+ 
+ #include <algorithm>
++#include <array>
++#include <cstring>
+ #include <limits>
+ #include <memory>
+ #include <optional>
+@@ -1011,6 +1013,23 @@ MaybeDirectHandle<String> Intl::StringLocaleConvertCase(
+   }
+ }
+ 
++namespace {
++
++// Solen: for ASCII strings the Turkish order differs from the root only in the
++// place of 'I' (h < I < i). With Turkish as the language of the system the
++// weight of 'I' is 0, so such strings are left to ICU, also for other locales.
++bool HasTurkishWeights() {
++  static const bool turkish =
++      strcmp(icu::Locale::getDefault().getLanguage(), "tr") == 0;
++  return turkish;
++}
++
++bool IsFastTurkish(std::string_view locale) {
++  return (locale == "tr" || locale == "tr-TR") && HasTurkishWeights();
++}
++
++}  // namespace
++
+ // static
+ template <class IsolateT>
+ Intl::CompareStringsOptions Intl::CompareStringsOptionsFor(
+@@ -1044,7 +1063,8 @@ Intl::CompareStringsOptions Intl::CompareStringsOptionsFor(
+       }
+     }
+ 
+-    return CompareStringsOptions::kNone;
++    return IsFastTurkish(default_view) ? CompareStringsOptions::kTryFastPath
++                                       : CompareStringsOptions::kNone;
+   }
+ 
+   if (!IsString(*locales)) return CompareStringsOptions::kNone;
+@@ -1175,6 +1195,11 @@ constexpr uint8_t kCollationWeightsL3[256] = {
+     1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
+     1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  0,
+ };
++constexpr std::array<uint8_t, 256> kTurkishWeightsL1 = [] {
++  std::array<uint8_t, 256> weights = std::to_array(kCollationWeightsL1);
++  weights['I'] = 0;
++  return weights;
++}();
+ constexpr int kCollationWeightsLength = arraysize(kCollationWeightsL1);
+ static_assert(kCollationWeightsLength == arraysize(kCollationWeightsL3));
+ // clang-format on
+@@ -1226,23 +1251,28 @@ struct FastCompareStringsData {
+   }
+ };
+ 
++const uint8_t* WeightsL1() {
++  return HasTurkishWeights() ? kTurkishWeightsL1.data() : kCollationWeightsL1;
++}
++
+ template <class CharT>
+-constexpr bool CanFastCompare(CharT c) {
+-  return c < kCollationWeightsLength && kCollationWeightsL1[c] != 0;
++bool CanFastCompare(CharT c, const uint8_t* weights = WeightsL1()) {
++  return c < kCollationWeightsLength && weights[c] != 0;
+ }
+ 
+ template <class Char1T, class Char2T>
+ bool FastCompareFlatString(const Char1T* lhs, const Char2T* rhs,
+                            uint32_t length, FastCompareStringsData* d) {
++  const uint8_t* const weights = WeightsL1();
+   for (uint32_t i = 0; i < length; i++) {
+     const Char1T l = lhs[i];
+     const Char2T r = rhs[i];
+-    if (!CanFastCompare(l) || !CanFastCompare(r)) {
++    if (!CanFastCompare(l, weights) || !CanFastCompare(r, weights)) {
+       d->processed_until = i;
+       return false;
+     }
+     UCollationResult l1_result =
+-        ToUCollationResult(kCollationWeightsL1[l], kCollationWeightsL1[r]);
++        ToUCollationResult(weights[l], weights[r]);
+     if (l1_result != UCollationResult::UCOL_EQUAL) {
+       d->has_diff = true;
+       d->first_diff_at = i;
+@@ -1539,7 +1569,7 @@ std::optional<UCollationResult> TryFastCompareStrings(
+ 
+ // static
+ const uint8_t* Intl::AsciiCollationWeightsL1() {
+-  return &kCollationWeightsL1[0];
++  return WeightsL1();
+ }
+ 
+ // static
+diff --git a/src/objects/shared-function-info.cc b/src/objects/shared-function-info.cc
+index 53ad3b84..38a8fc00 100644
+--- a/src/objects/shared-function-info.cc
++++ b/src/objects/shared-function-info.cc
+@@ -451,6 +451,41 @@ DirectHandle<Object> SharedFunctionInfo::GetSourceCode(
+                                           shared->EndPosition());
+ }
+ 
++namespace {
++
++// Solen: Blink may compress the source of a script while nobody reads it, so
++// V8 never keeps its address. A slice of it would send each regular expression
++// and charCodeAt() to the runtime. Texts of usual functions are copied instead.
++template <typename SeqString>
++void CopyChars(Tagged<String> from, Tagged<SeqString> to,
++               const DisallowGarbageCollection& no_gc) {
++  String::WriteToFlat(from, to->GetChars(no_gc), 0, from->length());
++}
++
++Handle<String> ReadableFunctionSource(Isolate* isolate, Handle<String> slice) {
++  constexpr uint32_t kMaxCopiedLength = 64 * KB;
++  if (!IsSlicedString(*slice) || slice->length() > kMaxCopiedLength ||
++      !StringShape(Cast<SlicedString>(*slice)->parent())
++           .IsUncachedExternal()) {
++    return slice;
++  }
++  const uint32_t length = slice->length();
++  if (slice->IsOneByteRepresentation()) {
++    Handle<SeqOneByteString> copy =
++        isolate->factory()->NewRawOneByteString(length).ToHandleChecked();
++    DisallowGarbageCollection no_gc;
++    CopyChars(*slice, *copy, no_gc);
++    return copy;
++  }
++  Handle<SeqTwoByteString> copy =
++      isolate->factory()->NewRawTwoByteString(length).ToHandleChecked();
++  DisallowGarbageCollection no_gc;
++  CopyChars(*slice, *copy, no_gc);
++  return copy;
++}
++
++}  // namespace
++
+ // static
+ Handle<Object> SharedFunctionInfo::GetSourceCodeHarmony(
+     Isolate* isolate, DirectHandle<SharedFunctionInfo> shared) {
+@@ -461,7 +496,7 @@ Handle<Object> SharedFunctionInfo::GetSourceCodeHarmony(
+   DCHECK_NE(start_pos, kNoSourcePosition);
+   Handle<String> source = isolate->factory()->NewSubString(
+       script_source, start_pos, shared->EndPosition());
+-  if (!shared->is_wrapped()) return source;
++  if (!shared->is_wrapped()) return ReadableFunctionSource(isolate, source);
+ 
+   DCHECK(!shared->name_should_print_as_anonymous());
+   IncrementalStringBuilder builder(isolate);

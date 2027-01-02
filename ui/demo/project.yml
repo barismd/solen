@@ -1,0 +1,23 @@
+# For `ui/build.sh OUT tests`, which copies it into a folder with links to the sources: the demo app and tests that touch it like a person.
+name: Demo
+options: { deploymentTarget: { iOS: "16.0" } }
+settings: { SWIFT_VERSION: "5.0", CODE_SIGNING_ALLOWED: "NO", ENABLE_DEBUG_DYLIB: "NO" }
+targets:
+  Demo:
+    type: application
+    platform: iOS
+    sources: [Sources, demo/Demo.swift, demo/WebKitTab.swift]
+    # See weak.py. What the linker signed has to be signed again.
+    postBuildScripts:
+      - { name: Weak library, basedOnDependencyAnalysis: false, script: "python3 \"$SRCROOT/demo/weak.py\" \"$TARGET_BUILD_DIR/$EXECUTABLE_PATH\" && codesign -f -s - \"$TARGET_BUILD_DIR/$EXECUTABLE_PATH\"" }
+    settings: { INFOPLIST_FILE: Info.plist, PRODUCT_BUNDLE_IDENTIFIER: com.solen.demo, SWIFT_OBJC_BRIDGING_HEADER: solen_ui_api.h, TARGETED_DEVICE_FAMILY: "1,2" }
+  Tests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [demo/Tests.swift]
+    dependencies: [{ target: Demo }]
+    settings: { GENERATE_INFOPLIST_FILE: "YES", PRODUCT_BUNDLE_IDENTIFIER: com.solen.demo.tests, TARGETED_DEVICE_FAMILY: "1,2" }
+schemes:
+  Demo:
+    build: { targets: { Demo: all, Tests: [test] } }
+    test: { targets: [Tests] }

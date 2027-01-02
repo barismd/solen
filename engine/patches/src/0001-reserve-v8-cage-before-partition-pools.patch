@@ -1,0 +1,324 @@
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/BUILD.gn b/base/allocator/partition_allocator/src/partition_alloc/BUILD.gn
+index d5d517b..cceff70 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/BUILD.gn
++++ b/base/allocator/partition_allocator/src/partition_alloc/BUILD.gn
+@@ -498,6 +498,7 @@ if (is_clang_or_gcc) {
+       "page_allocator_constants.h",
+       "partition_address_space.cc",
+       "partition_address_space.h",
++      "small_address_space.h",
+       "partition_alloc-inl.h",
+       "partition_alloc.cc",
+       "partition_alloc.h",
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_address_space.cc b/base/allocator/partition_allocator/src/partition_alloc/partition_address_space.cc
+index c20d96c..ac05a62 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_address_space.cc
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_address_space.cc
+@@ -5,6 +5,7 @@
+ #include "partition_alloc/partition_address_space.h"
+ 
+ #include <array>
++#include <atomic>
+ #include <bit>
+ #include <cstddef>
+ #include <cstdint>
+@@ -27,11 +28,13 @@
+ #include "partition_alloc/partition_alloc_check.h"
+ #include "partition_alloc/partition_alloc_config.h"
+ #include "partition_alloc/partition_alloc_public_constants.h"
++#include "partition_alloc/small_address_space.h"
+ #include "partition_alloc/thread_isolation/thread_isolation.h"
+ #include "partition_alloc/zero_segment.h"
+ 
+ #if PA_BUILDFLAG(IS_IOS)
+ #include <mach-o/dyld.h>
++#include <mach/mach.h>
+ #endif
+ 
+ #if PA_BUILDFLAG(IS_WIN)
+@@ -104,6 +107,111 @@ constinit PartitionAddressSpace::PoolSetup PartitionAddressSpace::setup_;
+ #if !PA_BUILDFLAG(IS_IOS)
+ #error Dynamic pool size is only supported on iOS.
+ #endif
++namespace {
++constinit bool g_small_address_space = false;
++constinit AddressRange g_reserved_v8_cage;
++constinit std::atomic<bool> g_has_reserved_v8_cage{false};
++
++// Returns the free ranges of this process one after the other.
++class FreeRanges {
++ public:
++  FreeRanges() {
++    task_vm_info_data_t info;
++    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
++    PA_CHECK(task_info(mach_task_self(), TASK_VM_INFO,
++                       reinterpret_cast<task_info_t>(&info),
++                       &count) == KERN_SUCCESS);
++    at_ = info.min_address;
++    end_ = info.max_address;
++  }
++
++  AddressRange operator()() {
++    while (at_ < end_) {
++      vm_address_t used = at_;
++      vm_size_t size = 0;
++      vm_region_basic_info_data_64_t info;
++      mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
++      mach_port_t object = MACH_PORT_NULL;
++      if (vm_region_64(mach_task_self(), &used, &size, VM_REGION_BASIC_INFO_64,
++                       reinterpret_cast<vm_region_info_t>(&info), &count,
++                       &object) != KERN_SUCCESS ||
++          used >= end_) {
++        used = end_;
++        size = 0;
++      }
++      const AddressRange free{at_, used > at_ ? used - at_ : 0};
++      at_ = used + size;
++      if (free.size) {
++        return free;
++      }
++    }
++    return {};
++  }
++
++ private:
++  uintptr_t at_;
++  uintptr_t end_;
++};
++
++// Reserves exactly this range. Fails if any of it is in use.
++bool ReserveAt(uintptr_t address, size_t size, PageTag tag) {
++  vm_address_t at = address;
++  return vm_map(mach_task_self(), &at, size, 0,
++                VM_FLAGS_FIXED | VM_MAKE_TAG(static_cast<int>(tag)),
++                MEMORY_OBJECT_NULL, 0, FALSE, VM_PROT_NONE, VM_PROT_ALL,
++                VM_INHERIT_DEFAULT) == KERN_SUCCESS;
++}
++
++uintptr_t ReservePools(size_t size) {
++  // Again if another thread was faster.
++  for (int i = 0; i < 3; i++) {
++    const uintptr_t at = FindAligned(size, size, FreeRanges());
++    if (!at) {
++      return 0;
++    }
++    if (ReserveAt(at, size, PageTag::kPartitionAlloc)) {
++      return at;
++    }
++  }
++  // Not free although the kernel lists nothing there: let it choose.
++  return AllocPages(size, size,
++                    PageAccessibilityConfiguration(
++                        PageAccessibilityConfiguration::kInaccessible),
++                    PageTag::kPartitionAlloc);
++}
++
++void ReserveV8Cage() {
++  // What the pools, iOS and the graphics need at least, and a heap that is
++  // enough for the devices with the least memory.
++  constexpr uint64_t kOthers = uint64_t{2} << 30;
++  constexpr uint64_t kLeast = uint64_t{1} << 30;
++  AddressRange cage;
++  for (int i = 0; i < 3; i++) {
++    cage = FindV8Cage(kOthers, kLeast, FreeRanges());
++    if (!cage.size) {
++      return;
++    }
++    if (ReserveAt(cage.begin, cage.size, PageTag::kV8)) {
++      break;
++    }
++    cage = {};
++  }
++  if (!cage.size) {
++    // As in ReservePools().
++    cage.begin = AllocPages(kV8CageSize, kV8CageSize,
++                            PageAccessibilityConfiguration(
++                                PageAccessibilityConfiguration::kInaccessible),
++                            PageTag::kV8);
++    if (!cage.begin) {
++      return;
++    }
++    cage.size = kV8CageSize;
++  }
++  g_reserved_v8_cage = cage;
++  g_has_reserved_v8_cage.store(true, std::memory_order_release);
++}
++}  // namespace
++
+ bool PartitionAddressSpace::is_core_pool_size_reduced_ = false;
+ 
+ bool PartitionAddressSpace::IsIOSTestProcess() {
+@@ -151,15 +259,23 @@ void PartitionAddressSpace::Init() {
+ 
+   size_t core_pool_size = CorePoolSize();
+   auto map_base_pages = [&](const size_t pool_size) {
++#if PA_CONFIG(DYNAMICALLY_SELECT_POOL_SIZE)
++    return ReservePools(pool_size);
++#else
+     uintptr_t new_base_address =
+         AllocPages(pool_size, pool_size,
+                    PageAccessibilityConfiguration(
+                        PageAccessibilityConfiguration::kInaccessible),
+                    PageTag::kPartitionAlloc);
+     return new_base_address;
++#endif
+   };
+ 
+   size_t glued_pool_sizes = core_pool_size * 2;
++#if PA_CONFIG(DYNAMICALLY_SELECT_POOL_SIZE)
++  // Solen: V8's cage first, it has the fewest possible places.
++  ReserveV8Cage();
++#endif
+   // Note, BRP pool requires to be preceded by a "forbidden zone", which is
+   // conveniently taken care of by the last guard page of the regular pool.
+   setup_.regular_pool_base_address_ = map_base_pages(glued_pool_sizes);
+@@ -180,6 +296,17 @@ void PartitionAddressSpace::Init() {
+     setup_.regular_pool_base_address_ = map_base_pages(glued_pool_sizes);
+     // Nothing to free since we failed originally.
+   }
++  if (!setup_.regular_pool_base_address_) {
++    g_small_address_space = true;
++    for (size_t size : {size_t{512} << 20, size_t{256} << 20}) {
++      core_pool_size = size;
++      glued_pool_sizes = core_pool_size * 2;
++      setup_.regular_pool_base_address_ = map_base_pages(glued_pool_sizes);
++      if (setup_.regular_pool_base_address_) {
++        break;
++      }
++    }
++  }
+ #endif
+ 
+ #if PA_BUILDFLAG(IS_ANDROID)
+@@ -499,3 +626,26 @@ PageCharacteristics page_characteristics;
+ #endif  // PA_BUILDFLAG(HAS_64_BIT_POINTERS)
+ 
+ }  // namespace partition_alloc::internal
++
++namespace partition_alloc {
++
++#if PA_BUILDFLAG(HAS_64_BIT_POINTERS) && PA_CONFIG(DYNAMICALLY_SELECT_POOL_SIZE)
++bool HasSmallAddressSpace() {
++  return internal::g_small_address_space;
++}
++AddressRange TakeReservedV8Cage() {
++  return internal::g_has_reserved_v8_cage.exchange(false,
++                                                   std::memory_order_acquire)
++             ? internal::g_reserved_v8_cage
++             : AddressRange();
++}
++#else
++bool HasSmallAddressSpace() {
++  return false;
++}
++AddressRange TakeReservedV8Cage() {
++  return {};
++}
++#endif
++
++}  // namespace partition_alloc
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/small_address_space.h b/base/allocator/partition_allocator/src/partition_alloc/small_address_space.h
+new file mode 100644
+index 0000000..dc073ef
+--- /dev/null
++++ b/base/allocator/partition_allocator/src/partition_alloc/small_address_space.h
+@@ -0,0 +1,99 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef PARTITION_ALLOC_SMALL_ADDRESS_SPACE_H_
++#define PARTITION_ALLOC_SMALL_ADDRESS_SPACE_H_
++
++#include <cstddef>
++#include <cstdint>
++
++#include "partition_alloc/partition_alloc_base/component_export.h"
++
++// Without Apple's memory entitlements an iOS process has only a few GiB of free
++// addresses, in one or two pieces. V8's pointer compression needs 4 GiB that
++// begin at a multiple of 4 GiB, its "cage", and there is at most one such place.
++// PartitionAlloc starts first, so it sets the cage aside before its own pools.
++//
++// iOS may have put something of its own into that place: iOS 26.0 to 26.3 have
++// 512 MiB of malloc at its beginning. V8 then gets the free part of the cage,
++// which is enough, because only the upper halves of the addresses have to be
++// the same.
++//
++// Where the system puts a mapping that may go anywhere is its own business: the
++// lowest free address, the highest or a random one. So the free ranges are
++// looked up, and everything here is asked for at one address.
++namespace partition_alloc {
++
++struct AddressRange {
++  uintptr_t begin = 0;
++  uint64_t size = 0;
++
++  constexpr uintptr_t end() const { return begin + size; }
++};
++
++inline constexpr uint64_t kV8CageSize = uint64_t{4} << 30;
++
++// True if the regular pool sizes did not fit into this process.
++PA_COMPONENT_EXPORT(PARTITION_ALLOC) bool HasSmallAddressSpace();
++
++// Returns the inaccessible range for V8 once and gives up its ownership. It lies
++// within one cage. Returns an empty one if there is none or it was taken.
++PA_COMPONENT_EXPORT(PARTITION_ALLOC) AddressRange TakeReservedV8Cage();
++
++namespace internal {
++
++// `next` returns the free ranges one after the other, in order, and then an
++// empty one.
++
++// The first place for `size` bytes at a multiple of `alignment`, or 0.
++template <typename Next>
++uintptr_t FindAligned(uint64_t size, uint64_t alignment, Next next) {
++  for (AddressRange free = next(); free.size; free = next()) {
++    const uintptr_t begin = (free.begin + alignment - 1) & ~(alignment - 1);
++    if (begin < free.end() && free.end() - begin >= size) {
++      return begin;
++    }
++  }
++  return 0;
++}
++
++// The largest free part of any cage, made smaller if fewer than `others` bytes
++// would stay free in the process, for the pools, iOS and the graphics. Empty if
++// it would be smaller than `least`.
++template <typename Next>
++AddressRange FindV8Cage(uint64_t others, uint64_t least, Next next) {
++  // V8 uses pages of 256 KiB.
++  constexpr uint64_t kGranularity = uint64_t{1} << 18;
++  AddressRange best;
++  uint64_t all = 0;
++  for (AddressRange free = next(); free.size; free = next()) {
++    all += free.size;
++    for (uintptr_t cage = free.begin & ~(kV8CageSize - 1); cage < free.end();
++         cage += kV8CageSize) {
++      uintptr_t begin = cage > free.begin ? cage : free.begin;
++      uintptr_t end =
++          cage + kV8CageSize < free.end() ? cage + kV8CageSize : free.end();
++      begin = (begin + kGranularity - 1) & ~(kGranularity - 1);
++      end &= ~(kGranularity - 1);
++      if (end > begin && end - begin > best.size) {
++        best = {begin, end - begin};
++      }
++    }
++  }
++  if (best.size < least) {
++    return {};
++  }
++  if (all < best.size + others) {
++    const uint64_t size =
++        (all > others + least ? all - others : least) & ~(kGranularity - 1);
++    // The upper end, so that what is left stays in one piece with the rest.
++    best = {best.end() - size, size};
++  }
++  return best;
++}
++
++}  // namespace internal
++}  // namespace partition_alloc
++
++#endif  // PARTITION_ALLOC_SMALL_ADDRESS_SPACE_H_

@@ -1,0 +1,89 @@
+diff --git a/content/shell/browser/solen_links_ios.mm b/content/shell/browser/solen_links_ios.mm
+index 236e530302..a4b45f6a05 100644
+--- a/content/shell/browser/solen_links_ios.mm
++++ b/content/shell/browser/solen_links_ios.mm
+@@ -19,6 +19,7 @@
+ #include "content/public/browser/navigation_handle.h"
+ #include "content/public/browser/navigation_throttle.h"
+ #include "content/public/browser/navigation_throttle_registry.h"
++#include "content/shell/browser/solen_tabs_ios.h"
+ #include "net/base/apple/url_conversions.h"
+ #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
+ #include "net/base/url_util.h"
+@@ -114,6 +115,10 @@ class UniversalLinkThrottle : public NavigationThrottle {
+ GURL AddressFromIncomingUrl(NSURL* incoming) {
+   GURL url = net::GURLWithNSURL(incoming);
+   if (url.SchemeIs("solen")) {
++    // The interface asks the user before it takes the certificate.
++    if (url.spec().starts_with("solen://certificate?") && HasSolenUI()) {
++      return url;
++    }
+     std::string address;
+     if (!net::GetValueForKeyInQuery(url, "url", &address)) {
+       address = url.spec().substr(6);  // after "solen:"
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index 35325b1a7d..2cc54f9f6d 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -309,7 +309,8 @@ void StartSolenUI(const GURL& incoming) {
+     address = first->web_contents()->GetVisibleURL();
+   }
+   ui.started = true;
+-  [ui.ui startWithAddress:address.SchemeIsHTTPOrHTTPS()
++  [ui.ui startWithAddress:address.SchemeIsHTTPOrHTTPS() ||
++                              address.SchemeIs("solen")
+                               ? base::SysUTF8ToNSString(address.spec())
+                               : nil];
+   if (first) {
+diff --git a/gin/v8_initializer.cc b/gin/v8_initializer.cc
+index 2de05b72db..a47ebdbeae 100644
+--- a/gin/v8_initializer.cc
++++ b/gin/v8_initializer.cc
+@@ -48,6 +48,7 @@
+ #include "tools/v8_context_snapshot/buildflags.h"
+ #include "v8/include/v8-initialization.h"
+ #include "v8/include/v8-reserved-cage.h"
++#include "v8/include/v8-signed-code.h"
+ #include "v8/include/v8-snapshot.h"
+ 
+ #if BUILDFLAG(IS_FUCHSIA)
+@@ -323,6 +324,10 @@ class V8FeatureVisitor : public base::FeatureVisitor {
+ 
+ namespace {
+ 
++#if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS)
++v8::SignCodeCallback g_code_signer = nullptr;
++#endif
++
+ // Sets mandatory V8 flags.
+ void SetFlags(IsolateHolder::ScriptMode mode,
+               const std::string& js_command_line_flags) {
+@@ -335,7 +340,13 @@ void SetFlags(IsolateHolder::ScriptMode mode,
+   // Ordinary apps cannot create executable memory. Set here rather than on the
+   // command line so that every process that runs V8 gets it. V8 turns on its
+   // WebAssembly interpreter by itself only on tvOS.
+-  SetV8Flags("--jitless");
++  // Solen: compiled code can still run if the app brought a signer for it
++  // (V8's src/codegen/signed-code.h). WebAssembly stays interpreted.
++  if (g_code_signer) {
++    SetV8Flags("--signed-code");
++  } else {
++    SetV8Flags("--jitless");
++  }
+   SetV8Flags("--wasm-jitless");
+   if (partition_alloc::HasSmallAddressSpace()) {
+     // A Wasm memory without a declared maximum would otherwise reserve all the
+@@ -768,3 +779,13 @@ V8SnapshotFileType GetLoadedSnapshotFileType() {
+ #endif  // defined(V8_USE_EXTERNAL_STARTUP_DATA)
+ 
+ }  // namespace gin
++
++#if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS)
++// Solen: the app's launcher calls this before the engine starts, after it has
++// signed and run a small function itself.
++extern "C" __attribute__((visibility("default"), used)) void SolenSetCodeSigner(
++    v8::SignCodeCallback signer) {
++  gin::g_code_signer = signer;
++  v8::SetSignCodeCallback(signer);
++}
++#endif

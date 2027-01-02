@@ -1,0 +1,1198 @@
+diff --git a/content/app/content_main_runner_impl.cc b/content/app/content_main_runner_impl.cc
+index 65892b1..fecad2c 100644
+--- a/content/app/content_main_runner_impl.cc
++++ b/content/app/content_main_runner_impl.cc
+@@ -580,7 +580,9 @@ class ContentClientInitializer {
+         cmd->HasSwitch(switches::kSingleProcess))
+       content_client->renderer_ = delegate->CreateContentRendererClient();
+ 
++    // Solen: see UtilityProcessHost::StartProcess().
+     if (process_type == switches::kUtilityProcess ||
++        (BUILDFLAG(IS_IOS) && process_type.empty()) ||
+         cmd->HasSwitch(switches::kSingleProcess))
+       content_client->utility_ = delegate->CreateContentUtilityClient();
+   }
+diff --git a/content/app/ios/appex/child_process_bridge.mm b/content/app/ios/appex/child_process_bridge.mm
+index 0292ad5..19d8873 100644
+--- a/content/app/ios/appex/child_process_bridge.mm
++++ b/content/app/ios/appex/child_process_bridge.mm
+@@ -5,6 +5,7 @@
+ #include "content/app/ios/appex/child_process_bridge.h"
+ 
+ #include <pthread.h>
++#include <unistd.h>
+ #include <xpc/xpc.h>
+ 
+ #include <vector>
+@@ -17,7 +18,6 @@
+ #include "base/files/file_util.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/system/sys_info.h"
+-#include "base/threading/platform_thread.h"
+ #include "content/app/ios/appex/child_process_sandbox.h"
+ #include "gpu/ipc/common/ios/be_layer_hierarchy_transport.h"
+ #include "sandbox/policy/switches.h"
+@@ -69,15 +69,18 @@ extern "C" IOS_INIT_EXPORT void ChildProcessInit(
+ }
+ 
+ void* RunMain(void* data) {
+-  ChildProcessMain((int)g_argc, g_argv.data());
+-  return nullptr;
++  // Solen: iOS would keep a process without a page.
++  _exit(ChildProcessMain((int)g_argc, g_argv.data()));
+ }
+ 
+ extern "C" IOS_INIT_EXPORT void ChildProcessHandleNewConnection(
+                                  xpc_connection_t connection) {
+   xpc_connection_set_event_handler(connection, ^(xpc_object_t msg) {
+     xpc_type_t msg_type = xpc_get_type(msg);
+-    CHECK_EQ(msg_type, XPC_TYPE_DICTIONARY);
++    if (msg_type != XPC_TYPE_DICTIONARY) {
++      // Solen: the app is gone, so nobody needs this process.
++      _exit(0);
++    }
+     xpc_object_t args_array = xpc_dictionary_get_array(msg, "args");
+     g_argc = xpc_array_get_count(args_array);
+     g_argv.resize(g_argc);
+@@ -102,26 +105,28 @@ extern "C" IOS_INIT_EXPORT void ChildProcessHandleNewConnection(
+     size_t tmp_dir_length = 0;
+     const void* tmp_dir =
+         xpc_dictionary_get_data(msg, "tmp_dir", &tmp_dir_length);
+-    CHECK(tmp_dir);
+-    NSData* bookmark_temp_dir = [NSData dataWithBytes:tmp_dir
+-                                               length:tmp_dir_length];
+     BOOL bookmarkIsStale = NO;
+     NSError* error = nil;
+-    NSURL* tmp_dir_url =
+-        [NSURL URLByResolvingBookmarkData:bookmark_temp_dir
+-                                  options:NSURLBookmarkResolutionWithoutUI
+-                            relativeToURL:nil
+-                      bookmarkDataIsStale:&bookmarkIsStale
+-                                    error:&error];
+-    CHECK(error == nil) << base::SysNSStringToUTF8(
+-        [error localizedDescription]);
+-    CHECK(tmp_dir_url);
+-    std::string file_path = base::SysNSStringToUTF8(tmp_dir_url.path) + "/";
+-    CHECK_EQ(setenv("TMPDIR", file_path.c_str(), 1), 0);
+-
+-    base::FilePath assigned_path;
+-    CHECK(base::GetTempDir(&assigned_path));
+-    CHECK(assigned_path.value() == file_path);
++    // Solen: a helper of Solen has its own folder and gets none.
++    if (tmp_dir) {
++      NSData* bookmark_temp_dir = [NSData dataWithBytes:tmp_dir
++                                                 length:tmp_dir_length];
++      NSURL* tmp_dir_url =
++          [NSURL URLByResolvingBookmarkData:bookmark_temp_dir
++                                    options:NSURLBookmarkResolutionWithoutUI
++                              relativeToURL:nil
++                        bookmarkDataIsStale:&bookmarkIsStale
++                                      error:&error];
++      CHECK(error == nil) << base::SysNSStringToUTF8(
++          [error localizedDescription]);
++      CHECK(tmp_dir_url);
++      std::string file_path = base::SysNSStringToUTF8(tmp_dir_url.path) + "/";
++      CHECK_EQ(setenv("TMPDIR", file_path.c_str(), 1), 0);
++
++      base::FilePath assigned_path;
++      CHECK(base::GetTempDir(&assigned_path));
++      CHECK(assigned_path.value() == file_path);
++    }
+ 
+     // The gpu_cache_dir key will only be set for the GPU process extension, but
+     // this code runs for all extension types.
+@@ -167,13 +172,9 @@ extern "C" IOS_INIT_EXPORT void ChildProcessHandleNewConnection(
+     CHECK(res) << "MachPortRendezvousClient failed";
+     pthread_attr_t attr;
+     CHECK_EQ(pthread_attr_init(&attr), 0);
+-    // iOS default secondary thread stack is 512KB, which is insufficient for
+-    // V8 which expects ~984KB (V8_DEFAULT_STACK_SIZE_KB in
+-    // v8/src/common/globals.h). Use Chromium's default thread stack size
+-    // (1MB on iOS).
+-    CHECK_EQ(pthread_attr_setstacksize(
+-                 &attr, base::PlatformThread::GetDefaultThreadStackSize()),
+-             0);
++    // Solen: V8 takes up to 984 KiB of the stack, and Blink needs room below it.
++    // As in in_process_renderer_thread.cc.
++    CHECK_EQ(pthread_attr_setstacksize(&attr, 4 * 1024 * 1024), 0);
+     // TODO(dtapuska): For now we create our own main thread, figure out if we
+     // can use the ExtensionMain (thread 0) as the main thread but calling
+     // CFRunLoopRunInMode seems to crash it so we can't enter a nested event
+diff --git a/content/browser/child_process_launcher_helper_ios.mm b/content/browser/child_process_launcher_helper_ios.mm
+index 8eb17e6..751eb20 100644
+--- a/content/browser/child_process_launcher_helper_ios.mm
++++ b/content/browser/child_process_launcher_helper_ios.mm
+@@ -4,7 +4,8 @@
+ 
+ #include "content/browser/child_process_launcher_helper.h"
+ 
+-#import <BrowserEngineKit/BrowserEngineKit.h>
++#import <Foundation/Foundation.h>
++#include <xpc/xpc.h>
+ 
+ #include <atomic>
+ #include <list>
+@@ -12,11 +13,7 @@
+ 
+ #include "base/apple/mach_port_rendezvous_ios.h"
+ #include "base/files/file.h"
+-#include "base/files/file_util.h"
+-#include "base/files/scoped_temp_dir.h"
+ #include "base/no_destructor.h"
+-#include "base/path_service.h"
+-#include "base/strings/sys_string_conversions.h"
+ #include "base/threading/platform_thread.h"
+ #include "content/browser/child_process_launcher.h"
+ #include "content/browser/child_process_launcher_helper_posix.h"
+@@ -26,6 +23,25 @@
+ #include "services/network/public/mojom/network_service.mojom.h"
+ #include "ui/accelerated_widget_mac/ca_layer_frame_sink_provider.h"
+ 
++// Solen: BrowserEngineKit needs a permission that Apple gives to few. The app's
++// launcher starts the processes instead (app/processes.m) and hands over this
++// object for each. It calls `ended` once, on any thread, when the process is
++// gone, and `started` once, with nil if there is no process. `connection` is not
++// activated yet; its other end is in ChildProcessHandleNewConnection().
++@protocol SolenHelper <NSObject>
++@property(nonatomic, readonly) xpc_connection_t connection;
++- (void)stop;
++@end
++
++using SolenStartHelper = void (*)(void (^ended)(void),
++                                  void (^started)(id<SolenHelper> helper));
++static SolenStartHelper g_start_helper = nullptr;
++
++extern "C" __attribute__((visibility("default"), used)) void SolenSetHelpers(
++    SolenStartHelper start) {
++  g_start_helper = start;
++}
++
+ namespace content {
+ namespace internal {
+ 
+@@ -34,16 +50,6 @@ static base::NoDestructor<
+     std::map<pid_t, scoped_refptr<ChildProcessLauncherHelper>>>
+     g_process_table_;
+ 
+-void InvalidateProcess(NSObject* process) {
+-  if ([process isKindOfClass:[BEWebContentProcess class]]) {
+-    [(BEWebContentProcess*)process invalidate];
+-  } else if ([process isKindOfClass:[BENetworkingProcess class]]) {
+-    [(BENetworkingProcess*)process invalidate];
+-  } else if ([process isKindOfClass:[BERenderingProcess class]]) {
+-    [(BERenderingProcess*)process invalidate];
+-  }
+-}
+-
+ void OnChildProcessTerminatedOnAnyThread(pid_t process_id) {
+   base::AutoLock guard(*g_process_table_lock_);
+   auto it = g_process_table_->find(process_id);
+@@ -104,7 +110,7 @@ bool TerminateNow(pid_t process_id, int exit_code, bool wait) {
+   if (!process) {
+     return false;
+   }
+-  InvalidateProcess(process);
++  [(id<SolenHelper>)process stop];
+   if (wait) {
+     return WaitForExit(process_id, nullptr, base::Seconds(60));
+   }
+@@ -115,45 +121,18 @@ bool TerminateNow(pid_t process_id, int exit_code, bool wait) {
+ // dispatch_queue to the LauncherThread.
+ class LaunchResult {
+  public:
+-  void Invalidate() { InvalidateProcess(process); }
+-
+-  id<BEProcessCapabilityGrant> GrantForeground(NSError** error) {
+-    id<BEProcessCapabilityGrant> grant;
+-    BEProcessCapability* cap = [BEProcessCapability foreground];
+-    if ([process isKindOfClass:[BEWebContentProcess class]]) {
+-      grant = [(BEWebContentProcess*)process grantCapability:cap error:error];
+-    } else if ([process isKindOfClass:[BENetworkingProcess class]]) {
+-      grant = [(BENetworkingProcess*)process grantCapability:cap error:error];
+-    } else if ([process isKindOfClass:[BERenderingProcess class]]) {
+-      grant = [(BERenderingProcess*)process grantCapability:cap error:error];
+-    }
+-    return grant;
+-  }
++  explicit LaunchResult(id<SolenHelper> helper) : process(helper) {}
+ 
+-  xpc_connection_t CreateXPCConnection(NSError** error) {
+-    if ([process isKindOfClass:[BEWebContentProcess class]]) {
+-      return [(BEWebContentProcess*)process makeLibXPCConnectionError:error];
+-    } else if ([process isKindOfClass:[BENetworkingProcess class]]) {
+-      return [(BENetworkingProcess*)process makeLibXPCConnectionError:error];
+-    } else if ([process isKindOfClass:[BERenderingProcess class]]) {
+-      return [(BERenderingProcess*)process makeLibXPCConnectionError:error];
+-    }
+-    return {};
+-  }
+-
+-  NSObject* process;
+-  NSError* launch_error;
++  id<SolenHelper> __strong process;
+ };
+ 
+ // Object to store the process handles.
+ class ProcessStorage : public ProcessStorageBase {
+  public:
+-  ProcessStorage(NSObject* process,
+-                 xpc_connection_t connection,
+-                 id<BEProcessCapabilityGrant> grant)
+-      : process_(process), ipc_channel_(connection), grant_(grant) {}
++  ProcessStorage(NSObject* process, xpc_connection_t connection)
++      : process_(process), ipc_channel_(connection) {}
+ 
+-  ~ProcessStorage() override { [grant_ invalidate]; }
++  ~ProcessStorage() override = default;
+ 
+   void ReleaseProcess() override {
+     terminated_ = true;
+@@ -168,7 +147,6 @@ class ProcessStorage : public ProcessStorageBase {
+   NSObject* process_;
+   std::atomic<bool> terminated_ = false;
+   [[maybe_unused]] xpc_connection_t ipc_channel_;
+-  id<BEProcessCapabilityGrant> grant_;
+ };
+ 
+ std::optional<mojo::NamedPlatformChannel>
+@@ -227,54 +205,16 @@ ChildProcessLauncherHelper::LaunchProcessOnLauncherThread(
+   void (^process_terminated)() = ^void() {
+     OnChildProcessTerminatedOnAnyThread(process_id);
+   };
+-  std::string process_type = GetProcessType();
+-  std::string utility_sub_type =
+-      command_line()->GetSwitchValueASCII(switches::kUtilitySubType);
+-  if (process_type == switches::kUtilityProcess) {
+-    void (^process_launch_complete)(BENetworkingProcess* process,
+-                                    NSError* error) =
+-        ^void(BENetworkingProcess* process, NSError* error) {
+-          auto result = std::make_unique<LaunchResult>(process, error);
+-          GetProcessLauncherTaskRunner()->PostTask(
+-              FROM_HERE,
+-              base::BindOnce(&ChildProcessLauncherHelper::OnChildProcessStarted,
+-                             this, process_id, std::move(result)));
+-        };
+-
+-    [BENetworkingProcess
+-        networkProcessWithInterruptionHandler:process_terminated
+-                                   completion:process_launch_complete];
+-
+-  } else if (process_type == switches::kGpuProcess) {
+-    void (^process_launch_complete)(BERenderingProcess* process,
+-                                    NSError* error) =
+-        ^void(BERenderingProcess* process, NSError* error) {
+-          auto result = std::make_unique<LaunchResult>(process, error);
+-          GetProcessLauncherTaskRunner()->PostTask(
+-              FROM_HERE,
+-              base::BindOnce(&ChildProcessLauncherHelper::OnChildProcessStarted,
+-                             this, process_id, std::move(result)));
+-        };
+-
+-    [BERenderingProcess
+-        renderingProcessWithInterruptionHandler:process_terminated
+-                                     completion:process_launch_complete];
+-  } else {
+-    // This can be both kUtility and kRenderProcess.
+-    void (^process_launch_complete)(BEWebContentProcess* process,
+-                                    NSError* error) =
+-        ^void(BEWebContentProcess* process, NSError* error) {
+-          auto result = std::make_unique<LaunchResult>(process, error);
+-          GetProcessLauncherTaskRunner()->PostTask(
+-              FROM_HERE,
+-              base::BindOnce(&ChildProcessLauncherHelper::OnChildProcessStarted,
+-                             this, process_id, std::move(result)));
+-        };
+-
+-    [BEWebContentProcess
+-        webContentProcessWithInterruptionHandler:process_terminated
+-                                      completion:process_launch_complete];
+-  }
++  // Solen: only pages have processes of their own, see utility_process_host.cc.
++  CHECK_EQ(GetProcessType(), switches::kRendererProcess);
++  CHECK(g_start_helper);
++  g_start_helper(process_terminated, ^(id<SolenHelper> helper) {
++    auto result = std::make_unique<LaunchResult>(helper);
++    GetProcessLauncherTaskRunner()->PostTask(
++        FROM_HERE,
++        base::BindOnce(&ChildProcessLauncherHelper::OnChildProcessStarted, this,
++                       process_id, std::move(result)));
++  });
+   AddRef();
+   return Process();
+ }
+@@ -288,124 +228,42 @@ void ChildProcessLauncherHelper::OnChildProcessStarted(
+ 
+   int launch_result_code = LAUNCH_RESULT_FAILURE;
+ 
+-  if (!launch_result->launch_error) {
+-    NSError* error = nil;
+-
+-    // TODO(dtapuska): For now we grant everything foreground capability. We
+-    // need to hook this grant up to the
+-    // `RenderProcessHostImpl::UpdateProcessPriority()`.
+-    id<BEProcessCapabilityGrant> grant = launch_result->GrantForeground(&error);
+-
+-    xpc_connection_t xpc_connection =
+-        launch_result->CreateXPCConnection(&error);
+-    if (xpc_connection) {
+-      bool is_gpu_process = GetProcessType() == switches::kGpuProcess;
++  if (id<SolenHelper> helper = launch_result->process) {
++    xpc_connection_t xpc_connection = helper.connection;
+ 
+-      xpc_connection_set_event_handler(xpc_connection, ^(xpc_object_t event) {
+-        if (event == XPC_ERROR_CONNECTION_INTERRUPTED ||
+-            event == XPC_ERROR_CONNECTION_INVALID) {
+-          OnChildProcessTerminatedOnAnyThread(process_id);
+-          return;
+-        }
+-      });
+-      xpc_connection_resume(xpc_connection);
+-      xpc_object_t message = xpc_dictionary_create(nil, nil, 0);
+-      xpc_object_t args_array = xpc_array_create_empty();
+-      for (const auto& arg : command_line()->argv()) {
+-        xpc_object_t value = xpc_string_create(arg.c_str());
+-        xpc_array_append_value(args_array, value);
+-      }
+-      xpc_dictionary_set_value(message, "args", args_array);
+-      xpc_dictionary_set_fd(message, "stdout", STDOUT_FILENO);
+-      xpc_dictionary_set_fd(message, "stderr", STDERR_FILENO);
+-
+-      // We create a scoped temporary directory for the child process.
+-      // In order to share this unique directory with the child process
+-      // we need to create bookmark data and then pass this over XPC
+-      // to the child process. The child process will then deserialize
+-      // it before then assigning the TMPDIR environment variable. We
+-      // do this via XPC so that it is done early enough in the process
+-      // creation so TMPDIR is set before any real Chromium code runs.
+-      scoped_temp_dir_ = std::make_unique<base::ScopedTempDir>();
+-      CHECK(scoped_temp_dir_->CreateUniqueTempDir());
+-
+-      NSURL* temp_dir_url = [[NSURL alloc]
+-          initFileURLWithPath:base::SysUTF8ToNSString(
+-                                  scoped_temp_dir_->GetPath().value())];
+-      NSData* bookmark_temp_dir = [temp_dir_url
+-                 bookmarkDataWithOptions:NSURLBookmarkCreationMinimalBookmark
+-          includingResourceValuesForKeys:nil
+-                           relativeToURL:nil
+-                                   error:&error];
+-      CHECK(error == nil) << base::SysNSStringToUTF8(
+-          [error localizedDescription]);
+-
+-      xpc_dictionary_set_data(message, "tmp_dir", bookmark_temp_dir.bytes,
+-                              bookmark_temp_dir.length);
+-
+-      if (is_gpu_process) {
+-        // This should match the bundle ID that we set for the GPU process which
+-        // for content_shell is in //content/shell/app/BUILD.gn and for chrome
+-        // is in //ios/chrome/app/chrome_app.gni. In both cases we append the
+-        // ".GPUProcessExtension" suffix to the main bundle ID.
+-        NSString* gpu_bundle_id = [[[NSBundle mainBundle] bundleIdentifier]
+-            stringByAppendingString:@".GPUProcessExtension"];
+-
+-        // Create a cache directory for the GPU extension process.
+-        base::FilePath gpu_cache_path =
+-            base::PathService::CheckedGet(base::DIR_CACHE)
+-                .AppendUTF8(base::SysNSStringToUTF8(gpu_bundle_id));
+-
+-        base::File::Error file_error = base::File::FILE_OK;
+-        CHECK(base::CreateDirectoryAndGetError(gpu_cache_path, &file_error))
+-            << base::File::ErrorToString(file_error);
+-
+-        NSURL* gpu_cache_url = [NSURL
+-            fileURLWithPath:base::SysUTF8ToNSString(gpu_cache_path.value())
+-                isDirectory:TRUE];
+-
+-        // Put the cache directory in a bookmark, similar to TMP_DIR.
+-        NSData* gpu_cache_bookmark = [gpu_cache_url
+-                   bookmarkDataWithOptions:NSURLBookmarkCreationMinimalBookmark
+-            includingResourceValuesForKeys:nil
+-                             relativeToURL:nil
+-                                     error:&error];
+-        CHECK(error == nil)
+-            << base::SysNSStringToUTF8([error localizedDescription]);
+-
+-        xpc_dictionary_set_data(message, "gpu_cache_dir",
+-                                gpu_cache_bookmark.bytes,
+-                                gpu_cache_bookmark.length);
+-
+-        // Per Apple, this needs to be propagated to the extension process to
+-        // setenv the same value there.
+-        const char* container_home_path = getenv("CFFIXED_USER_HOME");
+-        CHECK_NE(container_home_path, nullptr);
+-        xpc_dictionary_set_string(message, "browser_container_home",
+-                                  container_home_path);
+-      }
++    // Solen: both before the connection is activated, which reports at once if
++    // the process is gone already. Nobody else would say so.
++    process_storage_ = std::make_unique<ProcessStorage>(
++        static_cast<NSObject*>(helper), xpc_connection);
++    {
++      base::AutoLock guard(*g_process_table_lock_);
++      CHECK(!g_process_table_->contains(process_id));
++      g_process_table_->emplace(process_id, this);
++    }
+ 
+-      xpc_dictionary_set_mach_send(
+-          message, "port", rendezvous_server_->GetMachSendRight().get());
+-      xpc_connection_send_message(xpc_connection, message);
+-      launch_result_code = LAUNCH_RESULT_SUCCESS;
+-
+-      // Keep reference to process, xpc_connection and the grant for the process
+-      // life.
+-      process_storage_ = std::make_unique<ProcessStorage>(
+-          launch_result->process, xpc_connection, grant);
+-
+-      // Add the process to the global table.
+-      {
+-        base::AutoLock guard(*g_process_table_lock_);
+-        CHECK(!g_process_table_->contains(process_id));
+-        g_process_table_->emplace(process_id, this);
++    xpc_connection_set_event_handler(xpc_connection, ^(xpc_object_t event) {
++      if (event == XPC_ERROR_CONNECTION_INTERRUPTED ||
++          event == XPC_ERROR_CONNECTION_INVALID) {
++        OnChildProcessTerminatedOnAnyThread(process_id);
++        return;
+       }
+-
+-    } else {
+-      [grant invalidate];
+-      launch_result->Invalidate();
++    });
++    xpc_connection_resume(xpc_connection);
++    xpc_object_t message = xpc_dictionary_create(nil, nil, 0);
++    xpc_object_t args_array = xpc_array_create_empty();
++    for (const auto& arg : command_line()->argv()) {
++      xpc_object_t value = xpc_string_create(arg.c_str());
++      xpc_array_append_value(args_array, value);
+     }
++    xpc_dictionary_set_value(message, "args", args_array);
++    xpc_dictionary_set_fd(message, "stdout", STDOUT_FILENO);
++    xpc_dictionary_set_fd(message, "stderr", STDERR_FILENO);
++    // Solen: no folder for temporary files. The process has its own, and a
++    // folder here for every page would stay when iOS ends the app.
++    xpc_dictionary_set_mach_send(message, "port",
++                                 rendezvous_server_->GetMachSendRight().get());
++    xpc_connection_send_message(xpc_connection, message);
++    launch_result_code = LAUNCH_RESULT_SUCCESS;
+   }
+ 
+   ChildProcessLauncherHelper::Process process;
+@@ -430,8 +288,10 @@ ChildProcessTerminationInfo ChildProcessLauncherHelper::GetTerminationInfo(
+   ChildProcessTerminationInfo info;
+   if (!process_storage_) {
+     info.status = base::TERMINATION_STATUS_LAUNCH_FAILED;
+-  } else if (static_cast<ProcessStorage*>(process_storage_.get())
++  } else if (known_dead ||
++             static_cast<ProcessStorage*>(process_storage_.get())
+                  ->IsTerminated()) {
++    // Solen: `known_dead`, because Mojo may hear of the end before XPC does.
+     if (exit_code_.has_value()) {
+       if (exit_code_.value() == RESULT_CODE_NORMAL_EXIT) {
+         info.status = base::TERMINATION_STATUS_NORMAL_TERMINATION;
+diff --git a/content/browser/child_process_task_port_provider_mac.cc b/content/browser/child_process_task_port_provider_mac.cc
+index 05524f6..791c24e 100644
+--- a/content/browser/child_process_task_port_provider_mac.cc
++++ b/content/browser/child_process_task_port_provider_mac.cc
+@@ -50,8 +50,10 @@ mach_port_t ChildProcessTaskPortProvider::TaskForHandle(
+ 
+ ChildProcessTaskPortProvider::ChildProcessTaskPortProvider() {
+   if (!ShouldRequestTaskPorts()) {
++#if BUILDFLAG(IS_MAC)
+     LOG(WARNING) << "AppleMobileFileIntegrity is disabled. The browser will "
+                     "not collect child process task ports.";
++#endif
+     return;
+   }
+ 
+@@ -78,7 +80,9 @@ bool ChildProcessTaskPortProvider::ShouldRequestTaskPorts() const {
+   }();
+   return should_request_task_ports;
+ #else
+-  return true;
++  // Solen: they only serve measurements, and iOS may end a process that gives
++  // away its own.
++  return false;
+ #endif
+ }
+ 
+diff --git a/content/browser/service_host/utility_process_host.cc b/content/browser/service_host/utility_process_host.cc
+index 6f82410..8db20bf 100644
+--- a/content/browser/service_host/utility_process_host.cc
++++ b/content/browser/service_host/utility_process_host.cc
+@@ -332,7 +332,13 @@ bool UtilityProcessHost::StartProcess() {
+   process_->SetName(options_.name_);
+   process_->SetMetricsName(options_.metrics_name_);
+ 
+-  if (RenderProcessHost::run_renderer_in_process()) {
++  // Solen: on iOS processes are for pages. What is Chromium's own code runs in
++  // the app, as with a single process: iOS starts and ends processes as it likes.
++  bool in_this_process = RenderProcessHost::run_renderer_in_process();
++#if BUILDFLAG(IS_IOS)
++  in_this_process = true;
++#endif
++  if (in_this_process) {
+     CHECK(g_utility_main_thread_factory, base::NotFatalUntil::M159);
+     // See comment in RenderProcessHostImpl::Init() for the background on why we
+     // support single process mode this way.
+diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
+index 6d70bbc..d9a1df4 100644
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -1206,6 +1206,7 @@ mojom("content_browsertests_mojom") {
+     "common/memory_coordinator/memory_coordinator_test.mojom",
+     "common/power_monitor_test.mojom",
+     "common/render_frame_test_helper.mojom",
++    "common/solen_frames.mojom",
+     "common/solen_printer.mojom",
+   ]
+   public_deps = [
+@@ -1214,6 +1215,8 @@ mojom("content_browsertests_mojom") {
+     "//sandbox/policy/mojom",
+     "//third_party/blink/public/mojom/fingerprinting_protection",
+     "//third_party/blink/public/mojom/tokens",
++    "//gpu/ipc/common:interfaces",
++    "//ui/gfx/mojom",
+   ]
+ }
+ 
+diff --git a/content/shell/browser/shell_browser_main_parts.cc b/content/shell/browser/shell_browser_main_parts.cc
+index 20138b0..4b3eab9 100644
+--- a/content/shell/browser/shell_browser_main_parts.cc
++++ b/content/shell/browser/shell_browser_main_parts.cc
+@@ -182,8 +182,14 @@ void ShellBrowserMainParts::InitializeBrowserContexts() {
+ }
+ 
+ void ShellBrowserMainParts::InitializeMessageLoopContext() {
+-  Shell::CreateNewWindow(browser_context_.get(), GetStartupURL(), nullptr,
+-                         gfx::Size());
++  GURL url = GetStartupURL();
++#if BUILDFLAG(IS_IOS)
++  // Solen: an empty page would take the process that waits for the first tab.
++  if (url.IsAboutBlank()) {
++    url = GURL();
++  }
++#endif
++  Shell::CreateNewWindow(browser_context_.get(), url, nullptr, gfx::Size());
+ }
+ 
+ void ShellBrowserMainParts::ToolkitInitialized() {
+diff --git a/content/shell/browser/shell_content_browser_client.cc b/content/shell/browser/shell_content_browser_client.cc
+index e8d4f5a..9f1652e 100644
+--- a/content/shell/browser/shell_content_browser_client.cc
++++ b/content/shell/browser/shell_content_browser_client.cc
+@@ -86,6 +86,7 @@
+ #include "content/shell/common/shell_controller.test-mojom.h"
+ #include "content/shell/common/shell_paths.h"
+ #include "content/shell/common/shell_switches.h"
++#include "content/shell/common/solen_frames.mojom.h"
+ #include "content/shell/common/solen_printer.mojom.h"
+ #include "extensions/buildflags/buildflags.h"
+ #include "media/mojo/buildflags.h"
+@@ -516,6 +517,13 @@ void ShellContentBrowserClient::AppendExtraCommandLineSwitches(
+   command_line->CopySwitchesFrom(*base::CommandLine::ForCurrentProcess(),
+                                  kForwardSwitches);
+ 
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  // Solen: only the browser can ask the interface whether it serves them.
++  command_line->AppendSwitchASCII(
++      solen::kSolenExtensions,
++      solen::ExtensionsEnabled() ? "" : solen::kSolenExtensionsOff);
++#endif
++
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+           switches::kEnableCrashReporter)) {
+@@ -697,6 +705,11 @@ void ShellContentBrowserClient::ExposeInterfacesToRenderer(
+                                       render_process_host);
+   }
+ #endif
++#if BUILDFLAG(IS_IOS)
++  registry->AddInterface<mojom::SolenFrames>(
++      base::BindRepeating(&BindSolenFrames, render_process_host->GetID()),
++      GetUIThreadTaskRunner({}));
++#endif
+ }
+ 
+ void ShellContentBrowserClient::ExposeInterfacesToChild(
+@@ -888,7 +901,13 @@ base::DictValue ShellContentBrowserClient::GetNetLogConstants() {
+ 
+ base::FilePath
+ ShellContentBrowserClient::GetSandboxedStorageServiceDataDirectory() {
++#if BUILDFLAG(IS_IOS)
++  // Solen: services run in the app. For a process of its own this one would
++  // replace the way in which SQLite opens files, for all of the app.
++  return base::FilePath();
++#else
+   return browser_context()->GetPath();
++#endif
+ }
+ 
+ base::FilePath ShellContentBrowserClient::GetFirstPartySetsDirectory() {
+diff --git a/content/shell/browser/solen_overlay_window_ios.h b/content/shell/browser/solen_overlay_window_ios.h
+index d4e3d21..c814ce6 100644
+--- a/content/shell/browser/solen_overlay_window_ios.h
++++ b/content/shell/browser/solen_overlay_window_ios.h
+@@ -7,6 +7,10 @@
+ 
+ #include <memory>
+ 
++#include "content/public/common/child_process_id.h"
++#include "content/shell/common/solen_frames.mojom-forward.h"
++#include "mojo/public/cpp/bindings/pending_receiver.h"
++
+ namespace content {
+ 
+ class VideoOverlayWindow;
+@@ -16,6 +20,10 @@ class VideoPictureInPictureWindowController;
+ std::unique_ptr<VideoOverlayWindow> CreateSolenOverlayWindow(
+     VideoPictureInPictureWindowController* controller);
+ 
++// Takes the frames of pages that live in the process `process`.
++void BindSolenFrames(ChildProcessId process,
++                     mojo::PendingReceiver<mojom::SolenFrames> receiver);
++
+ }  // namespace content
+ 
+ #endif  // CONTENT_SHELL_BROWSER_SOLEN_OVERLAY_WINDOW_IOS_H_
+diff --git a/content/shell/browser/solen_overlay_window_ios.mm b/content/shell/browser/solen_overlay_window_ios.mm
+index befde2a..e67b43d 100644
+--- a/content/shell/browser/solen_overlay_window_ios.mm
++++ b/content/shell/browser/solen_overlay_window_ios.mm
+@@ -17,9 +17,14 @@
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/time/time.h"
+ #include "content/public/browser/overlay_window.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/video_picture_in_picture_window_controller.h"
+ #include "content/public/browser/web_contents.h"
++#include "content/shell/common/solen_frames.mojom.h"
++#include "gpu/command_buffer/common/mailbox.h"
+ #include "media/base/solen_frame_tap.h"
++#include "mojo/public/cpp/bindings/self_owned_receiver.h"
+ #include "services/media_session/public/cpp/media_position.h"
+ #include "ui/gfx/geometry/rect.h"
+ 
+@@ -318,6 +323,10 @@ namespace content {
+ 
+ namespace {
+ 
++class SolenOverlayWindow;
++// The window that shows frames now.
++SolenOverlayWindow* g_window = nullptr;
++
+ class SolenOverlayWindow : public VideoOverlayWindow {
+  public:
+   explicit SolenOverlayWindow(VideoPictureInPictureWindowController* controller)
+@@ -330,7 +339,11 @@ class SolenOverlayWindow : public VideoOverlayWindow {
+   }
+ 
+   ~SolenOverlayWindow() override {
+-    media::SolenFrameTap::SetSink({});
++    // Another window may have taken over.
++    if (g_window == this) {
++      g_window = nullptr;
++      media::SolenFrameTap::SetSink({});
++    }
+     [pip_ detach];
+   }
+ 
+@@ -341,6 +354,7 @@ class SolenOverlayWindow : public VideoOverlayWindow {
+   }
+   void ShowInactive() override {
+     shown_ = true;
++    g_window = this;
+     // The frames come from another thread. A block keeps a buffer alive only
+     // through an object, hence the bridge.
+     __weak SolenPictureInPicture* weak = pip_;
+@@ -356,10 +370,24 @@ class SolenOverlayWindow : public VideoOverlayWindow {
+   }
+   void Hide() override {
+     shown_ = false;
+-    media::SolenFrameTap::SetSink({});
++    // Another window may have taken over.
++    if (g_window == this) {
++      g_window = nullptr;
++      media::SolenFrameTap::SetSink({});
++    }
+     [pip_ hide];
+   }
+   bool IsVisible() const override { return shown_; }
++
++  // Whether a frame of the page in this window lives in `process`.
++  bool BelongsTo(ChildProcessId process) {
++    bool found = false;
++    controller_->GetWebContents()->ForEachRenderFrameHost(
++        [&](RenderFrameHost* frame) {
++          found |= frame->GetProcess()->GetID() == process;
++        });
++    return found;
++  }
+   gfx::Rect GetBounds() override {
+     return gfx::Rect(gfx::Size(pip_.renderSize));
+   }
+@@ -396,8 +424,34 @@ class SolenOverlayWindow : public VideoOverlayWindow {
+   bool shown_ = false;
+ };
+ 
++class SolenFrames : public mojom::SolenFrames {
++ public:
++  explicit SolenFrames(ChildProcessId process) : process_(process) {}
++
++  void Present(const gpu::Mailbox& mailbox,
++               std::optional<gfx::GpuMemoryBufferHandle> surface) override {
++    // Another page must not put its pictures into the window.
++    if (!mailbox.IsZero() && (!g_window || g_window->BelongsTo(process_))) {
++      media::SolenFrameTap::Receive(
++          mailbox, std::move(surface).value_or(gfx::GpuMemoryBufferHandle()));
++    }
++  }
++  void End() override {
++    media::SolenFrameTap::Receive(gpu::Mailbox(), gfx::GpuMemoryBufferHandle());
++  }
++
++ private:
++  const ChildProcessId process_;
++};
++
+ }  // namespace
+ 
++void BindSolenFrames(ChildProcessId process,
++                     mojo::PendingReceiver<mojom::SolenFrames> receiver) {
++  mojo::MakeSelfOwnedReceiver(std::make_unique<SolenFrames>(process),
++                              std::move(receiver));
++}
++
+ std::unique_ptr<VideoOverlayWindow> CreateSolenOverlayWindow(
+     VideoPictureInPictureWindowController* controller) {
+   return std::make_unique<SolenOverlayWindow>(controller);
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index 56e3688..0be874d 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -263,8 +263,42 @@ class TabObserver : public WebContentsObserver {
+   }
+   void PrimaryMainFrameRenderProcessGone(
+       base::TerminationStatus status) override {
+-    tab_.crashed = YES;
+-    [tab_ changed];
++    // iOS ends processes that nobody looks at when it needs their memory. As in
++    // Chrome such a page comes back by itself when it is shown again.
++    const bool visible =
++        web_contents()->GetVisibility() == Visibility::VISIBLE;
++    const bool in_background = UIApplication.sharedApplication
++                                   .applicationState ==
++                               UIApplicationStateBackground;
++    if (visible && !in_background && !returning_) {
++      tab_.crashed = YES;
++      [tab_ changed];
++      return;
++    }
++    web_contents()->GetController().SetNeedsReload();
++    if (visible && !in_background) {
++      returning_ = false;
++      GetUIThreadTaskRunner({})->PostTask(
++          FROM_HERE, base::BindOnce(&TabObserver::LoadIfNecessary,
++                                    weak_factory_.GetWeakPtr()));
++    }
++  }
++  // iOS shows the app again.
++  void AppReturns() {
++    if (web_contents()->GetVisibility() != Visibility::VISIBLE) {
++      return;
++    }
++    LoadIfNecessary();
++    // Until the page draws something, its process may have ended long ago.
++    returning_ = true;
++    web_contents()->GetPrimaryMainFrame()->InsertVisualStateCallback(
++        base::BindOnce(
++            [](base::WeakPtr<TabObserver> self, bool drawn) {
++              if (self && drawn) {
++                self->returning_ = false;
++              }
++            },
++            weak_factory_.GetWeakPtr()));
+   }
+   void MediaStartedPlaying(const MediaPlayerInfo& info,
+                            const MediaPlayerId& id) override {
+@@ -341,6 +375,9 @@ class TabObserver : public WebContentsObserver {
+   void OnAudioStateChanged(bool audible) override { [tab_ changed]; }
+ 
+  private:
++  void LoadIfNecessary() {
++    web_contents()->GetController().LoadIfNecessary();
++  }
+   void UpdatePlaying() {
+     tab_.playing = players_ > 0;
+     [tab_ changed];
+@@ -350,6 +387,8 @@ class TabObserver : public WebContentsObserver {
+   int players_ = 0;
+   // Counts the pages of this tab.
+   int documents_ = 0;
++  // See AppReturns().
++  bool returning_ = false;
+   bool in_store_ = false;
+   base::WeakPtrFactory<TabObserver> weak_factory_{this};
+ };
+@@ -1383,10 +1422,21 @@ void LoadPicture(RenderFrameHost* frame,
+     }
+     _observer =
+         std::make_unique<content::TabObserver>(shell->web_contents(), self);
++    [NSNotificationCenter.defaultCenter
++        addObserver:self
++           selector:@selector(appReturns)
++               name:UIApplicationWillEnterForegroundNotification
++             object:nil];
+   }
+   return self;
+ }
+ 
++- (void)appReturns {
++  if (_observer) {
++    _observer->AppReturns();
++  }
++}
++
+ - (void)shellClosed {
+   _observer.reset();
+   _shell = nullptr;
+diff --git a/content/shell/common/solen_frames.mojom b/content/shell/common/solen_frames.mojom
+new file mode 100644
+index 0000000..fb6bdb2
+--- /dev/null
++++ b/content/shell/common/solen_frames.mojom
+@@ -0,0 +1,19 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++module content.mojom;
++
++import "gpu/ipc/common/mailbox.mojom";
++import "ui/gfx/mojom/buffer_types.mojom";
++
++// In the browser, for a page that has a process of its own: the frames of the
++// video that is in picture in picture. See media/base/solen_frame_tap.h.
++interface SolenFrames {
++  // A frame of a hardware decoder is found by its `mailbox`; the decoder runs in
++  // the browser's process. One of a software decoder comes with its `surface`.
++  Present(gpu.mojom.Mailbox mailbox, gfx.mojom.GpuMemoryBufferHandle? surface);
++
++  // No frame is needed any more.
++  End();
++};
+diff --git a/content/shell/renderer/shell_content_renderer_client.cc b/content/shell/renderer/shell_content_renderer_client.cc
+index bc12014..c00238e 100644
+--- a/content/shell/renderer/shell_content_renderer_client.cc
++++ b/content/shell/renderer/shell_content_renderer_client.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "content/shell/renderer/shell_content_renderer_client.h"
+ 
++#include <optional>
+ #include <string>
+ 
+ #include "base/base_switches.h"
+@@ -34,12 +35,14 @@
+ #include "content/public/test/test_service.mojom.h"
+ #include "content/shell/common/power_monitor_test_impl.h"
+ #include "content/shell/common/shell_switches.h"
++#include "content/shell/common/solen_frames.mojom.h"
+ #include "content/shell/renderer/memory_coordinator/memory_coordinator_test_impl.h"
+ #include "content/shell/renderer/shell_render_frame_observer.h"
+ #include "content/shell/renderer/solen_printer.h"
+ #include "mojo/public/cpp/bindings/binder_map.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+ #include "mojo/public/cpp/bindings/receiver.h"
++#include "mojo/public/cpp/bindings/shared_remote.h"
+ #include "mojo/public/cpp/system/message_pipe.h"
+ #include "net/base/net_errors.h"
+ #include "net/http/structured_headers.h"
+@@ -54,6 +57,11 @@
+ #include "v8/include/v8-initialization.h"
+ #include "v8/include/v8.h"
+ 
++#if BUILDFLAG(IS_IOS)
++#include "gpu/command_buffer/common/mailbox.h"
++#include "media/base/solen_frame_tap.h"
++#endif
++
+ #if BUILDFLAG(ENABLE_MOJO_CDM)
+ #include "base/feature_list.h"
+ #include "media/base/media_switches.h"
+@@ -330,6 +338,28 @@ void ShellContentRendererClient::SetUpWebAssemblyTrapHandler() {
+ 
+ void ShellContentRendererClient::RenderThreadStarted() {
+   web_cache_impl_ = std::make_unique<web_cache::WebCacheImpl>();
++#if BUILDFLAG(IS_IOS)
++  if (!base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kSingleProcess)) {
++    // Solen: iOS's floating window belongs to the browser's process.
++    mojo::PendingRemote<mojom::SolenFrames> pending;
++    RenderThread::Get()->BindHostReceiver(
++        pending.InitWithNewPipeAndPassReceiver());
++    media::SolenFrameTap::SetForwarder(base::BindRepeating(
++        [](const mojo::SharedRemote<mojom::SolenFrames>& frames,
++           const gpu::Mailbox& mailbox, gfx::GpuMemoryBufferHandle surface) {
++          if (mailbox.IsZero()) {
++            frames->End();
++          } else {
++            frames->Present(mailbox, surface.is_null()
++                                         ? std::nullopt
++                                         : std::make_optional(
++                                               std::move(surface)));
++          }
++        },
++        mojo::SharedRemote<mojom::SolenFrames>(std::move(pending))));
++  }
++#endif
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+   if (solen::ExtensionsEnabled()) {
+     solen::ExtensionsRenderThreadStarted();
+diff --git a/media/base/solen_frame_tap.cc b/media/base/solen_frame_tap.cc
+index bd5e7af..f97856f 100644
+--- a/media/base/solen_frame_tap.cc
++++ b/media/base/solen_frame_tap.cc
+@@ -28,6 +28,7 @@ struct State {
+   std::map<gpu::Mailbox, Buffer> buffers GUARDED_BY(lock);
+   Buffer latest GUARDED_BY(lock);
+   SolenFrameTap::Sink sink GUARDED_BY(lock);
++  SolenFrameTap::Forwarder forwarder GUARDED_BY(lock);
+   // The two newest frames of a software decoder. Its pool writes into a
+   // surface again as soon as the frame is gone, maybe while iOS still shows it.
+   std::array<scoped_refptr<const VideoFrame>, 2> held GUARDED_BY(lock);
+@@ -38,16 +39,21 @@ State& GetState() {
+   return *state;
+ }
+ 
+-// Frames of software decoders (VP8, AV1...) lie in surfaces as well.
+-Buffer BufferOfSoftwareFrame(const VideoFrame& frame) {
++// Frames of software decoders (VP8, AV1...) lie in surfaces as well. Empty for
++// other frames.
++gfx::GpuMemoryBufferHandle SurfaceOfSoftwareFrame(const VideoFrame& frame) {
+   const gpu::ClientSharedImage& image = *frame.shared_image();
+   if (image.GetGpuMemoryBufferType() !=
+       gfx::GpuMemoryBufferType::IO_SURFACE_BUFFER) {
+-    return Buffer();
++    return gfx::GpuMemoryBufferHandle();
+   }
+-  gfx::GpuMemoryBufferHandle handle = image.CloneGpuMemoryBufferHandle();
++  return image.CloneGpuMemoryBufferHandle();
++}
++
++Buffer BufferOfSurface(const gfx::GpuMemoryBufferHandle& handle) {
+   CVPixelBufferRef buffer = nullptr;
+-  if (!handle.io_surface() ||
++  if (handle.type != gfx::GpuMemoryBufferType::IO_SURFACE_BUFFER ||
++      !handle.io_surface() ||
+       CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault,
+                                        handle.io_surface().get(), nullptr,
+                                        &buffer) != kCVReturnSuccess) {
+@@ -79,35 +85,80 @@ void SolenFrameTap::Present(const VideoFrame& frame) {
+     return;
+   }
+   State& state = GetState();
+-  Buffer buffer;
+-  Sink sink;
++  const gpu::Mailbox& mailbox = frame.shared_image()->mailbox();
++  Forwarder forwarder;
++  bool known;
+   {
+     base::AutoLock hold(state.lock);
+-    auto it = state.buffers.find(frame.shared_image()->mailbox());
+-    if (it != state.buffers.end()) {
+-      buffer = it->second;
+-    }
++    forwarder = state.forwarder;
++    known = state.buffers.contains(mailbox);
+   }
+-  scoped_refptr<const VideoFrame> old;
+-  const bool software = !buffer;
+-  if (software && !(buffer = BufferOfSoftwareFrame(frame))) {
+-    return;
++  gfx::GpuMemoryBufferHandle surface;
++  if (!known) {
++    surface = SurfaceOfSoftwareFrame(frame);
+   }
++  scoped_refptr<const VideoFrame> old;
+   {
+     base::AutoLock hold(state.lock);
+-    if (software && state.held[0].get() != &frame) {
++    if (!surface.is_null() && state.held[0].get() != &frame) {
+       old = std::move(state.held[1]);
+       state.held[1] = std::move(state.held[0]);
+       state.held[0] = base::WrapRefCounted(&frame);
+     }
+-    state.latest = buffer;
++  }
++  if (forwarder) {
++    forwarder.Run(mailbox, std::move(surface));
++  } else {
++    Receive(mailbox, surface);
++  }
++}
++
++// static
++void SolenFrameTap::Receive(const gpu::Mailbox& mailbox,
++                            const gfx::GpuMemoryBufferHandle& surface) {
++  State& state = GetState();
++  Buffer buffer = BufferOfSurface(surface);
++  Sink sink;
++  {
++    base::AutoLock hold(state.lock);
++    if (auto it = state.buffers.find(mailbox); it != state.buffers.end()) {
++      buffer = it->second;
++    }
++    if (buffer || (mailbox.IsZero() && !state.sink)) {
++      state.latest = buffer;
++    }
+     sink = state.sink;
+   }
+-  if (sink) {
++  if (buffer && sink) {
+     sink.Run(buffer.get());
+   }
+ }
+ 
++// static
++void SolenFrameTap::End() {
++  State& state = GetState();
++  Forwarder forwarder;
++  std::array<scoped_refptr<const VideoFrame>, 2> held;
++  {
++    base::AutoLock hold(state.lock);
++    forwarder = state.forwarder;
++    if (forwarder) {
++      held.swap(state.held);
++    }
++  }
++  // With a single process SetSink() knows better when iOS is done.
++  if (forwarder) {
++    forwarder.Run(gpu::Mailbox(), gfx::GpuMemoryBufferHandle());
++  }
++}
++
++// static
++void SolenFrameTap::SetForwarder(Forwarder forwarder) {
++  State& state = GetState();
++  base::AutoLock hold(state.lock);
++  state.forwarder = std::move(forwarder);
++}
++
+ // static
+ void SolenFrameTap::SetSink(Sink sink) {
+   State& state = GetState();
+diff --git a/media/base/solen_frame_tap.h b/media/base/solen_frame_tap.h
+index 692cff6..d5a6d10 100644
+--- a/media/base/solen_frame_tap.h
++++ b/media/base/solen_frame_tap.h
+@@ -9,6 +9,7 @@
+ 
+ #include "base/functional/callback.h"
+ #include "media/base/media_export.h"
++#include "ui/gfx/gpu_memory_buffer_handle.h"
+ 
+ namespace gpu {
+ struct Mailbox;
+@@ -20,12 +21,15 @@ class VideoFrame;
+ 
+ // Hands the frames of the video that is in picture in picture to iOS's own
+ // floating window as the decoder's pixel buffers. No graphics work is involved,
+-// because iOS refuses that while the app is in the background. Relies on the
+-// decoder, the page and the browser living in one process. All functions can be
+-// called on any thread.
++// because iOS refuses that while the app is in the background. The decoder and
++// the browser live in one process. A page that has another one hands its frames
++// over with SetForwarder(). All functions can be called on any thread.
+ class MEDIA_EXPORT SolenFrameTap {
+  public:
+   using Sink = base::RepeatingCallback<void(CVPixelBufferRef)>;
++  // A zero mailbox says that no frame is needed any more.
++  using Forwarder = base::RepeatingCallback<void(const gpu::Mailbox&,
++                                                 gfx::GpuMemoryBufferHandle)>;
+ 
+   // Called by the decoder's frame converter for the lifetime of a frame.
+   static void Remember(const gpu::Mailbox& mailbox, CVPixelBufferRef buffer);
+@@ -34,6 +38,16 @@ class MEDIA_EXPORT SolenFrameTap {
+   // `frame` of the video in picture in picture is on screen now.
+   static void Present(const VideoFrame& frame);
+ 
++  // Picture in picture is over for the page.
++  static void End();
++
++  // In the process of a page: what gets its frames, called by Present().
++  static void SetForwarder(Forwarder forwarder);
++
++  // In the browser's process: what the forwarder of a page was called with.
++  static void Receive(const gpu::Mailbox& mailbox,
++                      const gfx::GpuMemoryBufferHandle& surface);
++
+   // A null `sink` ends the delivery. A new one gets the latest frame at once.
+   static void SetSink(Sink sink);
+ };
+diff --git a/services/proxy_resolver/proxy_resolver_v8.cc b/services/proxy_resolver/proxy_resolver_v8.cc
+index a8a7c51..0df14bf 100644
+--- a/services/proxy_resolver/proxy_resolver_v8.cc
++++ b/services/proxy_resolver/proxy_resolver_v8.cc
+@@ -414,9 +414,9 @@ class SharedIsolateFactory {
+     if (!holder_) {
+       // Do one-time initialization for V8.
+ #if BUILDFLAG(IS_IOS)
+-      // Solen: there is one process, in which Blink has set V8 up already. Its
+-      // flags and its allocator must stay as they are.
+-      has_initialized_v8_ = true;
++      // Solen: with a single process Blink has set V8 up already. Its flags and
++      // its allocator must stay as they are.
++      has_initialized_v8_ = gin::IsolateHolder::Initialized();
+ #endif
+       if (!has_initialized_v8_) {
+ #if defined(V8_USE_EXTERNAL_STARTUP_DATA)
+diff --git a/solen/extensions/solen_settings.cc b/solen/extensions/solen_settings.cc
+index 96f4602..2d80226 100644
+--- a/solen/extensions/solen_settings.cc
++++ b/solen/extensions/solen_settings.cc
+@@ -31,6 +31,7 @@
+ #include "content/public/browser/permission_descriptor_util.h"
+ #include "content/public/browser/permission_result.h"
+ #include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/storage_partition.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_observer.h"
+@@ -732,6 +733,10 @@ void SolenSettings::CreateResolver(
+     mojo::PendingRemote<
+         proxy_resolver::mojom::ProxyResolverFactoryRequestClient> client) {
+   if (!proxy_scripts_) {
++    if (!content::RenderProcessHost::run_renderer_in_process()) {
++      // Nothing else runs scripts in this process.
++      ScriptsCanRun().Signal();
++    }
+     // Calls wait in the pipe until V8 has started.
+     scripts_can_run_.StartWatching(
+         &ScriptsCanRun(),
+diff --git a/third_party/blink/renderer/platform/media/video_frame_compositor.cc b/third_party/blink/renderer/platform/media/video_frame_compositor.cc
+index f25ad24..cf41b6c 100644
+--- a/third_party/blink/renderer/platform/media/video_frame_compositor.cc
++++ b/third_party/blink/renderer/platform/media/video_frame_compositor.cc
+@@ -90,6 +90,11 @@ VideoFrameCompositor::~VideoFrameCompositor() {
+   DCHECK(!rendering_);
+   if (client_)
+     client_->StopUsingProvider();
++#if BUILDFLAG(IS_IOS)
++  if (in_picture_in_picture_) {
++    media::SolenFrameTap::End();
++  }
++#endif
+ }
+ 
+ void VideoFrameCompositor::EnableSubmission(
+@@ -426,6 +431,9 @@ void VideoFrameCompositor::SetForceSubmit(bool force_submit) {
+ #if BUILDFLAG(IS_IOS)
+   // No screen updates arrive while the app is in the background; the usual
+   // fallback of 4 frames a second is too slow for the floating window.
++  if (in_picture_in_picture_ && !force_submit) {
++    media::SolenFrameTap::End();
++  }
+   in_picture_in_picture_ = force_submit;
+   const bool was_running = background_rendering_timer_.IsRunning();
+   background_rendering_timer_.Start(

@@ -1,0 +1,256 @@
+diff --git a/content/shell/browser/shell_permission_manager.cc b/content/shell/browser/shell_permission_manager.cc
+index 2bfe0e025c..48082b9407 100644
+--- a/content/shell/browser/shell_permission_manager.cc
++++ b/content/shell/browser/shell_permission_manager.cc
+@@ -17,6 +17,8 @@
+ #include "content/shell/common/shell_switches.h"
+ #if BUILDFLAG(IS_IOS)
+ #include "content/shell/browser/solen_tabs_ios.h"
++#include "solen/extensions/extensions_switch.h"
++#include "solen/extensions/solen_extensions.h"
+ #endif
+ #include "media/base/media_switches.h"
+ #include "third_party/blink/public/common/features.h"
+@@ -113,6 +115,16 @@ bool IsPrivate(RenderFrameHost* frame) {
+       .has_value();
+ }
+ 
++#if BUILDFLAG(IS_IOS)
++// Solen: a website answers for the frames in it, except when a website in it
++// asks for its own cookies.
++GURL OriginToAsk(PermissionType type, RenderFrameHost* frame) {
++  return permissions::PermissionUtil::GetLastCommittedOriginAsURL(
++      type == PermissionType::STORAGE_ACCESS_GRANT ? frame
++                                                   : frame->GetMainFrame());
++}
++#endif
++
+ }  // namespace
+ 
+ ShellPermissionManager::ShellPermissionManager() = default;
+@@ -138,12 +150,11 @@ void ShellPermissionManager::RequestPermissionsFromCurrentDocument(
+   }
+ #if BUILDFLAG(IS_IOS)
+   // Solen: ask for the first undecided permission, then look again.
+-  const GURL origin = permissions::PermissionUtil::GetLastCommittedOriginAsURL(
+-      render_frame_host->GetMainFrame());
+   const bool is_private = IsPrivate(render_frame_host);
+   for (const auto& permission : request_description.permissions) {
+     const PermissionType type =
+         blink::PermissionDescriptorToPermissionType(permission);
++    const GURL origin = OriginToAsk(type, render_frame_host);
+     if (SolenPermissionStatus(type, origin, is_private) ==
+         blink::mojom::PermissionStatus::ASK) {
+       auto ask_rest = base::BindOnce(
+@@ -191,6 +202,17 @@ void ShellPermissionManager::RequestPermissionsFromCurrentDocument(
+                               : blink::mojom::PermissionStatus::DENIED);
+     }
+   }
++#if BUILDFLAG(IS_IOS)
++  // Solen: the cookies have to be free before the website hears of it.
++  if (!result.empty() &&
++      permission_type == PermissionType::STORAGE_ACCESS_GRANT &&
++      result.back().status == blink::mojom::PermissionStatus::GRANTED &&
++      solen::ExtensionsEnabled() && solen::BlocksThirdPartyCookies()) {
++    solen::GrantStorageAccess(render_frame_host,
++                              base::BindOnce(std::move(callback), result));
++    return;
++  }
++#endif
+   std::move(callback).Run(result);
+ }
+ 
+@@ -199,10 +221,7 @@ bool ShellPermissionManager::IsGranted(PermissionType type,
+ #if BUILDFLAG(IS_IOS)
+   if (std::optional<blink::mojom::PermissionStatus> status =
+           SolenPermissionStatus(
+-              type,
+-              permissions::PermissionUtil::GetLastCommittedOriginAsURL(
+-                  frame->GetMainFrame()),
+-              IsPrivate(frame))) {
++              type, OriginToAsk(type, frame), IsPrivate(frame))) {
+     return *status == blink::mojom::PermissionStatus::GRANTED;
+   }
+ #endif
+@@ -238,8 +257,11 @@ blink::mojom::PermissionStatus ShellPermissionManager::StatusFor(
+ #if BUILDFLAG(IS_IOS)
+   if (std::optional<blink::mojom::PermissionStatus> status =
+           SolenPermissionStatus(permission_type,
+-                                embedding_origin.is_valid() ? embedding_origin
+-                                                            : requesting_origin,
++                                embedding_origin.is_valid() &&
++                                        permission_type !=
++                                            PermissionType::STORAGE_ACCESS_GRANT
++                                    ? embedding_origin
++                                    : requesting_origin,
+                                 is_private)) {
+     return *status;
+   }
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index 392f2ed88f..8f3f0fffc7 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -733,6 +733,12 @@ std::optional<blink::mojom::PermissionStatus> SolenPermissionStatus(
+   if (!name || !HasSolenUI()) {
+     return std::nullopt;
+   }
++  // As in Chrome, which does not ask for cookies that the website gets anyway:
++  // see StorageAccessGrantPermissionContext.
++  if (type == blink::PermissionType::STORAGE_ACCESS_GRANT &&
++      !(solen::ExtensionsEnabled() && solen::BlocksThirdPartyCookies())) {
++    return blink::mojom::PermissionStatus::GRANTED;
++  }
+   // Private mode has no notifications, whatever an extension says.
+   if (solen::ExtensionsEnabled() &&
+       !(is_private && type == blink::PermissionType::NOTIFICATIONS)) {
+diff --git a/solen/extensions/solen_extensions.cc b/solen/extensions/solen_extensions.cc
+index 5be1d5165b..d9b8ad7c8d 100644
+--- a/solen/extensions/solen_extensions.cc
++++ b/solen/extensions/solen_extensions.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <memory>
+ #include <optional>
++#include <set>
+ #include <string>
+ #include <string_view>
+ #include <utility>
+@@ -25,11 +26,15 @@
+ #include "base/memory/weak_ptr.h"
+ #include "base/one_shot_event.h"
+ #include "base/scoped_observation.h"
++#include "base/supports_user_data.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/values.h"
+ #include "build/build_config.h"
+ #include "components/content_settings/core/common/content_settings.h"
++#include "components/content_settings/core/common/content_settings_enums.mojom.h"
++#include "components/content_settings/core/common/content_settings_pattern.h"
+ #include "components/content_settings/core/common/content_settings_types.h"
++#include "components/content_settings/core/common/content_settings_utils.h"
+ #include "components/keyed_service/content/browser_context_dependency_manager.h"
+ #include "components/language/core/browser/pref_names.h"
+ #include "components/pref_registry/pref_registry_syncable.h"
+@@ -50,6 +55,7 @@
+ #include "content/public/browser/security_principal.h"
+ #include "content/public/browser/service_worker_version_base_info.h"
+ #include "content/public/browser/site_instance.h"
++#include "content/public/browser/storage_partition.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_observer.h"
+ #include "content/public/browser/web_contents_user_data.h"
+@@ -93,6 +99,7 @@
+ #include "extensions/common/mojom/web_request_host.mojom.h"
+ #include "extensions/common/permissions/permissions_data.h"
+ #include "extensions/common/permissions/permissions_info.h"
++#include "mojo/public/cpp/bindings/callback_helpers.h"
+ #include "net/base/auth.h"
+ #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
+ #include "net/http/http_response_headers.h"
+@@ -733,6 +740,53 @@ std::optional<bool> ContentSettingFor(blink::PermissionType type,
+   }
+ }
+ 
++bool BlocksThirdPartyCookies() {
++  const base::Value* allowed =
++      SolenSettings::Get().Find("thirdPartyCookiesAllowed");
++  return allowed && !allowed->GetIfBool().value_or(true);
++}
++
++namespace {
++
++// Which websites the user allowed inside which others. Private tabs never ask,
++// see DocumentStorageAccess.
++struct StorageAccessGrants : public base::SupportsUserData::Data {
++  std::set<std::pair<GURL, GURL>> pairs;
++};
++
++}  // namespace
++
++void GrantStorageAccess(content::RenderFrameHost* frame,
++                        base::OnceClosure done) {
++  static const char kKey[] = "solen storage access";
++  content::BrowserContext* context = frame->GetBrowserContext();
++  auto* grants = static_cast<StorageAccessGrants*>(context->GetUserData(kKey));
++  if (!grants) {
++    auto created = std::make_unique<StorageAccessGrants>();
++    grants = created.get();
++    context->SetUserData(kKey, std::move(created));
++  }
++  grants->pairs.emplace(
++      frame->GetLastCommittedOrigin().GetURL(),
++      frame->GetMainFrame()->GetLastCommittedOrigin().GetURL());
++  // See StorageAccessGrantPermissionContext::NotifyPermissionSetInternal: the
++  // network service has to know before the website hears of it.
++  ContentSettingsForOneType settings;
++  for (const auto& [website, outer] : grants->pairs) {
++    settings.emplace_back(
++        ContentSettingsPattern::FromURLToSchemefulSitePattern(website),
++        ContentSettingsPattern::FromURLToSchemefulSitePattern(outer),
++        content_settings::ContentSettingToValue(CONTENT_SETTING_ALLOW),
++        content_settings::mojom::ProviderType::kCustomExtensionProvider,
++        /*incognito=*/false);
++  }
++  frame->GetStoragePartition()
++      ->GetCookieManagerForBrowserProcess()
++      ->SetContentSettings(
++          ContentSettingsType::STORAGE_ACCESS, std::move(settings),
++          mojo::WrapCallbackWithDefaultInvokeIfNotRun(std::move(done)));
++}
++
+ void WebContentsCreated(content::WebContents* web_contents) {
+   SolenSettings::Get().WebContentsCreated(web_contents);
+   if (IsExtensionContext(web_contents->GetBrowserContext())) {
+diff --git a/solen/extensions/solen_extensions.h b/solen/extensions/solen_extensions.h
+index 8e0a6af49d..6cddaaa80b 100644
+--- a/solen/extensions/solen_extensions.h
++++ b/solen/extensions/solen_extensions.h
+@@ -147,6 +147,12 @@ void OverrideWebPreferences(blink::web_pref::WebPreferences& prefs);
+ // Whether an extension allows or forbids this to a website, or nothing.
+ std::optional<bool> ContentSettingFor(blink::PermissionType type,
+                                       const GURL& origin);
++// Whether an extension keeps websites inside others from their cookies.
++bool BlocksThirdPartyCookies();
++// Lets the website in `frame` have its cookies there although an extension
++// keeps them from it, then calls `done`.
++void GrantStorageAccess(content::RenderFrameHost* frame,
++                        base::OnceClosure done);
+ void SiteInstanceGotProcessAndSite(content::SiteInstance* site_instance);
+ void ExposeInterfacesToRenderer(
+     blink::AssociatedInterfaceRegistry* associated_registry,
+diff --git a/third_party/blink/renderer/modules/storage_access/document_storage_access.cc b/third_party/blink/renderer/modules/storage_access/document_storage_access.cc
+index 5cc0c76c1e..28068a92ac 100644
+--- a/third_party/blink/renderer/modules/storage_access/document_storage_access.cc
++++ b/third_party/blink/renderer/modules/storage_access/document_storage_access.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/renderer/modules/storage_access/document_storage_access.h"
+ 
++#include <type_traits>
++
+ #include "net/storage_access_api/status.h"
+ #include "third_party/blink/public/mojom/permissions/permission.mojom-blink.h"
+ #include "third_party/blink/public/mojom/permissions/permission_status.mojom-blink.h"
+@@ -290,6 +292,22 @@ ScriptPromise<T> DocumentStorageAccess::RequestStorageAccessImpl(
+                       WebFeature::kFedCmWithStorageAccessAPI);
+   }
+ 
++  // Solen: the storage key of a private tab has a nonce. Its frames have the
++  // cookies of the private session anyway, so there is nothing to ask for. A
++  // handle would lead to the storage of the other tabs.
++  if (GetSupplementable()
++          ->dom_window_->GetStorageKey()
++          .ForbidsUnpartitionedStorageAccess()) {
++    if constexpr (std::is_same_v<T, IDLUndefined>) {
++      std::move(on_resolve).Run(resolver);
++    } else {
++      resolver->Reject(V8ThrowDOMException::CreateOrEmpty(
++          script_state->GetIsolate(), DOMExceptionCode::kNotAllowedError,
++          "requestStorageAccess not allowed"));
++    }
++    return promise;
++  }
++
+   // All reasons why the storage key might forbid unpartitioned storage access
+   // should have been covered above. If this check fails, a feature must have
+   // been added without adding a new check above.

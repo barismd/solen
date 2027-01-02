@@ -1,0 +1,650 @@
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+index 98379e1103..97ddb76188 100644
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -2851,6 +2851,8 @@ source_set("browser") {
+         "renderer_host/ios_extended_text_input_traits.mm",
+         "renderer_host/render_widget_host_view_ios_uiview.h",
+         "renderer_host/render_widget_host_view_ios_uiview.mm",
++        "renderer_host/solen_selection_handles_ios.h",
++        "renderer_host/solen_selection_handles_ios.mm",
+       ]
+       frameworks += [ "BrowserEngineKit.framework" ]
+     } else {
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios.mm b/content/browser/renderer_host/render_widget_host_view_ios.mm
+index 7b512b0be4..51e919b14e 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios.mm
+@@ -904,42 +904,15 @@ void RenderWidgetHostViewIOS::OnTextSelectionChanged(
+       text_input_manager->GetTextSelection(updated_view);
+   if (selection && selection->selected_text().length()) {
+     [[ui_view_->view_ textInteraction] refreshKeyboardUI];
+-    [[ui_view_->view_ textInteraction] textSelectionDisplayInteraction]
+-        .activated = YES;
+-
+-    // This seems like a bug. BETextInput always sets the
+-    // textSelectionDisplayInteraction lolipop dot size to 16.5,16.5, expecting
+-    // the entire web content to be transformed down for some reason. Instead,
+-    // scale it down here with a very naive implementation.
+-    UITextSelectionDisplayInteraction* textSelectionDisplayInteraction =
+-        [ui_view_->view_ textInteraction].textSelectionDisplayInteraction;
+-    NSArray<UIView<UITextSelectionHandleView>*>* handleViews =
+-        textSelectionDisplayInteraction.handleViews;
+-
+-    CGFloat shrink = handleViews[0].subviews[0].frame.size.height / 20;
+-    shrink = std::max(std::min(shrink, 1.0), 0.65);
+-    handleViews[0].subviews[1].layer.transform =
+-        CATransform3DMakeScale(shrink, shrink, 1);
+-
+-    shrink = handleViews[1].subviews[0].frame.size.height / 20;
+-    shrink = std::max(std::min(shrink, 1.0), 0.65);
+-    handleViews[1].subviews[1].layer.transform =
+-        CATransform3DMakeScale(shrink, shrink, 1);
+-  } else {
+-    [[ui_view_->view_ textInteraction] textSelectionDisplayInteraction]
+-        .activated = NO;
+   }
++  // Solen: the handles are drawn by SolenSelectionHandles, which gets their
++  // places with each frame.
+ #endif
+ }
+ 
+ void RenderWidgetHostViewIOS::OnSelectionBoundsChanged(
+     TextInputManager* text_input_manager,
+-    RenderWidgetHostViewBase* updated_view) {
+-#if !BUILDFLAG(IS_IOS_TVOS)
+-  [[ui_view_->view_ textInteraction]
+-          .textSelectionDisplayInteraction setNeedsSelectionUpdate];
+-#endif
+-}
++    RenderWidgetHostViewBase* updated_view) {}
+ 
+ ui::Compositor* RenderWidgetHostViewIOS::GetCompositor() {
+   return browser_compositor_->GetCompositor();
+@@ -1053,6 +1026,20 @@ void RenderWidgetHostViewIOS::OnRenderFrameMetadataChangedBeforeActivation(
+   if (metadata.root_scroll_offset) {
+     ApplyRootScrollOffsetChanged(*metadata.root_scroll_offset, /*force=*/false);
+   }
++#if !BUILDFLAG(IS_IOS_TVOS)
++  // Solen: a caret has no handle, and neither has text that is selected with
++  // the mouse or by the page.
++  auto edge = [](const gfx::SelectionBound& bound) {
++    return (bound.type() == gfx::SelectionBound::LEFT ||
++            bound.type() == gfx::SelectionBound::RIGHT) &&
++                   bound.visible()
++               ? CGRectMake(bound.edge_end().x(), bound.edge_start().y(), 0,
++                            bound.edge_end().y() - bound.edge_start().y())
++               : CGRectNull;
++  };
++  [[ui_view_->view_ selectionHandles] showStart:edge(metadata.selection.start)
++                                            end:edge(metadata.selection.end)];
++#endif
+   // Solen: the bar of the browser is above the page or below it.
+   if (host()->delegate()) {
+     const cc::BrowserControlsMetadata& bars = metadata.browser_controls_metadata;
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios_uiview.h b/content/browser/renderer_host/render_widget_host_view_ios_uiview.h
+index e0c2505710..9bc7a513e8 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios_uiview.h
++++ b/content/browser/renderer_host/render_widget_host_view_ios_uiview.h
+@@ -9,11 +9,13 @@
+ #import <UIKit/UIKit.h>
+ 
+ @class IOSExtendedTextInputTraits;
++@class SolenSelectionHandles;
+ @class SolenUndoManager;
+ 
+ #include "base/memory/weak_ptr.h"
+ #include "content/browser/renderer_host/render_widget_host_impl.h"
+ #include "content/browser/renderer_host/render_widget_host_view_ios.h"
++#import "content/browser/renderer_host/solen_selection_handles_ios.h"
+ #include "third_party/blink/public/mojom/input/input_handler.mojom-forward.h"
+ #include "ui/accelerated_widget_mac/ca_layer_frame_sink_provider.h"
+ #include "ui/gfx/geometry/vector2d_f.h"
+@@ -21,7 +23,7 @@
+ inline constexpr CGFloat kInputAccessoryToolbarBottomMargin = 8;
+ 
+ @interface RenderWidgetUIView
+-    : CALayerFrameSinkProvider <BETextInput, UITextInput> {
++    : CALayerFrameSinkProvider <BETextInput, UITextInput, SolenSelectionPage> {
+   base::WeakPtr<content::RenderWidgetHostViewIOS> _view;
+   IOSExtendedTextInputTraits* _extendedTextInputTraits;
+   id<BETextInputDelegate> be_text_input_delegate_;
+@@ -40,6 +42,7 @@ inline constexpr CGFloat kInputAccessoryToolbarBottomMargin = 8;
+   NSMutableSet<UITouch*>* _touches;
+   CGFloat _keyboardHeight;
+   SolenUndoManager* _undoManager;
++  SolenSelectionHandles* _selectionHandles;
+ }
+ 
+ - (instancetype)initWithWidget:
+@@ -51,6 +54,7 @@ inline constexpr CGFloat kInputAccessoryToolbarBottomMargin = 8;
+ - (CGFloat)keyboardHeight;
+ 
+ - (BETextInteraction*)textInteraction;
++- (SolenSelectionHandles*)selectionHandles;
+ - (void)updateView:(UIScrollView*)view;
+ - (void)removeView;
+ - (void)undo:(id)sender;
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm b/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
+index 6be52371ad..b72aa89d96 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
+@@ -16,6 +16,7 @@
+ #include "ui/base/device_form_factor.h"
+ #include "ui/base/ime/text_input_flags.h"
+ #include "ui/base/l10n/l10n_util_mac.h"
++#include "ui/base/mojom/menu_source_type.mojom.h"
+ 
+ static void* kObservingContext = &kObservingContext;
+ 
+@@ -170,6 +171,7 @@ constexpr uint32_t kCanRedoFlag = 1 << 21;
+     _undoManager.view = self;
+     text_interaction_ = [[BETextInteraction alloc] init];
+     [self addInteraction:text_interaction_];
++    _selectionHandles = [[SolenSelectionHandles alloc] initWithPage:self];
+     self.multipleTouchEnabled = YES;
+     _touches = [[NSMutableSet alloc] init];
+     self.autoresizingMask =
+@@ -478,6 +480,39 @@ constexpr uint32_t kCanRedoFlag = 1 << 21;
+   return text_interaction_;
+ }
+ 
++- (SolenSelectionHandles*)selectionHandles {
++  return _selectionHandles;
++}
++
++// Solen: a touch on a handle is not one for the page.
++- (UIView*)hitTest:(CGPoint)point withEvent:(UIEvent*)event {
++  UIView* handle = [_selectionHandles handleAt:point];
++  return handle ? handle : [super hitTest:point withEvent:event];
++}
++
++- (void)selectionBeginsAt:(CGPoint)fixed movingAt:(CGPoint)moving {
++  if (_view && _view->host()->delegate()) {
++    _view->host()->delegate()->SelectRange(
++        gfx::ToRoundedPoint(gfx::PointF(fixed)),
++        gfx::ToRoundedPoint(gfx::PointF(moving)));
++  }
++}
++
++- (void)selectionMovesTo:(CGPoint)point {
++  if (_view && _view->host()->delegate()) {
++    _view->host()->delegate()->MoveRangeSelectionExtent(
++        gfx::ToRoundedPoint(gfx::PointF(point)));
++  }
++}
++
++- (void)selectionMenuAt:(CGPoint)point {
++  if (_view) {
++    _view->host()->ShowContextMenuAtPoint(
++        gfx::ToRoundedPoint(gfx::PointF(point)),
++        ui::mojom::MenuSourceType::kTouchHandle);
++  }
++}
++
+ - (void)updateView:(UIScrollView*)view {
+   [view addSubview:self];
+   view.scrollEnabled = NO;
+diff --git a/content/browser/renderer_host/solen_selection_handles_ios.h b/content/browser/renderer_host/solen_selection_handles_ios.h
+new file mode 100644
+index 0000000000..122ae8a859
+--- /dev/null
++++ b/content/browser/renderer_host/solen_selection_handles_ios.h
+@@ -0,0 +1,31 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CONTENT_BROWSER_RENDERER_HOST_SOLEN_SELECTION_HANDLES_IOS_H_
++#define CONTENT_BROWSER_RENDERER_HOST_SOLEN_SELECTION_HANDLES_IOS_H_
++
++#import <UIKit/UIKit.h>
++
++@protocol SolenSelectionPage <NSObject>
++// The end that is not dragged stays where it is.
++- (void)selectionBeginsAt:(CGPoint)fixed movingAt:(CGPoint)moving;
++- (void)selectionMovesTo:(CGPoint)point;
++- (void)selectionMenuAt:(CGPoint)point;
++- (void)autoscrollToPoint:(CGPoint)point;
++- (void)cancelAutoscroll;
++@end
++
++// The two handles of selected text. BrowserEngineKit has its own, but draws
++// them only in apps with Apple's permission for engines.
++@interface SolenSelectionHandles : NSObject
++
++- (instancetype)initWithPage:(UIView<SolenSelectionPage>*)page;
++// The edges of the selection in the page; CGRectNull hides a handle.
++- (void)showStart:(CGRect)start end:(CGRect)end;
++// The handle that a touch here is meant for.
++- (UIView*)handleAt:(CGPoint)point;
++
++@end
++
++#endif  // CONTENT_BROWSER_RENDERER_HOST_SOLEN_SELECTION_HANDLES_IOS_H_
+diff --git a/content/browser/renderer_host/solen_selection_handles_ios.mm b/content/browser/renderer_host/solen_selection_handles_ios.mm
+new file mode 100644
+index 0000000000..7d41f228f3
+--- /dev/null
++++ b/content/browser/renderer_host/solen_selection_handles_ios.mm
+@@ -0,0 +1,193 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#import "content/browser/renderer_host/solen_selection_handles_ios.h"
++
++#include <cmath>
++
++namespace {
++
++constexpr CGFloat kBar = 2;
++constexpr CGFloat kDot = 12;
++// How far beside a handle a finger may be.
++constexpr CGFloat kReach = 16;
++
++}  // namespace
++
++// A line as high as the text, with a dot above it or below it.
++@interface SolenSelectionHandle : UIView
++@property(nonatomic) CGRect edge;
++@end
++
++@implementation SolenSelectionHandle {
++  BOOL _isStart;
++  UIView* _bar;
++  UIView* _dot;
++}
++
++- (instancetype)initAtStart:(BOOL)isStart {
++  self = [super initWithFrame:CGRectZero];
++  if (self) {
++    _isStart = isStart;
++    _edge = CGRectNull;
++    _bar = [[UIView alloc] init];
++    _dot = [[UIView alloc] init];
++    _dot.layer.cornerRadius = kDot / 2;
++    for (UIView* part in @[ _bar, _dot ]) {
++      part.userInteractionEnabled = NO;
++      [self addSubview:part];
++    }
++    [self tintColorDidChange];
++    self.hidden = YES;
++    // The page draws in layers of its own.
++    self.layer.zPosition = 1;
++  }
++  return self;
++}
++
++- (void)tintColorDidChange {
++  [super tintColorDidChange];
++  _bar.backgroundColor = self.tintColor;
++  _dot.backgroundColor = self.tintColor;
++}
++
++- (void)setEdge:(CGRect)edge {
++  _edge = edge;
++  self.hidden = CGRectIsNull(edge);
++  if (self.hidden) {
++    return;
++  }
++  self.frame = CGRectMake(CGRectGetMidX(edge) - kDot / 2,
++                          CGRectGetMinY(edge) - (_isStart ? kDot : 0), kDot,
++                          CGRectGetHeight(edge) + kDot);
++  CGFloat dotY = _isStart ? 0 : CGRectGetHeight(edge);
++  _dot.frame = CGRectMake(0, dotY, kDot, kDot);
++  _bar.frame = CGRectMake((kDot - kBar) / 2, _isStart ? kDot / 2 : 0, kBar,
++                          CGRectGetHeight(edge) + kDot / 2);
++}
++
++@end
++
++@implementation SolenSelectionHandles {
++  __weak UIView<SolenSelectionPage>* _page;
++  SolenSelectionHandle* _start;
++  SolenSelectionHandle* _end;
++  // From the finger to the middle of the line that it moves.
++  CGPoint _offset;
++  // Where the dragged end belongs, while a finger drags.
++  CGPoint _point;
++  BOOL _drags;
++  UITextLoupeSession* _loupe;
++}
++
++- (instancetype)initWithPage:(UIView<SolenSelectionPage>*)page {
++  self = [super init];
++  if (self) {
++    _page = page;
++    _start = [[SolenSelectionHandle alloc] initAtStart:YES];
++    _end = [[SolenSelectionHandle alloc] initAtStart:NO];
++    for (SolenSelectionHandle* handle in @[ _start, _end ]) {
++      [handle addGestureRecognizer:[[UIPanGestureRecognizer alloc]
++                                       initWithTarget:self
++                                               action:@selector(drag:)]];
++      [handle addGestureRecognizer:[[UITapGestureRecognizer alloc]
++                                       initWithTarget:self
++                                               action:@selector(tap:)]];
++      [page addSubview:handle];
++    }
++  }
++  return self;
++}
++
++- (void)showStart:(CGRect)start end:(CGRect)end {
++  _start.edge = start;
++  _end.edge = end;
++  // The text scrolled below a finger that rests.
++  if (_drags) {
++    [_page selectionMovesTo:_point];
++  }
++}
++
++- (UIView*)handleAt:(CGPoint)point {
++  SolenSelectionHandle* nearest = nil;
++  CGFloat least = CGFLOAT_MAX;
++  for (SolenSelectionHandle* handle in @[ _start, _end ]) {
++    if (handle.hidden ||
++        !CGRectContainsPoint(CGRectInset(handle.frame, -kReach, -kReach / 2),
++                             point)) {
++      continue;
++    }
++    CGFloat distance = hypot(point.x - CGRectGetMidX(handle.frame),
++                             point.y - CGRectGetMidY(handle.frame));
++    if (distance < least) {
++      least = distance;
++      nearest = handle;
++    }
++  }
++  return nearest;
++}
++
++- (void)drag:(UIPanGestureRecognizer*)pan {
++  UIView<SolenSelectionPage>* page = _page;
++  SolenSelectionHandle* handle = (SolenSelectionHandle*)pan.view;
++  SolenSelectionHandle* other = handle == _start ? _end : _start;
++  CGPoint finger = [pan locationInView:page];
++  switch (pan.state) {
++    case UIGestureRecognizerStateBegan: {
++      if (handle.hidden) {
++        break;
++      }
++      CGPoint moving = CGPointMake(CGRectGetMidX(handle.edge),
++                                   CGRectGetMidY(handle.edge));
++      CGPoint moved = [pan translationInView:page];
++      _offset = CGPointMake(moving.x - (finger.x - moved.x),
++                            moving.y - (finger.y - moved.y));
++      if (!CGRectIsNull(other.edge)) {
++        [page selectionBeginsAt:CGPointMake(CGRectGetMidX(other.edge),
++                                            CGRectGetMidY(other.edge))
++                       movingAt:moving];
++      }
++      _point = moving;
++      _drags = YES;
++      _loupe = [UITextLoupeSession beginLoupeSessionAtPoint:moving
++                                    fromSelectionWidgetView:handle
++                                                     inView:page];
++      break;
++    }
++    case UIGestureRecognizerStateChanged: {
++      if (!_drags) {
++        break;
++      }
++      _point = CGPointMake(finger.x + _offset.x, finger.y + _offset.y);
++      [page selectionMovesTo:_point];
++      // The engine scrolls only when this is near the edge of the page.
++      [page autoscrollToPoint:finger];
++      CGFloat height = CGRectIsNull(handle.edge) ? 0 : handle.edge.size.height;
++      [_loupe moveToPoint:_point
++            withCaretRect:CGRectMake(_point.x - kBar / 2,
++                                     _point.y - height / 2, kBar, height)
++            trackingCaret:NO];
++      break;
++    }
++    case UIGestureRecognizerStateEnded:
++    case UIGestureRecognizerStateCancelled:
++      if (!_drags) {
++        break;
++      }
++      _drags = NO;
++      [_loupe invalidate];
++      _loupe = nil;
++      [page cancelAutoscroll];
++      [page selectionMenuAt:finger];
++      break;
++    default:
++      break;
++  }
++}
++
++- (void)tap:(UITapGestureRecognizer*)tap {
++  [_page selectionMenuAt:[tap locationInView:_page]];
++}
++
++@end
+diff --git a/content/shell/browser/shell_web_contents_view_delegate_ios.mm b/content/shell/browser/shell_web_contents_view_delegate_ios.mm
+index 566636a1e0..8ea5988835 100644
+--- a/content/shell/browser/shell_web_contents_view_delegate_ios.mm
++++ b/content/shell/browser/shell_web_contents_view_delegate_ios.mm
+@@ -17,12 +17,14 @@
+ #include "components/url_formatter/url_formatter.h"
+ #include "content/public/browser/context_menu_params.h"
+ #include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/render_widget_host.h"
+ #include "content/public/browser/render_widget_host_view.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/shell/browser/shell_web_contents_view_delegate_creator.h"
+ #include "content/shell/browser/solen_tabs_ios.h"
+ #include "content/shell/common/shell_switches.h"
+ #include "third_party/blink/public/common/context_menu_data/edit_flags.h"
++#include "ui/base/mojom/menu_source_type.mojom.h"
+ 
+ enum {
+   ShellContextMenuItemCutTag = 0,
+@@ -198,6 +200,122 @@ NSString* SystemText(NSString* english) {
+ 
+ @end
+ 
++// Solen: the menu of selected text and of a text field, above the text as
++// everywhere on iOS.
++@interface SolenEditMenu : NSObject <UIEditMenuInteractionDelegate>
++- (void)showIn:(UIView*)page
++           for:(const content::ContextMenuParams&)params
++            of:(content::WebContents*)webContents;
++- (void)close;
++@end
++
++@implementation SolenEditMenu {
++  UIEditMenuInteraction* _interaction;
++  content::ContextMenuParams _params;
++  base::WeakPtr<content::WebContents> _webContents;
++}
++
++- (void)showIn:(UIView*)page
++           for:(const content::ContextMenuParams&)params
++            of:(content::WebContents*)webContents {
++  [self close];
++  _params = params;
++  _webContents = webContents->GetWeakPtr();
++  _interaction = [[UIEditMenuInteraction alloc] initWithDelegate:self];
++  [page addInteraction:_interaction];
++  [_interaction
++      presentEditMenuWithConfiguration:
++          [UIEditMenuConfiguration
++              configurationWithIdentifier:nil
++                              sourcePoint:CGPointMake(params.x, params.y)]];
++}
++
++- (void)close {
++  [_interaction dismissMenu];
++  [_interaction.view removeInteraction:_interaction];
++  _interaction = nil;
++}
++
++- (BOOL)can:(int)flag {
++  return (_params.edit_flags & flag) != 0;
++}
++
++// What iOS offers itself pastes without a question, so its entries are taken
++// where the page can do what they say.
++- (void)collect:(NSArray<UIMenuElement*>*)elements
++           into:(NSMutableArray<UIMenuElement*>*)found {
++  using Flags = blink::ContextMenuDataEditFlags;
++  for (UIMenuElement* element in elements) {
++    if ([element isKindOfClass:UIMenu.class]) {
++      [self collect:((UIMenu*)element).children into:found];
++    } else if ([element isKindOfClass:UICommand.class]) {
++      SEL action = ((UICommand*)element).action;
++      if ((action == @selector(cut:) && [self can:Flags::kCanCut]) ||
++          (action == @selector(copy:) && [self can:Flags::kCanCopy]) ||
++          (action == @selector(paste:) && _params.is_editable &&
++           [self can:Flags::kCanPaste])) {
++        [found addObject:element];
++      }
++    }
++  }
++}
++
++- (void)selectAll {
++  if (!_webContents) {
++    return;
++  }
++  _webContents->SelectAll();
++  // As after a drag of a handle.
++  if (auto* page = _webContents->GetRenderWidgetHostView()) {
++    page->GetRenderWidgetHost()->ShowContextMenuAtPoint(
++        gfx::Point(_params.x, _params.y),
++        ui::mojom::MenuSourceType::kTouchHandle);
++  }
++}
++
++- (UIMenu*)editMenuInteraction:(UIEditMenuInteraction*)interaction
++          menuForConfiguration:(UIEditMenuConfiguration*)configuration
++              suggestedActions:(NSArray<UIMenuElement*>*)suggestedActions {
++  if (!_webContents) {
++    return nil;
++  }
++  NSMutableArray<UIMenuElement*>* items = [[NSMutableArray alloc] init];
++  [self collect:suggestedActions into:items];
++  if ([self can:blink::ContextMenuDataEditFlags::kCanSelectAll]) {
++    __weak SolenEditMenu* weakSelf = self;
++    [items addObject:[UIAction actionWithTitle:SystemText(@"Select All")
++                                         image:nil
++                                    identifier:nil
++                                       handler:^(UIAction* action) {
++                                         [weakSelf selectAll];
++                                       }]];
++  }
++  [items addObjectsFromArray:content::SolenTextMenu(_webContents.get(),
++                                                    _params)];
++  return [UIMenu menuWithChildren:items];
++}
++
++- (CGRect)editMenuInteraction:(UIEditMenuInteraction*)interaction
++    targetRectForConfiguration:(UIEditMenuConfiguration*)configuration {
++  if (!_params.selection_text.empty() && !_params.selection_rect.IsEmpty()) {
++    // The dots of the handles stay free.
++    return CGRectInset(_params.selection_rect.ToCGRect(), 0, -12);
++  }
++  return CGRectMake(configuration.sourcePoint.x, configuration.sourcePoint.y, 0,
++                    0);
++}
++
++- (void)editMenuInteraction:(UIEditMenuInteraction*)interaction
++    willDismissMenuForConfiguration:(UIEditMenuConfiguration*)configuration
++                           animator:
++                               (id<UIEditMenuInteractionAnimating>)animator {
++  if (interaction == _interaction && _webContents) {
++    _webContents->NotifyContextMenuClosed(_params.link_followed);
++  }
++}
++
++@end
++
+ namespace content {
+ 
+ namespace {
+@@ -215,6 +333,7 @@ gfx::NativeView GetContentNativeView(WebContents* web_contents) {
+ class ShellWebContentsUIButtonHolder {
+  public:
+   UIButton* __strong button_;
++  SolenEditMenu* __strong edit_menu_ = [[SolenEditMenu alloc] init];
+ };
+ 
+ std::unique_ptr<WebContentsViewDelegate> CreateShellWebContentsViewDelegate(
+@@ -229,7 +348,9 @@ ShellWebContentsViewDelegate::ShellWebContentsViewDelegate(
+   hidden_button_ = std::make_unique<ShellWebContentsUIButtonHolder>();
+ }
+ 
+-ShellWebContentsViewDelegate::~ShellWebContentsViewDelegate() {}
++ShellWebContentsViewDelegate::~ShellWebContentsViewDelegate() {
++  [hidden_button_->edit_menu_ close];
++}
+ 
+ void ShellWebContentsViewDelegate::ShowContextMenu(
+     RenderFrameHost& render_frame_host,
+@@ -242,6 +363,13 @@ void ShellWebContentsViewDelegate::ShowContextMenu(
+       GetContentNativeView(web_contents_).Get());
+   CGRect frame = CGRectMake(params.x, params.y, 0, 0);
+ 
++  if (HasSolenUI() && (!params.selection_text.empty() || params.is_editable) &&
++      (params.link_url.is_empty() ||
++       params.source_type == ui::mojom::MenuSourceType::kTouchHandle)) {
++    [hidden_button_->edit_menu_ showIn:view for:params of:web_contents_];
++    return;
++  }
++
+   [hidden_button_->button_ removeFromSuperview];
+   hidden_button_->button_ =
+       [ContextMenuHiddenButton buttonWithFrame:frame
+diff --git a/content/shell/browser/solen_tabs_ios.h b/content/shell/browser/solen_tabs_ios.h
+index 234dc04509..d0aa1b9049 100644
+--- a/content/shell/browser/solen_tabs_ios.h
++++ b/content/shell/browser/solen_tabs_ios.h
+@@ -118,6 +118,8 @@ void SolenShare(WebContents* contents,
+                 void (^completion)(BOOL shared));
+ NSArray<UIMenuElement*>* SolenMenu(WebContents* contents,
+                                    const ContextMenuParams& params);
++NSArray<UIMenuElement*>* SolenTextMenu(WebContents* contents,
++                                       const ContextMenuParams& params);
+ #endif
+ 
+ }  // namespace content
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index bf9d2793b7..400d9f36f8 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -884,6 +884,18 @@ NSArray<UIMenuElement*>* SolenMenu(WebContents* contents,
+   return [GetUi().ui tab:tab menuForLink:link image:image];
+ }
+ 
++NSArray<UIMenuElement*>* SolenTextMenu(WebContents* contents,
++                                       const ContextMenuParams& params) {
++  SolenTabImpl* tab = TabFor(contents);
++  if (!tab || ![GetUi().ui respondsToSelector:@selector(tab:
++                                                 menuForText:isEditable:)]) {
++    return @[];
++  }
++  return [GetUi().ui tab:tab
++             menuForText:base::SysUTF16ToNSString(params.selection_text)
++              isEditable:params.is_editable];
++}
++
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+ 
+ namespace {
+diff --git a/content/shell/browser/solen_ui_api.h b/content/shell/browser/solen_ui_api.h
+index c3d74c61fc..c1a4b8934e 100644
+--- a/content/shell/browser/solen_ui_api.h
++++ b/content/shell/browser/solen_ui_api.h
+@@ -243,6 +243,11 @@ typedef NS_ENUM(NSInteger, SolenFiles) {
+                              image:(nullable NSString*)image;
+ 
+ @optional
++// More entries for the menu of selected text, or of a text field, where `text`
++// may be empty.
++- (NSArray<UIMenuElement*>*)tab:(id<SolenTab>)tab
++                    menuForText:(NSString*)text
++                     isEditable:(BOOL)isEditable;
+ // The page moved the bar: 1 is all of it, 0 nothing.
+ - (void)tab:(id<SolenTab>)tab barShown:(CGFloat)part;
+ // While something is downloaded: id, name, path, address, original (the address

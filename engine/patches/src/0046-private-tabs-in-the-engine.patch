@@ -1,0 +1,3266 @@
+diff --git a/content/browser/btm/btm_bounce_detector.cc b/content/browser/btm/btm_bounce_detector.cc
+index 849b05e432..f0896aa6c4 100644
+--- a/content/browser/btm/btm_bounce_detector.cc
++++ b/content/browser/btm/btm_bounce_detector.cc
+@@ -129,6 +129,11 @@ void BtmWebContentsObserver::MaybeCreateForWebContents(
+     return;
+   }
+ 
++  // Solen: its database would tell where the user was.
++  if (web_contents->GetPrivateSession()) {
++    return;
++  }
++
+   auto* btm_service = BtmServiceImpl::Get(web_contents->GetBrowserContext());
+   if (!btm_service) {
+     return;
+diff --git a/content/browser/notifications/blink_notification_service_impl.cc b/content/browser/notifications/blink_notification_service_impl.cc
+index a9615c25b0..575b5a247e 100644
+--- a/content/browser/notifications/blink_notification_service_impl.cc
++++ b/content/browser/notifications/blink_notification_service_impl.cc
+@@ -275,6 +275,11 @@ BlinkNotificationServiceImpl::CheckPermissionStatus() {
+     return browser_context_->GetPermissionController()
+         ->GetPermissionStatusForCurrentDocument(permission_descriptor, rfh);
+   } else {
++    // Solen: a worker of private mode must not hear what the user decided
++    // outside of it. Nothing is ever granted there.
++    if (storage_key_.nonce()) {
++      return blink::mojom::PermissionStatus::ASK;
++    }
+     RenderProcessHost* rph = RenderProcessHost::FromID(render_process_host_id_);
+     if (!rph) {
+       return blink::mojom::PermissionStatus::DENIED;
+diff --git a/content/browser/push_messaging/push_messaging_manager.cc b/content/browser/push_messaging/push_messaging_manager.cc
+index cd247bffcd..67d2f5d0cc 100644
+--- a/content/browser/push_messaging/push_messaging_manager.cc
++++ b/content/browser/push_messaging/push_messaging_manager.cc
+@@ -232,6 +232,14 @@ void PushMessagingManager::Subscribe(
+ 
+   data.requesting_storage_key = storage_key;
+ 
++  // Solen: as in Chrome, private mode receives no messages.
++  if (storage_key.nonce()) {
++    SendSubscriptionError(
++        std::move(data),
++        blink::mojom::PushRegistrationStatus::INCOGNITO_PERMISSION_DENIED);
++    return;
++  }
++
+   CHECK(!(data.options->application_server_key.empty() &&
+           IsRequestFromDocument(render_frame_id_)),
+         base::NotFatalUntil::M159);
+diff --git a/content/browser/renderer_host/code_cache_host_impl.cc b/content/browser/renderer_host/code_cache_host_impl.cc
+index 73e7631a21..3570521b17 100644
+--- a/content/browser/renderer_host/code_cache_host_impl.cc
++++ b/content/browser/renderer_host/code_cache_host_impl.cc
+@@ -395,6 +395,9 @@ class CodeCacheWithSourceKeyedCacheHost : public CodeCacheHostImpl {
+   // no data should be cached.
+   std::optional<std::string> GetCacheId(blink::mojom::CodeCacheType cache_type)
+       VALID_CONTEXT_REQUIRED(sequence_checker_) {
++    if (network_isolation_key().GetNonce()) {
++      return std::nullopt;
++    }
+     ASSIGN_OR_RETURN(
+         GURL origin_lock, GetOriginLock(render_process_id()),
+         []() -> std::optional<std::string> { return std::nullopt; });
+@@ -527,6 +530,10 @@ class LocalCodeCacheHost : public CodeCacheWithSourceKeyedCacheHost {
+                                                  Operation::kWrite),
+                      [] {});
+ 
++    // Solen: private tabs leave nothing on disk.
++    if (network_isolation_key().GetNonce()) {
++      return;
++    }
+     if (GeneratedCodeCache* code_cache = GetCodeCache(cache_type); code_cache) {
+       code_cache->WriteEntry(url, secondary_key, network_isolation_key(),
+                              expected_response_time, std::move(data));
+diff --git a/content/browser/renderer_host/navigation_request.cc b/content/browser/renderer_host/navigation_request.cc
+index 40d64434e9..b63c3ec0c8 100644
+--- a/content/browser/renderer_host/navigation_request.cc
++++ b/content/browser/renderer_host/navigation_request.cc
+@@ -7669,8 +7669,12 @@ void NavigationRequest::CommitNavigation() {
+                            ->GetLastCommittedOrigin();
+   }
+ 
+-  PersistOriginTrialsFromHeaders(origin_to_commit, partition_origin, response(),
+-                                 browser_context, GetNextPageUkmSourceId());
++  // Solen: private mode leaves nothing on disk.
++  if (!isolation_info_for_subresources_.nonce()) {
++    PersistOriginTrialsFromHeaders(origin_to_commit, partition_origin,
++                                   response(), browser_context,
++                                   GetNextPageUkmSourceId());
++  }
+ 
+   // Sticky user activation should only be preserved for same-site subframe
+   // navigations, and same-origin top-frame navigations behind the feature flag
+diff --git a/content/browser/renderer_host/render_frame_host_delegate.cc b/content/browser/renderer_host/render_frame_host_delegate.cc
+index 78d4efd011..085c0b17be 100644
+--- a/content/browser/renderer_host/render_frame_host_delegate.cc
++++ b/content/browser/renderer_host/render_frame_host_delegate.cc
+@@ -29,6 +29,11 @@
+ 
+ namespace content {
+ 
++std::optional<base::UnguessableToken>
++RenderFrameHostDelegate::GetPrivateSession() {
++  return std::nullopt;
++}
++
+ bool RenderFrameHostDelegate::DidAddMessageToConsole(
+     RenderFrameHostImpl* source_frame,
+     blink::mojom::ConsoleMessageLevel log_level,
+diff --git a/content/browser/renderer_host/render_frame_host_delegate.h b/content/browser/renderer_host/render_frame_host_delegate.h
+index 4aecb78f0e..71b5be0366 100644
+--- a/content/browser/renderer_host/render_frame_host_delegate.h
++++ b/content/browser/renderer_host/render_frame_host_delegate.h
+@@ -14,6 +14,7 @@
+ #include "base/functional/callback_forward.h"
+ #include "base/memory/safe_ref.h"
+ #include "base/time/time.h"
++#include "base/unguessable_token.h"
+ #include "build/build_config.h"
+ #include "components/viz/common/surfaces/surface_id.h"
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
+@@ -154,6 +155,9 @@ class CONTENT_EXPORT RenderFrameHostDelegate {
+   using ClipboardEndpoint = content::ClipboardEndpoint;
+   using ClipboardMetadata = ui::ClipboardMetadata;
+ 
++  // Solen: see WebContents::GetPrivateSession().
++  virtual std::optional<base::UnguessableToken> GetPrivateSession();
++
+   // Notification from the renderer host that a suspicious navigation of the
+   // main frame has been blocked. Allows the delegate to provide some UI to let
+   // the user know about the blocked navigation and give them the option to
+diff --git a/content/browser/renderer_host/render_frame_host_impl.cc b/content/browser/renderer_host/render_frame_host_impl.cc
+index d3b89b6503..859738f8c4 100644
+--- a/content/browser/renderer_host/render_frame_host_impl.cc
++++ b/content/browser/renderer_host/render_frame_host_impl.cc
+@@ -6045,7 +6045,11 @@ std::optional<base::UnguessableToken> RenderFrameHostImpl::ComputeNonce(
+   if (fenced_frame_nonce_for_navigation.has_value()) {
+     return fenced_frame_nonce_for_navigation;
+   }
+-  return frame_tree_node_->GetFencedFrameNonce();
++  if (std::optional<base::UnguessableToken> nonce =
++          frame_tree_node_->GetFencedFrameNonce()) {
++    return nonce;
++  }
++  return delegate_->GetPrivateSession();
+ }
+ 
+ bool RenderFrameHostImpl::IsThirdPartyStoragePartitioningEnabled(
+diff --git a/content/browser/service_worker/service_worker_context_wrapper.cc b/content/browser/service_worker/service_worker_context_wrapper.cc
+index 6f44260b0e..17452140fd 100644
+--- a/content/browser/service_worker/service_worker_context_wrapper.cc
++++ b/content/browser/service_worker/service_worker_context_wrapper.cc
+@@ -1991,6 +1991,13 @@ ServiceWorkerContextWrapper::GetLoaderFactoryForBrowserInitiatedRequest(
+   mojo::PendingRemote<network::mojom::TrustedURLLoaderHeaderClient>
+       header_client;
+   bool bypass_redirect_checks = false;
++  // Solen: tells whether the script belongs to private mode.
++  net::IsolationInfo isolation_info;
++  if (ServiceWorkerVersion* version =
++          version_id ? GetLiveVersion(*version_id) : nullptr;
++      version && version->key().nonce()) {
++    isolation_info = version->key().ToPartialNetIsolationInfo();
++  }
+   // Here we give nullptr for |factory_override|, because CORS is no-op for
+   // requests for this factory.
+   // TODO(yhirano): Use |factory_override| because someday not just CORS but
+@@ -1999,7 +2006,7 @@ ServiceWorkerContextWrapper::GetLoaderFactoryForBrowserInitiatedRequest(
+       storage_partition_->browser_context(), /*frame=*/nullptr,
+       ChildProcessHost::kInvalidUniqueID,
+       ContentBrowserClient::URLLoaderFactoryType::kServiceWorkerScript,
+-      scope_origin, net::IsolationInfo(),
++      scope_origin, isolation_info,
+       /*navigation_id=*/std::nullopt, ukm::kInvalidSourceIdObj, factory_builder,
+       &header_client, &bypass_redirect_checks,
+       /*disable_secure_dns=*/nullptr,
+diff --git a/content/browser/web_contents/web_contents_impl.cc b/content/browser/web_contents/web_contents_impl.cc
+index f3c2605737..0411afc986 100644
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -4554,6 +4554,8 @@ void WebContentsImpl::Init(const WebContents::CreateParams& params,
+ 
+   privileged_params_ = params.privileged_params;
+ 
++  private_session_ = params.private_session;
++
+   is_for_initial_webui_ = params.is_for_initial_webui;
+ 
+   creator_location_ = params.creator_location;
+@@ -5908,6 +5910,7 @@ FrameTree* WebContentsImpl::CreateNewWindow(
+   create_params.opener_suppressed = params.opener_suppressed;
+   create_params.initially_hidden = renderer_started_hidden;
+   create_params.initial_popup_url = params.target_url;
++  create_params.private_session = private_session_;
+ 
+   // Even though all codepaths leading here are in response to a renderer
+   // trying to open a new window, if the new window ends up in a different
+@@ -10276,6 +10279,10 @@ void WebContentsImpl::ClearFocusedElement() {
+   }
+ }
+ 
++std::optional<base::UnguessableToken> WebContentsImpl::GetPrivateSession() {
++  return private_session_;
++}
++
+ bool WebContentsImpl::IsNeverComposited() {
+   return is_never_composited_;
+ }
+diff --git a/content/browser/web_contents/web_contents_impl.h b/content/browser/web_contents/web_contents_impl.h
+index 97b014b2b6..4ee87454b1 100644
+--- a/content/browser/web_contents/web_contents_impl.h
++++ b/content/browser/web_contents/web_contents_impl.h
+@@ -783,6 +783,8 @@ class CONTENT_EXPORT WebContentsImpl
+   void UpdateTargetURL(RenderFrameHostImpl* render_frame_host,
+                        const GURL& url) override;
+   bool IsNeverComposited() override;
++  // Also RenderFrameHostDelegate.
++  std::optional<base::UnguessableToken> GetPrivateSession() override;
+   ui::AXMode GetAccessibilityMode() override;
+   void NotifyAccessibilityParentChanged() override;
+   // Broadcasts the mode change to all frames.
+@@ -2721,6 +2723,9 @@ class CONTENT_EXPORT WebContentsImpl
+   // WebContents::PrivilegedParams.
+   std::optional<PrivilegedParams> privileged_params_;
+ 
++  // Set at creation and never changed.
++  std::optional<base::UnguessableToken> private_session_;
++
+   // The last set/computed value of WebPreferences for this WebContents, either
+   // set directly through SetWebPreferences, or set after recomputing values
+   // from ComputeWebPreferences.
+diff --git a/content/browser/webauth/authenticator_common_impl.cc b/content/browser/webauth/authenticator_common_impl.cc
+index 4fa648af0b..baaeef54e5 100644
+--- a/content/browser/webauth/authenticator_common_impl.cc
++++ b/content/browser/webauth/authenticator_common_impl.cc
+@@ -907,7 +907,19 @@ AuthenticatorCommonImpl::AuthenticatorCommonImpl(
+       security_checker_(static_cast<RenderFrameHostImpl*>(render_frame_host)
+                             ->GetWebAuthRequestSecurityCheckerImpl()) {}
+ 
+-AuthenticatorCommonImpl::~AuthenticatorCommonImpl() = default;
++AuthenticatorCommonImpl::~AuthenticatorCommonImpl() {
++  // Solen: the page is gone. Who answers for it has a question on the screen
++  // that nobody needs any more.
++  RenderFrameHost* const frame = RenderFrameHost::FromID(render_frame_host_id_);
++  if (!frame || !req_state_ || !req_state_->pending_proxied_request_id) {
++    return;
++  }
++  if (WebAuthenticationRequestProxy* proxy =
++          GetWebAuthenticationDelegate()->MaybeGetRequestProxyForFrame(
++              frame, req_state_->caller_origin)) {
++    proxy->CancelRequest(*req_state_->pending_proxied_request_id);
++  }
++}
+ 
+ std::unique_ptr<AuthenticatorRequestClientDelegate>
+ AuthenticatorCommonImpl::MaybeCreateRequestDelegate() {
+@@ -3097,8 +3109,8 @@ void AuthenticatorCommonImpl::CancelWithStatus(
+   }
+   if (req_state_->pending_proxied_request_id) {
+     WebAuthenticationRequestProxy* proxy =
+-        GetWebAuthenticationDelegate()->MaybeGetRequestProxy(
+-            GetBrowserContext(), req_state_->caller_origin);
++        GetWebAuthenticationDelegate()->MaybeGetRequestProxyForFrame(
++            GetRenderFrameHost(), req_state_->caller_origin);
+     // As long as `req_state_->pending_proxied_request_id` is set, there should
+     // be an active request proxy. Deactivation of the proxy would have invoked
+     // `OnMakeCredentialProxyResponse()` or `OnGetAssertionProxyResponse()`, and
+@@ -3601,8 +3613,8 @@ AuthenticatorCommonImpl::GetWebAuthnRequestProxyIfActive(
+   if (!enable_request_proxy_api_ || virtual_authenticator_active) {
+     return nullptr;
+   }
+-  return GetWebAuthenticationDelegate()->MaybeGetRequestProxy(
+-      GetBrowserContext(), caller_origin);
++  return GetWebAuthenticationDelegate()->MaybeGetRequestProxyForFrame(
++      GetRenderFrameHost(), caller_origin);
+ }
+ 
+ void AuthenticatorCommonImpl::OnMakeCredentialProxyResponse(
+diff --git a/content/public/browser/web_authentication_delegate.cc b/content/public/browser/web_authentication_delegate.cc
+index e1ee162b57..f950209443 100644
+--- a/content/public/browser/web_authentication_delegate.cc
++++ b/content/public/browser/web_authentication_delegate.cc
+@@ -101,6 +101,13 @@ WebAuthenticationRequestProxy* WebAuthenticationDelegate::MaybeGetRequestProxy(
+   return nullptr;
+ }
+ 
++WebAuthenticationRequestProxy*
++WebAuthenticationDelegate::MaybeGetRequestProxyForFrame(
++    RenderFrameHost* frame,
++    const url::Origin& caller_origin) {
++  return MaybeGetRequestProxy(frame->GetBrowserContext(), caller_origin);
++}
++
+ void WebAuthenticationDelegate::PasskeyUnrecognized(
+     content::WebContents* web_contents,
+     const url::Origin& origin,
+diff --git a/content/public/browser/web_authentication_delegate.h b/content/public/browser/web_authentication_delegate.h
+index b98c10a768..cf78c5447f 100644
+--- a/content/public/browser/web_authentication_delegate.h
++++ b/content/public/browser/web_authentication_delegate.h
+@@ -110,6 +110,10 @@ class CONTENT_EXPORT WebAuthenticationDelegate {
+   virtual WebAuthenticationRequestProxy* MaybeGetRequestProxy(
+       BrowserContext* browser_context,
+       const url::Origin& caller_origin);
++  // The same for an embedder that has to know which page asks.
++  virtual WebAuthenticationRequestProxy* MaybeGetRequestProxyForFrame(
++      RenderFrameHost* frame,
++      const url::Origin& caller_origin);
+ 
+   // PasskeyUnrecognized is called when a relying party notifies Chrome that a
+   // passkey was not recognized. This may remove or hide a passkey from the
+diff --git a/content/public/browser/web_contents.h b/content/public/browser/web_contents.h
+index 0c11cde488..0ab6f76038 100644
+--- a/content/public/browser/web_contents.h
++++ b/content/public/browser/web_contents.h
+@@ -385,6 +385,9 @@ class WebContents : public PageNavigator, public base::SupportsUserData {
+     // Tests that create a WebContents to exercise initial WebUI navigations
+     // must set this as well.
+     bool is_for_initial_webui = false;
++
++    // Solen: see GetPrivateSession().
++    std::optional<base::UnguessableToken> private_session;
+   };
+ 
+   // Token that causes input to be blocked on this WebContents for at least as
+@@ -515,6 +518,12 @@ class WebContents : public PageNavigator, public base::SupportsUserData {
+   // to generate pixels for display.
+   virtual bool IsNeverComposited() = 0;
+ 
++  // Solen: the tabs of private mode have one, the same for all that are open
++  // together. It becomes the nonce of all their storage keys and network
++  // partitions, as a credentialless iframe has one. So they share the browser
++  // context with the other tabs, but none of its cookies, storage or caches.
++  virtual std::optional<base::UnguessableToken> GetPrivateSession() = 0;
++
+   // Gets the URL that is currently being displayed, if there is one.
+   // This method is deprecated. DO NOT USE! Pick either |GetVisibleURL| or
+   // |GetLastCommittedURL| as appropriate.
+diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
+index c790d11f08..55f1742d6e 100644
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -293,6 +293,10 @@ static_library("content_shell_lib") {
+       "browser/solen_links_ios.mm",
+       "browser/solen_overlay_window_ios.h",
+       "browser/solen_overlay_window_ios.mm",
++      "browser/solen_passkeys_ios.cc",
++      "browser/solen_passkeys_ios.h",
++      "browser/solen_private_session_ios.cc",
++      "browser/solen_private_session_ios.h",
+       "browser/solen_push_ios.h",
+       "browser/solen_push_ios.mm",
+       "browser/solen_services_ios.h",
+@@ -473,6 +477,7 @@ static_library("content_shell_lib") {
+       "//components/gcm_driver/crypto",
+       "//components/permissions",
+       "//components/strings:components_strings",
++      "//components/webauthn/json",
+       "//services/tracing/public/cpp",
+       "//services/tracing/public/mojom",
+       "//ui/accessibility:ax_base",
+diff --git a/content/shell/app/shell_main_delegate.cc b/content/shell/app/shell_main_delegate.cc
+index 911b5c246e..224864bef3 100644
+--- a/content/shell/app/shell_main_delegate.cc
++++ b/content/shell/app/shell_main_delegate.cc
+@@ -40,7 +40,9 @@
+ #include "content/shell/gpu/shell_content_gpu_client.h"
+ #include "content/shell/renderer/shell_content_renderer_client.h"
+ #include "content/shell/utility/shell_content_utility_client.h"
++#include "net/base/network_anonymization_key.h"
+ #include "net/cookies/cookie_monster.h"
++#include "net/http/http_cache.h"
+ #include "ui/base/resource/resource_bundle.h"
+ #include "ui/base/ui_base_switches.h"
+ 
+@@ -469,6 +471,11 @@ std::optional<int> ShellMainDelegate::PostEarlyInitialization(
+     // Apply field trial testing configuration since content did not.
+     browser_client_->CreateFeatureListAndFieldTrials();
+   }
++#if BUILDFLAG(IS_IOS)
++  // As in Chrome: what one website loaded tells another one nothing.
++  net::HttpCache::SplitCacheFeatureEnableByDefault();
++  net::NetworkAnonymizationKey::PartitionByDefault();
++#endif
+   if (!ShouldInitializeMojo(invoked_in)) {
+     InitializeMojoCore();
+   }
+diff --git a/content/shell/browser/shell.cc b/content/shell/browser/shell.cc
+index 33c194af3d..7a7de1ad4a 100644
+--- a/content/shell/browser/shell.cc
++++ b/content/shell/browser/shell.cc
+@@ -25,6 +25,7 @@
+ #include "base/strings/utf_string_conversions.h"
+ #include "build/build_config.h"
+ #if BUILDFLAG(IS_IOS)
++#include "content/shell/browser/solen_private_session_ios.h"
+ #include "content/shell/browser/solen_services_ios.h"
+ #include "content/shell/browser/solen_tabs_ios.h"
+ #include "third_party/blink/public/common/permissions/permission_utils.h"
+@@ -120,6 +121,9 @@ Shell::Shell(std::unique_ptr<WebContents> web_contents,
+   // Solen: navigator.languages; the headers use the same list.
+   web_contents_->GetMutableRendererPrefs()->accept_languages =
+       GetShellLanguage();
++  if (web_contents_->GetPrivateSession()) {
++    KeepSolenPrivateSession(web_contents_.get());
++  }
+ #endif
+ 
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+@@ -286,8 +290,11 @@ gfx::Size Shell::AdjustWindowSize(const gfx::Size& initial_size) {
+ Shell* Shell::CreateNewWindow(BrowserContext* browser_context,
+                               const GURL& url,
+                               const scoped_refptr<SiteInstance>& site_instance,
+-                              const gfx::Size& initial_size) {
++                              const gfx::Size& initial_size,
++                              const std::optional<base::UnguessableToken>&
++                                  private_session) {
+   WebContents::CreateParams create_params(browser_context, site_instance);
++  create_params.private_session = private_session;
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+           switches::kForcePresentationReceiverForTesting)) {
+     create_params.starting_sandbox_flags = kPresentationReceiverSandboxFlags;
+@@ -330,9 +337,17 @@ void Shell::SetBarRoom(int above, int below) {
+   }
+ }
+ 
++void Shell::KeepBar(bool keep) {
++  if (keep != bar_is_kept_) {
++    bar_is_kept_ = keep;
++    ShowBar(/*shown=*/true, /*animated=*/false);
++  }
++}
++
+ void Shell::ShowBar(bool shown, bool animated) {
+   web_contents_->UpdateBrowserControlsState(
+-      cc::BrowserControlsState::kBoth,
++      bar_is_kept_ ? cc::BrowserControlsState::kShown
++                   : cc::BrowserControlsState::kBoth,
+       shown ? cc::BrowserControlsState::kShown
+             : cc::BrowserControlsState::kHidden,
+       animated, std::nullopt);
+@@ -593,7 +608,8 @@ WebContents* Shell::OpenURLFromTab(
+           Shell::CreateNewWindow(source->GetBrowserContext(),
+                                  GURL(),  // Don't load anything just yet.
+                                  params.source_site_instance,
+-                                 gfx::Size());  // Use default size.
++                                 gfx::Size(),  // Use default size.
++                                 source->GetPrivateSession());
+       target = new_window->web_contents();
+       break;
+     }
+@@ -685,8 +701,11 @@ void Shell::RegisterProtocolHandler(RenderFrameHost* requesting_frame,
+                                     const GURL& url,
+                                     bool user_gesture) {
+   BrowserContext* context = requesting_frame->GetBrowserContext();
+-  if (context->IsOffTheRecord())
++  // Solen: private mode leaves nothing behind.
++  if (context->IsOffTheRecord() ||
++      WebContents::FromRenderFrameHost(requesting_frame)->GetPrivateSession()) {
+     return;
++  }
+ 
+   custom_handlers::ProtocolHandler handler =
+       custom_handlers::ProtocolHandler::CreateProtocolHandler(
+@@ -836,7 +855,9 @@ bool Shell::CheckMediaAccessPermission(RenderFrameHost* render_frame_host,
+                  ? blink::PermissionType::AUDIO_CAPTURE
+                  : blink::PermissionType::VIDEO_CAPTURE,
+              security_origin.GetURL(),
+-             render_frame_host->GetBrowserContext()->IsOffTheRecord()) ==
++             WebContents::FromRenderFrameHost(render_frame_host)
++                 ->GetPrivateSession()
++                 .has_value()) ==
+          blink::mojom::PermissionStatus::GRANTED;
+ }
+ #endif
+diff --git a/content/shell/browser/shell.h b/content/shell/browser/shell.h
+index fd67c96fb9..a19418eda9 100644
+--- a/content/shell/browser/shell.h
++++ b/content/shell/browser/shell.h
+@@ -7,6 +7,7 @@
+ #include <stdint.h>
+ 
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -14,6 +15,7 @@
+ #include "base/functional/callback_forward.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/scoped_refptr.h"
++#include "base/unguessable_token.h"
+ #include "build/build_config.h"
+ #include "content/public/browser/session_storage_namespace_handle.h"
+ #include "content/public/browser/web_contents_delegate.h"
+@@ -78,7 +80,9 @@ class Shell : public WebContentsDelegate, public WebContentsObserver {
+       BrowserContext* browser_context,
+       const GURL& url,
+       const scoped_refptr<SiteInstance>& site_instance,
+-      const gfx::Size& initial_size);
++      const gfx::Size& initial_size,
++      const std::optional<base::UnguessableToken>& private_session =
++          std::nullopt);
+ 
+   // The popup or another page of an extension, which is not a tab. Exists only
+   // in a build with extensions.
+@@ -185,6 +189,8 @@ class Shell : public WebContentsDelegate, public WebContentsObserver {
+   // pixels are covered while the bar is there.
+   void SetBarRoom(int above, int below);
+   void ShowBar(bool shown, bool animated);
++  // The bar stays while the page is scrolled.
++  void KeepBar(bool keep);
+   int GetTopControlsHeight() override;
+   int GetBottomControlsHeight() override;
+   bool DoBrowserControlsShrinkRendererSize(WebContents* web_contents) override;
+@@ -283,6 +289,7 @@ class Shell : public WebContentsDelegate, public WebContentsObserver {
+   int bar_room_below_ = 0;
+   float bar_shown_ = 1;
+   bool bar_shrinks_page_ = true;
++  bool bar_is_kept_ = false;
+   bool is_page_scrolling_ = false;
+ #endif
+ 
+diff --git a/content/shell/browser/shell_browser_context.cc b/content/shell/browser/shell_browser_context.cc
+index 66d34f4177..c308f262b7 100644
+--- a/content/shell/browser/shell_browser_context.cc
++++ b/content/shell/browser/shell_browser_context.cc
+@@ -171,8 +171,7 @@ SSLHostStateDelegate* ShellBrowserContext::GetSSLHostStateDelegate() {
+ PermissionControllerDelegate*
+ ShellBrowserContext::GetPermissionControllerDelegate() {
+   if (!permission_manager_.get())
+-    permission_manager_ = std::make_unique<ShellPermissionManager>(
+-        IsOffTheRecord());
++    permission_manager_ = std::make_unique<ShellPermissionManager>();
+   return permission_manager_.get();
+ }
+ 
+diff --git a/content/shell/browser/shell_browser_main_parts.cc b/content/shell/browser/shell_browser_main_parts.cc
+index 03657c4bc7..20138b0f20 100644
+--- a/content/shell/browser/shell_browser_main_parts.cc
++++ b/content/shell/browser/shell_browser_main_parts.cc
+@@ -24,6 +24,8 @@
+ #include "components/performance_manager/embedder/performance_manager_lifetime.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/devtools_agent_host.h"
++#include "content/public/browser/network_quality_observer_factory.h"
++#include "content/public/browser/network_service_instance.h"
+ #include "content/public/browser/storage_partition.h"
+ #include "content/public/common/content_switches.h"
+ #include "content/public/common/result_codes.h"
+@@ -34,6 +36,7 @@
+ #include "content/shell/browser/shell_content_browser_client.h"
+ #include "content/shell/browser/shell_devtools_manager_delegate.h"
+ #include "content/shell/browser/solen_tabs_ios.h"
++#include "content/shell/browser/solen_private_session_ios.h"
+ #include "content/shell/browser/shell_platform_delegate.h"
+ #include "content/shell/common/shell_switches.h"
+ #include "device/bluetooth/bluetooth_adapter_factory.h"
+@@ -173,6 +176,9 @@ void ShellBrowserMainParts::InitializeBrowserContexts() {
+   // request.
+   browser_context_->GetOriginTrialsControllerDelegate();
+   off_the_record_browser_context_->GetOriginTrialsControllerDelegate();
++#if BUILDFLAG(IS_IOS)
++  RemoveSolenPrivateLeftovers(browser_context_.get());
++#endif
+ }
+ 
+ void ShellBrowserMainParts::InitializeMessageLoopContext() {
+@@ -226,6 +232,10 @@ int ShellBrowserMainParts::PreMainMessageLoopRun() {
+         LOG(ERROR) << "Dropped message: " << error;
+       }));
+   SupportOrientationLock();
++  network_quality_tracker_ = std::make_unique<network::NetworkQualityTracker>(
++      base::BindRepeating(&GetNetworkService));
++  network_quality_observer_ =
++      CreateNetworkQualityObserver(network_quality_tracker_.get());
+ #endif
+   InitializeBrowserContexts();
+   Shell::Initialize(CreateShellPlatformDelegate());
+diff --git a/content/shell/browser/shell_browser_main_parts.h b/content/shell/browser/shell_browser_main_parts.h
+index e969001a0c..ec3cfa2953 100644
+--- a/content/shell/browser/shell_browser_main_parts.h
++++ b/content/shell/browser/shell_browser_main_parts.h
+@@ -14,6 +14,7 @@
+ 
+ #if BUILDFLAG(IS_IOS)
+ #include "services/device/public/cpp/geolocation/geolocation_system_permission_manager.h"
++#include "services/network/public/cpp/network_quality_tracker.h"
+ #endif
+ 
+ namespace performance_manager {
+@@ -86,6 +87,13 @@ class ShellBrowserMainParts : public BrowserMainParts {
+ 
+   std::unique_ptr<performance_manager::PerformanceManagerLifetime>
+       performance_manager_lifetime_;
++#if BUILDFLAG(IS_IOS)
++  // Solen: for navigator.connection.
++  std::unique_ptr<network::NetworkQualityTracker> network_quality_tracker_;
++  std::unique_ptr<
++      network::NetworkQualityTracker::RTTAndThroughputEstimatesObserver>
++      network_quality_observer_;
++#endif
+ #if BUILDFLAG(IS_ANDROID)
+   std::unique_ptr<crash_reporter::ChildExitObserver> child_exit_observer_;
+ #endif
+diff --git a/content/shell/browser/shell_content_browser_client.cc b/content/shell/browser/shell_content_browser_client.cc
+index a55ebe8015..b18938fb91 100644
+--- a/content/shell/browser/shell_content_browser_client.cc
++++ b/content/shell/browser/shell_content_browser_client.cc
+@@ -9,6 +9,7 @@
+ #include "content/public/browser/overlay_window.h"
+ #include "content/shell/browser/solen_links_ios.h"
+ #include "content/shell/browser/solen_overlay_window_ios.h"
++#include "content/shell/browser/solen_passkeys_ios.h"
+ #include "content/shell/browser/solen_services_ios.h"
+ #include "content/shell/browser/solen_tabs_ios.h"
+ #endif
+@@ -101,9 +102,11 @@
+ #include "services/network/public/cpp/features.h"
+ #include "services/network/public/cpp/network_service_buildflags.h"
+ #include "services/network/public/cpp/permissions_policy/permissions_policy_declaration.h"
++#include "services/network/public/mojom/ip_address_space.mojom.h"
+ #include "services/network/public/mojom/network_context.mojom.h"
+ #include "services/network/public/mojom/network_service.mojom.h"
+ #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-shared.h"
++#include "services/network/public/mojom/web_transport.mojom.h"
+ #include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/common/switches.h"
+@@ -1069,6 +1072,10 @@ void ShellContentBrowserClient::ConfigureNetworkContextParamsForShell(
+   context_params->accept_language = GetAcceptLangs(context);
+ #endif
+   context_params->enable_zstd = true;
++#if BUILDFLAG(IS_IOS)
++  // Solen: private mode does not know the passwords for servers either.
++  context_params->split_auth_cache_by_network_anonymization_key = true;
++#endif
+   auto exempt_header =
+       base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
+           "cors_exempt_header_list");
+@@ -1141,7 +1148,7 @@ bool ShellContentBrowserClient::DoesSiteRequireDedicatedProcess(
+          solen::IsExtensionURL(effective_site_url);
+ }
+ 
+-// The following six are as in Chrome.
++// The following are as in Chrome.
+ 
+ // The private file system of extensions, which SQLite uses.
+ void ShellContentBrowserClient::GetAdditionalAllowedSchemesForFileSystem(
+@@ -1151,17 +1158,20 @@ void ShellContentBrowserClient::GetAdditionalAllowedSchemesForFileSystem(
+   }
+ }
+ 
+-// Extensions may answer navigator.credentials.
++// Extensions may answer navigator.credentials, otherwise Solen does.
+ WebAuthenticationDelegate*
+ ShellContentBrowserClient::GetWebAuthenticationDelegate() {
+   class Delegate : public WebAuthenticationDelegate {
+    public:
+-    WebAuthenticationRequestProxy* MaybeGetRequestProxy(
+-        BrowserContext* browser_context,
++    WebAuthenticationRequestProxy* MaybeGetRequestProxyForFrame(
++        RenderFrameHost* frame,
+         const url::Origin& caller_origin) override {
+-      return solen::ExtensionsEnabled()
+-                 ? solen::GetWebAuthnProxy(browser_context, caller_origin)
+-                 : nullptr;
++      WebAuthenticationRequestProxy* proxy =
++          solen::ExtensionsEnabled()
++              ? solen::GetWebAuthnProxy(frame->GetBrowserContext(),
++                                        caller_origin)
++              : nullptr;
++      return proxy ? proxy : GetSolenPasskeys(frame);
+     }
+   };
+   static base::NoDestructor<Delegate> delegate;
+@@ -1196,6 +1206,69 @@ bool ShellContentBrowserClient::ShouldUseFirstPartyStorageKey(
+   return solen::ExtensionsEnabled() && origin.scheme() == "chrome-extension";
+ }
+ 
++// Extensions reach devices in the local network without a question.
++network::mojom::IPAddressSpace
++ShellContentBrowserClient::DetermineAddressSpaceFromURL(const GURL& url) {
++  return solen::ExtensionsEnabled() && solen::IsExtensionURL(url)
++             ? network::mojom::IPAddressSpace::kLoopback
++             : network::mojom::IPAddressSpace::kUnknown;
++}
++
++bool ShellContentBrowserClient::ShouldInheritCrossOriginEmbedderPolicyImplicitly(
++    const GURL& url) {
++  return solen::ExtensionsEnabled() && solen::IsExtensionURL(url);
++}
++
++// Without this the background of an extension is no secure context until the
++// next start.
++bool ShellContentBrowserClient::
++    ShouldServiceWorkerInheritPolicyContainerFromCreator(const GURL& url) {
++  return url.SchemeIsLocal() ||
++         (solen::ExtensionsEnabled() && solen::IsExtensionURL(url));
++}
++
++bool ShellContentBrowserClient::ShouldSendOutermostOriginToRenderer(
++    const url::Origin& outermost_origin) {
++  return solen::ExtensionsEnabled() &&
++         outermost_origin.scheme() == "chrome-extension";
++}
++
++bool ShellContentBrowserClient::IsExemptFromWindowSizeCheck(const GURL& url) {
++  return ContentBrowserClient::IsExemptFromWindowSizeCheck(url) ||
++         (solen::ExtensionsEnabled() && solen::IsExtensionURL(url));
++}
++
++bool ShellContentBrowserClient::DoesSchemeAllowCrossOriginSharedWorker(
++    const std::string& scheme) {
++  return solen::ExtensionsEnabled() && scheme == "chrome-extension";
++}
++
++bool ShellContentBrowserClient::IsClipboardAllowedForServiceWorker(
++    const url::Origin& origin) {
++  return solen::ExtensionsEnabled() && origin.scheme() == "chrome-extension";
++}
++
++bool ShellContentBrowserClient::AllowWorkerWriteToClipboard(
++    const url::Origin& origin,
++    BrowserContext* browser_context) {
++  return solen::ExtensionsEnabled() &&
++         solen::MayWriteToClipboard(origin, browser_context);
++}
++
++// Not for an extension that is turned off.
++AllowServiceWorkerResult ShellContentBrowserClient::AllowServiceWorker(
++    const GURL& scope,
++    const net::SiteForCookies& site_for_cookies,
++    const std::optional<url::Origin>& top_frame_origin,
++    const blink::StorageKey& storage_key,
++    const GURL& script_url,
++    BrowserContext* context) {
++  return solen::ExtensionsEnabled() && solen::IsExtensionURL(scope) &&
++                 !solen::IsPageOfExtension(scope)
++             ? AllowServiceWorkerResult::No()
++             : AllowServiceWorkerResult::Yes();
++}
++
+ void ShellContentBrowserClient::
+     RegisterAssociatedInterfaceBindersForServiceWorker(
+         const ServiceWorkerVersionBaseInfo& service_worker_version_info,
+@@ -1270,7 +1343,8 @@ void ShellContentBrowserClient::WillCreateURLLoaderFactory(
+     solen::WillCreateURLLoaderFactory(
+         browser_context, frame, render_process_id, type, request_initiator,
+         navigation_id, ukm_source_id, factory_builder, header_client,
+-        bypass_redirect_checks, std::move(navigation_response_task_runner));
++        bypass_redirect_checks, std::move(navigation_response_task_runner),
++        /*is_private_worker=*/isolation_info.nonce().has_value());
+   }
+ }
+ 
+@@ -1295,6 +1369,23 @@ void ShellContentBrowserClient::CreateWebSocket(
+                          user_agent, std::move(handshake_client),
+                          std::move(options.header_client));
+ }
++
++void ShellContentBrowserClient::WillCreateWebTransport(
++    int process_id,
++    int frame_routing_id,
++    const GURL& url,
++    const url::Origin& initiator_origin,
++    mojo::PendingRemote<network::mojom::WebTransportHandshakeClient>
++        handshake_client,
++    WillCreateWebTransportCallback callback) {
++  if (solen::ExtensionsEnabled()) {
++    solen::WillCreateWebTransport(process_id, frame_routing_id, url,
++                                  initiator_origin, std::move(handshake_client),
++                                  std::move(callback));
++  } else {
++    std::move(callback).Run(std::move(handshake_client), std::nullopt);
++  }
++}
+ #endif
+ 
+ void ShellContentBrowserClient::CreateFeatureListAndFieldTrials() {
+diff --git a/content/shell/browser/shell_content_browser_client.h b/content/shell/browser/shell_content_browser_client.h
+index d04265d582..eeb4c96549 100644
+--- a/content/shell/browser/shell_content_browser_client.h
++++ b/content/shell/browser/shell_content_browser_client.h
+@@ -210,6 +210,27 @@ class ShellContentBrowserClient : public ContentBrowserClient {
+       const url::Origin& top_frame_origin,
+       bool is_embedded_origin_secure) override;
+   bool ShouldUseFirstPartyStorageKey(const url::Origin& origin) override;
++  network::mojom::IPAddressSpace DetermineAddressSpaceFromURL(
++      const GURL& url) override;
++  bool ShouldInheritCrossOriginEmbedderPolicyImplicitly(
++      const GURL& url) override;
++  bool ShouldServiceWorkerInheritPolicyContainerFromCreator(
++      const GURL& url) override;
++  bool ShouldSendOutermostOriginToRenderer(
++      const url::Origin& outermost_origin) override;
++  bool IsExemptFromWindowSizeCheck(const GURL& url) override;
++  bool DoesSchemeAllowCrossOriginSharedWorker(
++      const std::string& scheme) override;
++  bool IsClipboardAllowedForServiceWorker(const url::Origin& origin) override;
++  bool AllowWorkerWriteToClipboard(const url::Origin& origin,
++                                   BrowserContext* browser_context) override;
++  AllowServiceWorkerResult AllowServiceWorker(
++      const GURL& scope,
++      const net::SiteForCookies& site_for_cookies,
++      const std::optional<url::Origin>& top_frame_origin,
++      const blink::StorageKey& storage_key,
++      const GURL& script_url,
++      BrowserContext* context) override;
+   void RegisterAssociatedInterfaceBindersForServiceWorker(
+       const ServiceWorkerVersionBaseInfo& service_worker_version_info,
+       blink::AssociatedInterfaceRegistry& associated_registry) override;
+@@ -258,6 +279,14 @@ class ShellContentBrowserClient : public ContentBrowserClient {
+       mojo::PendingRemote<network::mojom::WebSocketHandshakeClient>
+           handshake_client,
+       WebSocketOptions options) override;
++  void WillCreateWebTransport(
++      int process_id,
++      int frame_routing_id,
++      const GURL& url,
++      const url::Origin& initiator_origin,
++      mojo::PendingRemote<network::mojom::WebTransportHandshakeClient>
++          handshake_client,
++      WillCreateWebTransportCallback callback) override;
+ #endif
+ 
+   void CreateFeatureListAndFieldTrials();
+diff --git a/content/shell/browser/shell_permission_manager.cc b/content/shell/browser/shell_permission_manager.cc
+index 71ef9527ed..2bfe0e025c 100644
+--- a/content/shell/browser/shell_permission_manager.cc
++++ b/content/shell/browser/shell_permission_manager.cc
+@@ -107,10 +107,15 @@ bool IsAllowlistedPermissionType(PermissionType permission) {
+   NOTREACHED();
+ }
+ 
++bool IsPrivate(RenderFrameHost* frame) {
++  return WebContents::FromRenderFrameHost(frame)
++      ->GetPrivateSession()
++      .has_value();
++}
++
+ }  // namespace
+ 
+-ShellPermissionManager::ShellPermissionManager(bool is_private)
+-    : is_private_(is_private) {}
++ShellPermissionManager::ShellPermissionManager() = default;
+ 
+ ShellPermissionManager::~ShellPermissionManager() = default;
+ 
+@@ -135,10 +140,11 @@ void ShellPermissionManager::RequestPermissionsFromCurrentDocument(
+   // Solen: ask for the first undecided permission, then look again.
+   const GURL origin = permissions::PermissionUtil::GetLastCommittedOriginAsURL(
+       render_frame_host->GetMainFrame());
++  const bool is_private = IsPrivate(render_frame_host);
+   for (const auto& permission : request_description.permissions) {
+     const PermissionType type =
+         blink::PermissionDescriptorToPermissionType(permission);
+-    if (SolenPermissionStatus(type, origin, is_private_) ==
++    if (SolenPermissionStatus(type, origin, is_private) ==
+         blink::mojom::PermissionStatus::ASK) {
+       auto ask_rest = base::BindOnce(
+           [](base::WeakPtr<ShellPermissionManager> manager,
+@@ -196,7 +202,7 @@ bool ShellPermissionManager::IsGranted(PermissionType type,
+               type,
+               permissions::PermissionUtil::GetLastCommittedOriginAsURL(
+                   frame->GetMainFrame()),
+-              is_private_)) {
++              IsPrivate(frame))) {
+     return *status == blink::mojom::PermissionStatus::GRANTED;
+   }
+ #endif
+@@ -207,6 +213,15 @@ blink::mojom::PermissionStatus ShellPermissionManager::GetPermissionStatus(
+     const blink::mojom::PermissionDescriptorPtr& permission_descriptor,
+     const GURL& requesting_origin,
+     const GURL& embedding_origin) {
++  return StatusFor(permission_descriptor, requesting_origin, embedding_origin,
++                   /*is_private=*/false);
++}
++
++blink::mojom::PermissionStatus ShellPermissionManager::StatusFor(
++    const blink::mojom::PermissionDescriptorPtr& permission_descriptor,
++    const GURL& requesting_origin,
++    const GURL& embedding_origin,
++    bool is_private) {
+   base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
+   const auto permission_type =
+       blink::PermissionDescriptorToPermissionType(permission_descriptor);
+@@ -225,7 +240,7 @@ blink::mojom::PermissionStatus ShellPermissionManager::GetPermissionStatus(
+           SolenPermissionStatus(permission_type,
+                                 embedding_origin.is_valid() ? embedding_origin
+                                                             : requesting_origin,
+-                                is_private_)) {
++                                is_private)) {
+     return *status;
+   }
+ #endif
+@@ -253,12 +268,13 @@ PermissionResult ShellPermissionManager::GetPermissionResultForCurrentDocument(
+     bool should_include_device_status) {
+   if (render_frame_host->IsNestedWithinFencedFrame())
+     return PermissionResult(blink::mojom::PermissionStatus::DENIED);
+-  return PermissionResult(GetPermissionStatus(
++  return PermissionResult(StatusFor(
+       permission_descriptor,
+       permissions::PermissionUtil::GetLastCommittedOriginAsURL(
+           render_frame_host),
+       permissions::PermissionUtil::GetLastCommittedOriginAsURL(
+-          render_frame_host->GetMainFrame())));
++          render_frame_host->GetMainFrame()),
++      IsPrivate(render_frame_host)));
+ }
+ 
+ PermissionResult ShellPermissionManager::GetPermissionResultForWorker(
+diff --git a/content/shell/browser/shell_permission_manager.h b/content/shell/browser/shell_permission_manager.h
+index 76ef64216d..4cdde53a14 100644
+--- a/content/shell/browser/shell_permission_manager.h
++++ b/content/shell/browser/shell_permission_manager.h
+@@ -18,7 +18,7 @@ namespace content {
+ 
+ class ShellPermissionManager : public PermissionControllerDelegate {
+  public:
+-  explicit ShellPermissionManager(bool is_private = false);
++  ShellPermissionManager();
+ 
+   ShellPermissionManager(const ShellPermissionManager&) = delete;
+   ShellPermissionManager& operator=(const ShellPermissionManager&) = delete;
+@@ -54,7 +54,12 @@ class ShellPermissionManager : public PermissionControllerDelegate {
+  private:
+   bool IsGranted(blink::PermissionType type, RenderFrameHost* frame) const;
+ 
+-  const bool is_private_;
++  blink::mojom::PermissionStatus StatusFor(
++      const blink::mojom::PermissionDescriptorPtr& permission_descriptor,
++      const GURL& requesting_origin,
++      const GURL& embedding_origin,
++      bool is_private);
++
+   base::WeakPtrFactory<ShellPermissionManager> weak_factory_{this};
+ };
+ 
+diff --git a/content/shell/browser/shell_web_contents_view_delegate_ios.mm b/content/shell/browser/shell_web_contents_view_delegate_ios.mm
+index 82c058fa65..566636a1e0 100644
+--- a/content/shell/browser/shell_web_contents_view_delegate_ios.mm
++++ b/content/shell/browser/shell_web_contents_view_delegate_ios.mm
+@@ -12,7 +12,9 @@
+ #include "base/command_line.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/notimplemented.h"
++#include "base/strings/sys_string_conversions.h"
+ #include "build/build_config.h"
++#include "components/url_formatter/url_formatter.h"
+ #include "content/public/browser/context_menu_params.h"
+ #include "content/public/browser/navigation_controller.h"
+ #include "content/public/browser/render_widget_host_view.h"
+@@ -188,8 +190,8 @@ NSString* SystemText(NSString* english) {
+   }
+ 
+   NSString* title =
+-      hasLink ? [NSString
+-                    stringWithUTF8String:self->_params.link_url.spec().c_str()]
++      hasLink ? base::SysUTF16ToNSString(
++                    url_formatter::FormatUrl(self->_params.link_url))
+               : @"";
+   return [UIMenu menuWithTitle:title children:menuItems];
+ }
+diff --git a/content/shell/browser/solen_passkeys_ios.cc b/content/shell/browser/solen_passkeys_ios.cc
+new file mode 100644
+index 0000000000..419b120fdc
+--- /dev/null
++++ b/content/shell/browser/solen_passkeys_ios.cc
+@@ -0,0 +1,153 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "content/shell/browser/solen_passkeys_ios.h"
++
++#include <optional>
++#include <set>
++#include <string>
++#include <tuple>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/functional/callback_helpers.h"
++#include "base/json/json_reader.h"
++#include "base/json/json_writer.h"
++#include "base/memory/weak_ptr.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/values.h"
++#include "components/webauthn/json/value_conversions.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_authentication_request_proxy.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "content/public/browser/web_contents_user_data.h"
++#include "content/shell/browser/solen_tabs_ios.h"
++#include "third_party/blink/public/mojom/webauthn/authenticator.mojom.h"
++#include "url/origin.h"
++
++namespace content {
++
++namespace {
++
++class SolenPasskeys : public WebAuthenticationRequestProxy,
++                      public WebContentsObserver,
++                      public WebContentsUserData<SolenPasskeys> {
++ public:
++  // WebContentsObserver:
++  // The old page may be kept for going back, and its request with it.
++  void PrimaryPageChanged(Page& page) override {
++    for (const RequestId id : std::exchange(open_, {})) {
++      CancelRequest(id);
++    }
++  }
++
++  // WebAuthenticationRequestProxy:
++  bool IsActive(const url::Origin& caller_origin) override { return true; }
++  RequestId SignalCreateRequest(
++      const blink::mojom::PublicKeyCredentialCreationOptionsPtr& options,
++      CreateCallback callback) override {
++    return Ask("create", webauthn::ToValue(options),
++               &webauthn::MakeCredentialResponseFromValue, std::move(callback));
++  }
++  RequestId SignalGetRequest(
++      const blink::mojom::PublicKeyCredentialRequestOptionsPtr& options,
++      GetCallback callback) override {
++    return Ask("get", webauthn::ToValue(options),
++               &webauthn::GetAssertionResponseFromValue, std::move(callback));
++  }
++  RequestId SignalIsUvpaaRequest(IsUvpaaCallback callback) override {
++    AskForSolenPasskey(&GetWebContents(), "available", std::string(),
++                       base::BindOnce(
++                           [](IsUvpaaCallback callback, std::string answer) {
++                             std::move(callback).Run(!answer.empty());
++                           },
++                           std::move(callback)));
++    return NextId();
++  }
++  void CancelRequest(RequestId request_id) override {
++    AskForSolenPasskey(&GetWebContents(), "cancel",
++                       base::NumberToString(request_id), base::DoNothing());
++  }
++
++ private:
++  friend class WebContentsUserData<SolenPasskeys>;
++  explicit SolenPasskeys(WebContents* contents)
++      : WebContentsObserver(contents),
++        WebContentsUserData<SolenPasskeys>(*contents) {}
++
++  // Below zero: the numbers above belong to extensions.
++  static RequestId NextId() {
++    static RequestId last = 0;
++    return --last;
++  }
++
++  template <typename Convert, typename Callback>
++  RequestId Ask(const char* kind,
++                base::Value options,
++                Convert convert,
++                Callback callback) {
++    // A website inside another one signs who that is.
++    options.GetDict().Set("topOrigin", GetWebContents()
++                                           .GetPrimaryMainFrame()
++                                           ->GetLastCommittedOrigin()
++                                           .Serialize());
++    const RequestId id = NextId();
++    open_.insert(id);
++    options.GetDict().Set("solenRequest", base::NumberToString(id));
++    AskForSolenPasskey(
++        &GetWebContents(), kind,
++        base::WriteJson(options).value_or(std::string()),
++        base::BindOnce(&SolenPasskeys::Answer<Convert, Callback>,
++                       weak_factory_.GetWeakPtr(), id, convert,
++                       std::move(callback)));
++    return id;
++  }
++
++  // `answer` is the credential, or the name of an error.
++  template <typename Convert, typename Callback>
++  static void Answer(base::WeakPtr<SolenPasskeys> self,
++                     RequestId id,
++                     Convert convert,
++                     Callback callback,
++                     std::string answer) {
++    if (self) {
++      self->open_.erase(id);
++    }
++    if (std::optional<base::Value> value =
++            base::JSONReader::Read(answer, base::JSON_PARSE_RFC)) {
++      auto [response, problem] = convert(*value);
++      if (response) {
++        std::move(callback).Run(id, nullptr, std::move(response));
++        return;
++      }
++      answer = "UnknownError";
++    }
++    std::move(callback).Run(
++        id,
++        blink::mojom::WebAuthnDOMExceptionDetails::New(
++            answer.empty() ? "NotAllowedError" : answer,
++            "The operation either timed out or was not allowed."),
++        nullptr);
++  }
++
++  // Those that wait for an answer.
++  std::set<RequestId> open_;
++  base::WeakPtrFactory<SolenPasskeys> weak_factory_{this};
++
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(SolenPasskeys);
++
++}  // namespace
++
++WebAuthenticationRequestProxy* GetSolenPasskeys(RenderFrameHost* frame) {
++  WebContents* contents = WebContents::FromRenderFrameHost(frame);
++  SolenPasskeys::CreateForWebContents(contents);
++  return SolenPasskeys::FromWebContents(contents);
++}
++
++}  // namespace content
+diff --git a/content/shell/browser/solen_passkeys_ios.h b/content/shell/browser/solen_passkeys_ios.h
+new file mode 100644
+index 0000000000..e698dfd49e
+--- /dev/null
++++ b/content/shell/browser/solen_passkeys_ios.h
+@@ -0,0 +1,19 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CONTENT_SHELL_BROWSER_SOLEN_PASSKEYS_IOS_H_
++#define CONTENT_SHELL_BROWSER_SOLEN_PASSKEYS_IOS_H_
++
++namespace content {
++
++class RenderFrameHost;
++class WebAuthenticationRequestProxy;
++
++// Answers navigator.credentials with the passkeys that the interface keeps on
++// this device. The browser has checked before that the website may ask.
++WebAuthenticationRequestProxy* GetSolenPasskeys(RenderFrameHost* frame);
++
++}  // namespace content
++
++#endif  // CONTENT_SHELL_BROWSER_SOLEN_PASSKEYS_IOS_H_
+diff --git a/content/shell/browser/solen_private_session_ios.cc b/content/shell/browser/solen_private_session_ios.cc
+new file mode 100644
+index 0000000000..dc5c2391c4
+--- /dev/null
++++ b/content/shell/browser/solen_private_session_ios.cc
+@@ -0,0 +1,192 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "content/shell/browser/solen_private_session_ios.h"
++
++#include <optional>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/no_destructor.h"
++#include "base/synchronization/lock.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/task/thread_pool.h"
++#include "base/time/time.h"
++#include "content/public/browser/browser_context.h"
++#include "content/public/browser/storage_partition.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_user_data.h"
++#include "net/cookies/canonical_cookie.h"
++#include "net/cookies/cookie_partition_key.h"
++#include "services/network/public/mojom/cookie_manager.mojom.h"
++#include "third_party/blink/public/common/storage_key/storage_key.h"
++
++namespace content {
++
++namespace {
++
++// Storage is searched on several threads.
++struct Session {
++  base::Lock lock;
++  std::optional<base::UnguessableToken> token GUARDED_BY(lock);
++};
++
++Session& GetSession() {
++  static base::NoDestructor<Session> session;
++  return *session;
++}
++
++std::optional<base::UnguessableToken> CurrentToken() {
++  Session& session = GetSession();
++  base::AutoLock lock(session.lock);
++  return session.token;
++}
++
++// Exists from the first private tab until everything is known to be deleted.
++base::FilePath MarkPath(BrowserContext* context) {
++  return context->GetPath().AppendASCII("Private Session");
++}
++
++scoped_refptr<base::SequencedTaskRunner> FileRunner() {
++  static base::NoDestructor<scoped_refptr<base::SequencedTaskRunner>> runner(
++      base::ThreadPool::CreateSequencedTaskRunner(
++          {base::MayBlock(), base::TaskShutdownBehavior::BLOCK_SHUTDOWN}));
++  return *runner;
++}
++
++// Without `ended`: whatever belongs to no session that still runs.
++bool IsLeftover(const std::optional<base::UnguessableToken>& ended,
++                const blink::StorageKey& key,
++                storage::SpecialStoragePolicy*) {
++  return key.nonce() &&
++         (ended ? *key.nonce() == *ended : key.nonce() != CurrentToken());
++}
++
++void RemoveStorage(BrowserContext* context,
++                   const std::optional<base::UnguessableToken>& ended,
++                   base::OnceClosure done) {
++  context->GetDefaultStoragePartition()->ClearData(
++      StoragePartition::REMOVE_DATA_MASK_FILE_SYSTEMS |
++          StoragePartition::REMOVE_DATA_MASK_INDEXEDDB |
++          StoragePartition::REMOVE_DATA_MASK_LOCAL_STORAGE |
++          StoragePartition::REMOVE_DATA_MASK_SERVICE_WORKERS |
++          StoragePartition::REMOVE_DATA_MASK_CACHE_STORAGE |
++          StoragePartition::REMOVE_DATA_MASK_BACKGROUND_FETCH,
++      /*filter_builder=*/nullptr, base::BindRepeating(&IsLeftover, ended),
++      network::mojom::CookieDeletionFilter::New(),
++      /*perform_storage_cleanup=*/true, base::Time(), base::Time::Max(),
++      std::move(done));
++}
++
++// These are only in memory.
++void RemoveCookies(base::WeakPtr<BrowserContext> context,
++                   const base::UnguessableToken& ended,
++                   const std::vector<net::CanonicalCookie>& cookies) {
++  if (!context) {
++    return;
++  }
++  network::mojom::CookieManager* manager =
++      context->GetDefaultStoragePartition()
++          ->GetCookieManagerForBrowserProcess();
++  for (const net::CanonicalCookie& cookie : cookies) {
++    if (cookie.PartitionKey() && cookie.PartitionKey()->nonce() == ended) {
++      manager->DeleteCanonicalCookie(cookie, base::DoNothing());
++    }
++  }
++}
++
++void EndSession(base::WeakPtr<BrowserContext> context,
++                const base::UnguessableToken& ended) {
++  // The next start does it if the browser is about to end.
++  if (!context || context->ShutdownStarted()) {
++    return;
++  }
++  RemoveStorage(context.get(), ended, base::DoNothing());
++  context->GetDefaultStoragePartition()
++      ->GetCookieManagerForBrowserProcess()
++      ->GetAllCookies(base::BindOnce(&RemoveCookies, context, ended));
++}
++
++class PrivateTab : public WebContentsUserData<PrivateTab> {
++ public:
++  ~PrivateTab() override {
++    if (--count_) {
++      return;
++    }
++    const base::UnguessableToken ended = GetSolenPrivateSession();
++    {
++      Session& session = GetSession();
++      base::AutoLock lock(session.lock);
++      session.token.reset();
++    }
++    // The tab is not quite gone yet.
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&EndSession, context_, ended));
++  }
++
++ private:
++  friend class WebContentsUserData<PrivateTab>;
++  explicit PrivateTab(WebContents* web_contents)
++      : WebContentsUserData<PrivateTab>(*web_contents),
++        context_(web_contents->GetBrowserContext()->GetWeakPtr()) {
++    if (!count_++) {
++      FileRunner()->PostTask(
++          FROM_HERE,
++          base::BindOnce(
++              [](const base::FilePath& mark) { base::WriteFile(mark, ""); },
++              MarkPath(web_contents->GetBrowserContext())));
++    }
++  }
++
++  static inline int count_ = 0;
++  const base::WeakPtr<BrowserContext> context_;
++
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(PrivateTab);
++
++}  // namespace
++
++base::UnguessableToken GetSolenPrivateSession() {
++  Session& session = GetSession();
++  base::AutoLock lock(session.lock);
++  if (!session.token) {
++    session.token = base::UnguessableToken::Create();
++  }
++  return *session.token;
++}
++
++void KeepSolenPrivateSession(WebContents* web_contents) {
++  PrivateTab::CreateForWebContents(web_contents);
++}
++
++void RemoveSolenPrivateLeftovers(BrowserContext* context) {
++  FileRunner()->PostTaskAndReplyWithResult(
++      FROM_HERE, base::BindOnce(&base::PathExists, MarkPath(context)),
++      base::BindOnce(
++          [](base::WeakPtr<BrowserContext> context, bool found) {
++            if (!found || !context) {
++              return;
++            }
++            // A session that began meanwhile needs the mark again.
++            RemoveStorage(
++                context.get(), std::nullopt,
++                base::BindOnce(
++                    [](const base::FilePath& mark) {
++                      if (!CurrentToken()) {
++                        FileRunner()->PostTask(
++                            FROM_HERE,
++                            base::GetDeleteFileCallback(mark));
++                      }
++                    },
++                    MarkPath(context.get())));
++          },
++          context->GetWeakPtr()));
++}
++
++}  // namespace content
+diff --git a/content/shell/browser/solen_private_session_ios.h b/content/shell/browser/solen_private_session_ios.h
+new file mode 100644
+index 0000000000..2b9fc87a23
+--- /dev/null
++++ b/content/shell/browser/solen_private_session_ios.h
+@@ -0,0 +1,29 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CONTENT_SHELL_BROWSER_SOLEN_PRIVATE_SESSION_IOS_H_
++#define CONTENT_SHELL_BROWSER_SOLEN_PRIVATE_SESSION_IOS_H_
++
++#include "base/unguessable_token.h"
++
++namespace content {
++
++class BrowserContext;
++class WebContents;
++
++// What the open tabs of private mode share, see
++// WebContents::GetPrivateSession(). The first of them starts a new one.
++base::UnguessableToken GetSolenPrivateSession();
++
++// The session lasts as long as one of its tabs. Then everything that websites
++// stored in it is deleted.
++void KeepSolenPrivateSession(WebContents* web_contents);
++
++// iOS ends apps without a word. At the next start this deletes what a private
++// session left.
++void RemoveSolenPrivateLeftovers(BrowserContext* context);
++
++}  // namespace content
++
++#endif  // CONTENT_SHELL_BROWSER_SOLEN_PRIVATE_SESSION_IOS_H_
+diff --git a/content/shell/browser/solen_services_ios.mm b/content/shell/browser/solen_services_ios.mm
+index e7f5f63ace..4f849c3dbd 100644
+--- a/content/shell/browser/solen_services_ios.mm
++++ b/content/shell/browser/solen_services_ios.mm
+@@ -593,7 +593,7 @@ void ContinueMedia(base::WeakPtr<WebContents> contents,
+   open.pop_back();
+   const GURL origin = request.url_origin.GetURL();
+   const auto status = SolenPermissionStatus(
+-      type, origin, contents->GetBrowserContext()->IsOffTheRecord());
++      type, origin, contents->GetPrivateSession().has_value());
+   auto next = base::BindOnce(&ContinueMedia, contents, request,
+                              std::move(callback), std::move(open));
+   auto system = base::BindOnce(
+diff --git a/content/shell/browser/solen_tabs_ios.h b/content/shell/browser/solen_tabs_ios.h
+index 70b49f9430..fc85dfaff7 100644
+--- a/content/shell/browser/solen_tabs_ios.h
++++ b/content/shell/browser/solen_tabs_ios.h
+@@ -81,6 +81,15 @@ void AskSolenForFile(WebContents* contents,
+                      bool change,
+                      base::OnceCallback<void(bool allowed)> callback);
+ 
++// `kind` is "create" or "get", with the options of navigator.credentials as
++// JSON, or "available". The answer comes later, never from within the call: the
++// credential as JSON, or the name of an error, empty if the user did not want.
++// "cancel" ends the question whose "solenRequest" is in `options`.
++void AskForSolenPasskey(WebContents* contents,
++                        const std::string& kind,
++                        const std::string& options,
++                        base::OnceCallback<void(std::string answer)> callback);
++
+ std::unique_ptr<LoginDelegate> CreateSolenLogin(
+     WebContents* contents,
+     const net::AuthChallengeInfo& info,
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index 7beaaae1d9..ae359c60fb 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -18,6 +18,7 @@
+ #include "base/files/file_path.h"
+ #include "base/containers/span.h"
+ #include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
+ #include "base/json/json_writer.h"
+ #include "base/logging.h"
+ #include "base/memory/raw_ptr.h"
+@@ -43,6 +44,7 @@
+ #include "content/public/browser/devtools_agent_host.h"
+ #include "content/public/browser/devtools_agent_host_client.h"
+ #include "content/public/browser/document_service.h"
++#include "content/public/browser/download_item_utils.h"
+ #include "content/public/browser/download_manager.h"
+ #include "content/public/browser/host_zoom_map.h"
+ #include "content/public/browser/media_session.h"
+@@ -65,6 +67,7 @@
+ #include "content/shell/browser/shell_browser_context.h"
+ #include "content/shell/browser/shell_content_browser_client.h"
+ #include "content/shell/common/solen_printer.mojom.h"
++#include "content/shell/browser/solen_private_session_ios.h"
+ #include "content/shell/browser/solen_services_ios.h"
+ #import "content/shell/browser/solen_ui_api.h"
+ #include "extensions/buildflags/buildflags.h"
+@@ -123,6 +126,8 @@
+ @property(nonatomic) BOOL crashed;
+ // The address of a page that was removed because it needed too much memory.
+ @property(nonatomic, copy) NSString* removedAddress;
++// How much a private tab is zoomed. The level of a website holds for all tabs.
++@property(nonatomic) double privateZoom;
+ @property(nonatomic) NSInteger failure;
+ // The site and its wrong certificate, if a person may accept it.
+ @property(nonatomic, copy) NSString* wrongCertificate;
+@@ -193,6 +198,11 @@ class TabObserver : public WebContentsObserver {
+           tab_.wrongCertificate = nil;
+         }
+         tab_.icon = nil;
++        if (tab_.isPrivate) {
++          HostZoomMap::GetForWebContents(web_contents())
++              ->SetTemporaryZoomLevel(handle->GetRenderFrameHost()->GetGlobalId(),
++                                      tab_.privateZoom);
++        }
+         // Every page begins with the bar.
+         [tab_ showBar:YES animated:YES];
+       }
+@@ -269,6 +279,8 @@ class TabObserver : public WebContentsObserver {
+             tab));
+   }
+ 
++  void OnAudioStateChanged(bool audible) override { [tab_ changed]; }
++
+  private:
+   void UpdatePlaying() {
+     tab_.playing = players_ > 0;
+@@ -536,6 +548,7 @@ void SolenDownloadChanged(const download::DownloadItem& item) {
+       break;
+   }
+   const base::FilePath path = item.GetTargetFilePath();
++  WebContents* contents = DownloadItemUtils::GetWebContents(&item);
+   [GetUi().ui downloadDidChange:@{
+     @"id" : base::SysUTF8ToNSString(item.GetGuid()),
+     @"name" : base::SysUTF8ToNSString(path.BaseName().value()),
+@@ -547,6 +560,7 @@ void SolenDownloadChanged(const download::DownloadItem& item) {
+     @"received" : @(item.GetReceivedBytes()),
+     @"total" : @(item.GetTotalBytes()),
+     @"state" : state,
++    @"private" : @(contents && contents->GetPrivateSession()),
+   }];
+ }
+ 
+@@ -641,7 +655,9 @@ std::optional<blink::mojom::PermissionStatus> SolenPermissionStatus(
+   if (!name || !HasSolenUI()) {
+     return std::nullopt;
+   }
+-  if (solen::ExtensionsEnabled()) {
++  // Private mode has no notifications, whatever an extension says.
++  if (solen::ExtensionsEnabled() &&
++      !(is_private && type == blink::PermissionType::NOTIFICATIONS)) {
+     if (const std::optional<bool> allowed =
+             solen::ContentSettingFor(type, origin)) {
+       return *allowed ? blink::mojom::PermissionStatus::GRANTED
+@@ -692,6 +708,31 @@ void AskSolenPermission(WebContents* contents,
+          }];
+ }
+ 
++void AskForSolenPasskey(WebContents* contents,
++                        const std::string& kind,
++                        const std::string& options,
++                        base::OnceCallback<void(std::string answer)> callback) {
++  __block base::OnceCallback<void(std::string)> done = std::move(callback);
++  void (^completion)(NSString*) = ^(NSString* answer) {
++    const std::string text = base::SysNSStringToUTF8(answer);
++    dispatch_async(dispatch_get_main_queue(), ^{
++      if (done) {
++        std::move(done).Run(text);
++      }
++    });
++  };
++  SolenTabImpl* tab = TabFor(contents);
++  if (!tab || ![GetUi().ui respondsToSelector:@selector
++                           (tab:passkey:options:completion:)]) {
++    completion(nil);
++    return;
++  }
++  [GetUi().ui tab:tab
++          passkey:base::SysUTF8ToNSString(kind)
++          options:base::SysUTF8ToNSString(options)
++       completion:completion];
++}
++
+ void AskSolenForFile(WebContents* contents,
+                      const GURL& origin,
+                      const std::string& name,
+@@ -1070,6 +1111,7 @@ void LoadPicture(RenderFrameHost* frame,
+   mojo::Remote<content::mojom::SolenPrinter> _printer;
+   // Only while the interface hears about its window.print().
+   raw_ptr<content::RenderFrameHost> _printingFrame;
++  base::ScopedClosureRunner _awake;
+ }
+ 
+ @synthesize desktopSite = _desktopSite;
+@@ -1132,7 +1174,7 @@ void LoadPicture(RenderFrameHost* frame,
+ }
+ 
+ - (BOOL)isPrivate {
+-  return _shell && [self contents]->GetBrowserContext()->IsOffTheRecord();
++  return _shell && [self contents]->GetPrivateSession().has_value();
+ }
+ 
+ - (BOOL)loading {
+@@ -1285,10 +1327,41 @@ void LoadPicture(RenderFrameHost* frame,
+ }
+ 
+ - (void)setZoom:(double)zoom {
+-  if (_shell && zoom > 0) {
+-    content::HostZoomMap::SetZoomLevel([self contents],
+-                                       blink::ZoomFactorToZoomLevel(zoom));
++  if (!_shell || zoom <= 0) {
++    return;
++  }
++  const double level = blink::ZoomFactorToZoomLevel(zoom);
++  if (self.isPrivate) {
++    self.privateZoom = level;
++    content::HostZoomMap::GetForWebContents([self contents])
++        ->SetTemporaryZoomLevel(
++            [self contents]->GetPrimaryMainFrame()->GetGlobalId(), level);
++  } else {
++    content::HostZoomMap::SetZoomLevel([self contents], level);
++  }
++}
++
++- (BOOL)staysAwake {
++  return !!_awake;
++}
++
++- (void)setStaysAwake:(BOOL)staysAwake {
++  if (!_shell || staysAwake == self.staysAwake) {
++    return;
+   }
++  if (staysAwake) {
++    // As for a page that is recorded: it knows that it is hidden, but its
++    // timers are not slowed down.
++    _awake = [self contents]->IncrementCapturerCount(
++        gfx::Size(), /*stay_hidden=*/true, /*stay_awake=*/false,
++        /*is_activity=*/false);
++  } else {
++    _awake.RunAndReset();
++  }
++}
++
++- (BOOL)audible {
++  return _shell && [self contents]->IsCurrentlyAudible();
+ }
+ 
+ - (BOOL)muted {
+@@ -1520,15 +1593,13 @@ void LoadPicture(RenderFrameHost* frame,
+   content::Ui& ui = content::GetUi();
+   content::BrowserContext* context =
+       content::ShellContentBrowserClient::Get()->browser_context();
+-  if (isPrivate) {
+-    context = content::ShellContentBrowserClient::Get()
+-                  ->off_the_record_browser_context();
+-  }
+   GURL url(base::SysNSStringToUTF8(address));
+   ui.opening = true;
+   content::Shell* shell = content::Shell::CreateNewWindow(
+       context, url.is_valid() ? url : GURL("about:blank"), nullptr,
+-      gfx::Size());
++      gfx::Size(),
++      isPrivate ? std::make_optional(content::GetSolenPrivateSession())
++                : std::nullopt);
+   ui.opening = false;
+   return content::TabFor(shell);
+ }
+@@ -1652,6 +1723,17 @@ void LoadPicture(RenderFrameHost* frame,
+   }
+ }
+ 
++- (BOOL)hasOffscreenPage:(NSString*)extensionId {
++  return solen::ExtensionsEnabled() &&
++         solen::HasOffscreenPage(base::SysNSStringToUTF8(extensionId));
++}
++
++- (void)setExtension:(NSString*)extensionId private:(BOOL)allowed {
++  if (solen::ExtensionsEnabled()) {
++    solen::SetExtensionPrivate(base::SysNSStringToUTF8(extensionId), allowed);
++  }
++}
++
+ - (void)setExtension:(NSString*)extensionId userScripts:(BOOL)allowed {
+   if (solen::ExtensionsEnabled()) {
+     solen::SetExtensionUserScripts(base::SysNSStringToUTF8(extensionId),
+diff --git a/content/shell/browser/solen_ui_api.h b/content/shell/browser/solen_ui_api.h
+index 248f9bcb66..11e0f08d4a 100644
+--- a/content/shell/browser/solen_ui_api.h
++++ b/content/shell/browser/solen_ui_api.h
+@@ -39,7 +39,7 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ // The page's process or renderer is gone; reload brings it back.
+ @property(nonatomic, readonly) BOOL crashed;
+ @property(nonatomic) BOOL desktopSite;
+-// The id chrome.tabs uses; -1 for private tabs and extension pages.
++// The id chrome.tabs uses; -1 for extension pages.
+ @property(nonatomic, readonly) NSInteger tabId;
+ // Wanted size of an extension popup, else zero.
+ @property(nonatomic, readonly) CGSize contentSize;
+@@ -72,6 +72,10 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ // 1 is the normal size; holds for every page of the website until Solen ends.
+ @property(nonatomic) double zoom;
+ @property(nonatomic) BOOL muted;
++// Goes on at full speed while it is hidden.
++@property(nonatomic) BOOL staysAwake;
++// There is sound, muted or not. A page that plays may be silent.
++@property(nonatomic, readonly) BOOL audible;
+ // Runs beside the page's own scripts, which cannot see it, and answers with the
+ // value of the last expression as JSON.
+ - (void)runScript:(NSString*)script
+@@ -107,6 +111,8 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ @protocol SolenEngine <NSObject>
+ @property(nonatomic, readonly) NSInteger version;
+ @property(nonatomic, readonly) NSString* engineVersion;
++// Private tabs have cookies, storage and caches of their own, which are the same
++// for all of them and vanish with the last one.
+ - (id<SolenTab>)openTab:(NSString*)address private:(BOOL)isPrivate;
+ // Cookies, storage and cache of the normal tabs.
+ - (void)clearBrowsingData:(void (^)(void))completion;
+@@ -125,7 +131,7 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ //
+ // One dictionary per installed extension: id, name, version, description,
+ // enabled (NSNumber), manifest (JSON text), path (folder), fromStore
+-// (NSNumber).
++// (NSNumber), private (NSNumber: may see the tabs of private mode).
+ @property(nonatomic, readonly)
+     NSArray<NSDictionary<NSString*, id>*>* extensions;
+ // `path`: a .crx, a .zip or an unpacked folder. `expectedId` nil accepts any.
+@@ -137,7 +143,11 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ - (void)setExtension:(NSString*)extensionId enabled:(BOOL)enabled;
+ // chrome.userScripts, for scripts that the user gave to the extension.
+ - (void)setExtension:(NSString*)extensionId userScripts:(BOOL)allowed;
++// Private mode. Starts the extension anew.
++- (void)setExtension:(NSString*)extensionId private:(BOOL)allowed;
+ - (void)removeExtension:(NSString*)extensionId;
++// It has made an invisible page for work that takes longer.
++- (BOOL)hasOffscreenPage:(NSString*)extensionId;
+ // `arguments`: a JSON array. `extensionId` nil: every extension that listens.
+ // `url` nil: no host check.
+ - (void)sendExtensionEvent:(NSString*)name
+@@ -227,7 +237,7 @@ typedef NS_ENUM(NSInteger, SolenFiles) {
+ - (void)tab:(id<SolenTab>)tab barShown:(CGFloat)part;
+ // While something is downloaded: id, name, path, address, original (the address
+ // before redirects), referrer, type (all text), received,
+-// total (bytes, 0 if unknown), and state: "running", "paused", "done",
++// total (bytes, 0 if unknown), private (NSNumber) and state: "running", "paused", "done",
+ // "interrupted" (can be resumed), "failed" or "cancelled".
+ - (void)downloadDidChange:(NSDictionary<NSString*, id>*)download;
+ // A page asks for files. `types`: identifiers of uniform types, empty for all.
+@@ -238,6 +248,14 @@ typedef NS_ENUM(NSInteger, SolenFiles) {
+                name:(NSString*)name
+             inPlace:(BOOL)inPlace
+          completion:(void (^)(NSArray<NSURL*>* files))completion;
++// navigator.credentials: "create" or "get" with its options as JSON, or
++// "available" if passkeys can be kept. The answer is the credential as JSON,
++// the name of an error, or nil. "cancel": the page does not want an answer any
++// more to the request with the number `options`, its "solenRequest".
++- (void)tab:(id<SolenTab>)tab
++       passkey:(NSString*)kind
++       options:(NSString*)options
++    completion:(void (^)(NSString* _Nullable answer))completion;
+ // The page called window.print(). A printOnPaper: from within this call prints
+ // the frame that did.
+ - (void)tabWantsToPrint:(id<SolenTab>)tab;
+diff --git a/extensions/browser/api/messaging/message_service.cc b/extensions/browser/api/messaging/message_service.cc
+index be635f9347..202fdb1dd3 100644
+--- a/extensions/browser/api/messaging/message_service.cc
++++ b/extensions/browser/api/messaging/message_service.cc
+@@ -693,6 +693,13 @@ void MessageService::OpenChannelToExtension(
+           include_guest_process_info, std::move(open_channel_tracking_ids));
+   pending_incognito_channels_[params->receiver_port_id.GetChannelId()] =
+       PendingMessagesQueue();
++  // Solen: a page in private mode reaches only extensions allowed there.
++  if (source_contents && source_contents->GetPrivateSession() &&
++      relationship != MessagingEndpoint::Relationship::kInternal &&
++      !util::IsIncognitoEnabled(target_extension_id, context)) {
++    OnOpenChannelAllowed(std::move(params), false);
++    return;
++  }
+   if (context->IsOffTheRecord() &&
+       !util::IsIncognitoEnabled(target_extension_id, context)) {
+     // Give the user a chance to accept an incognito connection from the web if
+@@ -875,6 +882,11 @@ void MessageService::OpenChannelToTabImpl(
+       ExtensionsBrowserClient::Get()->IsSameContext(source_context, context_));
+   content::WebContents* receiver_contents =
+       messaging_delegate_->GetWebContentsByTabId(source_context, tab_id);
++  // Solen: nor is there a tab of private mode for others than allowed ones.
++  if (receiver_contents && receiver_contents->GetPrivateSession() &&
++      !util::IsIncognitoEnabled(extension_id, source_context)) {
++    receiver_contents = nullptr;
++  }
+   if (!receiver_contents || receiver_contents->GetController().NeedsReload()) {
+     // The tab isn't loaded yet. Don't attempt to connect.
+     opener_port->DispatchOnDisconnect(kReceivingEndDoesntExistError);
+diff --git a/extensions/browser/api/web_request/extension_web_request_event_router.cc b/extensions/browser/api/web_request/extension_web_request_event_router.cc
+index 72bb4b4cae..0c64aee498 100644
+--- a/extensions/browser/api/web_request/extension_web_request_event_router.cc
++++ b/extensions/browser/api/web_request/extension_web_request_event_router.cc
+@@ -999,7 +999,8 @@ int WebRequestEventRouter::OnBeforeRequest(
+       request->id, base::TimeTicks::Now(), has_listener,
+       HasExtraHeadersListenerForRequest(browser_context, request));
+ 
+-  const bool is_incognito_context = browser_context->IsOffTheRecord();
++  const bool is_incognito_context =
++      browser_context->IsOffTheRecord() || request->is_private;
+ 
+   // Whether to initialized `blocked_requests_`.
+   bool initialize_blocked_requests = false;
+@@ -1176,7 +1177,8 @@ int WebRequestEventRouter::OnBeforeSendHeaders(
+   BlockedRequest& blocked_request =
+       GetOrAddBlockedRequest(browser_context, request->id);
+   blocked_request.event = EventTypes::kOnBeforeSendHeaders;
+-  blocked_request.is_incognito |= browser_context->IsOffTheRecord();
++  blocked_request.is_incognito |=
++      browser_context->IsOffTheRecord() || request->is_private;
+   blocked_request.request = request;
+   blocked_request.before_send_headers_callback = std::move(callback);
+   blocked_request.request_headers = headers;
+@@ -1233,7 +1235,8 @@ int WebRequestEventRouter::OnHeadersReceived(
+   }
+ 
+   bool initialize_blocked_requests = false;
+-  const bool is_incognito_context = browser_context->IsOffTheRecord();
++  const bool is_incognito_context =
++      browser_context->IsOffTheRecord() || request->is_private;
+ 
+   CHECK(request->dnr_actions);
+ 
+@@ -1428,7 +1431,8 @@ WebRequestEventRouter::OnAuthRequired(content::BrowserContext* browser_context,
+     BlockedRequest& blocked_request =
+         GetOrAddBlockedRequest(browser_context, request->id);
+     blocked_request.event = EventTypes::kOnAuthRequired;
+-    blocked_request.is_incognito |= browser_context->IsOffTheRecord();
++    blocked_request.is_incognito |=
++        browser_context->IsOffTheRecord() || request->is_private;
+     blocked_request.request = request;
+     blocked_request.auth_callback = std::move(callback);
+     blocked_request.auth_credentials = credentials;
+@@ -1659,7 +1663,8 @@ bool WebRequestEventRouter::DispatchEvent(
+     BlockedRequest& blocked_request =
+         GetOrAddBlockedRequest(browser_context, request->id);
+     blocked_request.request = request;
+-    blocked_request.is_incognito |= browser_context->IsOffTheRecord();
++    blocked_request.is_incognito |=
++        browser_context->IsOffTheRecord() || request->is_private;
+     blocked_request.num_blocking_sources += num_blocking_sources;
+     blocked_request.blocking_time = base::Time::Now();
+     return true;
+@@ -2793,8 +2798,8 @@ bool WebRequestEventRouter::HasExtraHeadersListenerForRequest(
+   // Check declarative net request API rulesets.
+   return declarative_net_request::RulesMonitorService::Get(browser_context)
+       ->ruleset_manager()
+-      ->HasExtraHeadersMatcherForRequest(*request,
+-                                         browser_context->IsOffTheRecord());
++      ->HasExtraHeadersMatcherForRequest(
++          *request, browser_context->IsOffTheRecord() || request->is_private);
+ }
+ 
+ bool WebRequestEventRouter::HasSecurityInfoListenerForRequest(
+@@ -3110,6 +3115,12 @@ bool WebRequestEventRouter::ListenerMatchesRequest(
+     return false;
+   }
+ 
++  // Solen: tabs of private mode share the browser context with the others.
++  if (request.is_private &&
++      !util::IsIncognitoEnabled(listener.id.extension_id, &browser_context)) {
++    return false;
++  }
++
+   // NOTE: keep the following filter matching logic in sync with the renderer
+   // side in `WebRequestNatives::GetMatchingListeners()`.
+   if (!listener.filter.urls.is_empty() &&
+@@ -3466,7 +3477,8 @@ bool WebRequestEventRouter::ProcessDeclarativeRules(
+         GetOrAddBlockedRequest(browser_context, request->id);
+     blocked_request.num_blocking_sources++;
+     blocked_request.request = request;
+-    blocked_request.is_incognito |= browser_context->IsOffTheRecord();
++    blocked_request.is_incognito |=
++        browser_context->IsOffTheRecord() || request->is_private;
+     blocked_request.blocking_time = base::Time::Now();
+     blocked_request.original_response_headers = original_response_headers;
+     return true;
+diff --git a/extensions/browser/api/web_request/web_request_api.cc b/extensions/browser/api/web_request/web_request_api.cc
+index 55ebd64c1f..1ae8b90d7d 100644
+--- a/extensions/browser/api/web_request/web_request_api.cc
++++ b/extensions/browser/api/web_request/web_request_api.cc
+@@ -789,11 +789,13 @@ bool WebRequestAPI::MaybeProxyURLLoaderFactory(
+     mojo::PendingRemote<network::mojom::TrustedURLLoaderHeaderClient>*
+         header_client,
+     scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
+-    const url::Origin& request_initiator) {
++    const url::Origin& request_initiator,
++    bool is_private_worker) {
+   const ProxyDecision decision = MaybeProxyURLLoaderFactoryInternal(
+       browser_context, frame, render_process_id, type, navigation_id,
+       ukm_source_id, factory_builder, header_client,
+-      std::move(navigation_response_task_runner), request_initiator);
++      std::move(navigation_response_task_runner), request_initiator,
++      is_private_worker);
+   base::UmaHistogramEnumeration("Extensions.WebRequest.ProxyDecision2",
+                                 decision);
+   const size_t kMaxCount = 10u;
+@@ -844,7 +846,8 @@ WebRequestAPI::ProxyDecision WebRequestAPI::MaybeProxyURLLoaderFactoryInternal(
+     mojo::PendingRemote<network::mojom::TrustedURLLoaderHeaderClient>*
+         header_client,
+     scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
+-    const url::Origin& request_initiator) {
++    const url::Origin& request_initiator,
++    bool is_private_worker) {
+   DCHECK_CURRENTLY_ON(BrowserThread::UI);
+ 
+   ProxyDecision decision = ProxyDecision::kWillNotProxy;
+@@ -911,7 +914,10 @@ WebRequestAPI::ProxyDecision WebRequestAPI::MaybeProxyURLLoaderFactoryInternal(
+       &request_id_generator_, std::move(navigation_ui_data),
+       std::move(navigation_id), ukm_source_id, factory_builder,
+       std::move(header_client_receiver), proxies_.get(), type,
+-      std::move(navigation_response_task_runner));
++      std::move(navigation_response_task_runner),
++      is_private_worker || (frame && content::WebContents::FromRenderFrameHost(
++                                         frame)
++                                         ->GetPrivateSession()));
+   return decision;
+ }
+ 
+diff --git a/extensions/browser/api/web_request/web_request_api.h b/extensions/browser/api/web_request/web_request_api.h
+index 9a60924e35..ebad90bbb2 100644
+--- a/extensions/browser/api/web_request/web_request_api.h
++++ b/extensions/browser/api/web_request/web_request_api.h
+@@ -244,7 +244,8 @@ class WebRequestAPI : public BrowserContextKeyedAPI,
+       mojo::PendingRemote<network::mojom::TrustedURLLoaderHeaderClient>*
+           header_client,
+       scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
+-      const url::Origin& request_initiator = url::Origin());
++      const url::Origin& request_initiator = url::Origin(),
++      bool is_private_worker = false);
+ 
+   // Any request which requires authentication to complete will be bounced
+   // through this method.
+@@ -393,7 +394,8 @@ class WebRequestAPI : public BrowserContextKeyedAPI,
+       mojo::PendingRemote<network::mojom::TrustedURLLoaderHeaderClient>*
+           header_client,
+       scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
+-      const url::Origin& request_initiator = url::Origin());
++      const url::Origin& request_initiator = url::Origin(),
++      bool is_private_worker = false);
+ 
+   // Returns true if the given `render_frame_host` is a guest frame embedded by
+   // a WebUI that has access to the `webRequestInternal` API.
+diff --git a/extensions/browser/api/web_request/web_request_info.cc b/extensions/browser/api/web_request/web_request_info.cc
+index fa2ae30564..18f8ff1872 100644
+--- a/extensions/browser/api/web_request/web_request_info.cc
++++ b/extensions/browser/api/web_request/web_request_info.cc
+@@ -372,7 +372,8 @@ WebRequestInfo::WebRequestInfo(WebRequestInfoInitParams params)
+       is_service_worker_script(params.is_service_worker_script),
+       navigation_id(std::move(params.navigation_id)),
+       parent_routing_id(params.parent_routing_id),
+-      is_privileged(params.is_privileged) {}
++      is_privileged(params.is_privileged),
++      is_private(params.is_private) {}
+ 
+ WebRequestInfo::~WebRequestInfo() = default;
+ 
+diff --git a/extensions/browser/api/web_request/web_request_info.h b/extensions/browser/api/web_request/web_request_info.h
+index 9e7cd68392..b1e8bc58d8 100644
+--- a/extensions/browser/api/web_request/web_request_info.h
++++ b/extensions/browser/api/web_request/web_request_info.h
+@@ -80,6 +80,9 @@ struct WebRequestInfoInitParams {
+   content::GlobalRenderFrameHostId parent_routing_id;
+   bool is_privileged = false;
+ 
++  // Solen: whether it belongs to a tab of private mode.
++  bool is_private = false;
++
+  private:
+   void InitializeWebViewAndFrameData(
+       const ExtensionNavigationUIData* navigation_ui_data);
+@@ -214,6 +217,10 @@ struct WebRequestInfo {
+   // since a navigation may have no live renderer process to consult later.
+   const bool is_privileged;
+ 
++  // Solen: whether it belongs to a tab of private mode. Then only extensions
++  // that the user allowed there may see it.
++  const bool is_private;
++
+   // For SecurityInfo object.
+   std::optional<net::SSLInfo> ssl_info;
+ };
+diff --git a/extensions/browser/api/web_request/web_request_proxying_url_loader_factory.cc b/extensions/browser/api/web_request/web_request_proxying_url_loader_factory.cc
+index e2e322de08..39bafe9136 100644
+--- a/extensions/browser/api/web_request/web_request_proxying_url_loader_factory.cc
++++ b/extensions/browser/api/web_request/web_request_proxying_url_loader_factory.cc
+@@ -284,7 +284,7 @@ void WebRequestProxyingURLLoaderFactory::InProgressRequest::
+   network::ResourceRequest request_for_info = request_;
+   request_for_info.request_initiator = original_initiator_;
+   // TODO(crbug.com/379869738): Port render_process_id_ to ChildProcessId.
+-  info_.emplace(WebRequestInfoInitParams(
++  WebRequestInfoInitParams params(
+       profile_request_id_,
+       content::GlobalRenderFrameHostId(factory_->render_process_id_,
+                                        frame_routing_id_),
+@@ -294,7 +294,9 @@ void WebRequestProxyingURLLoaderFactory::InProgressRequest::
+           : nullptr,
+       request_for_info, factory_->IsForDownload(),
+       !(options_ & network::mojom::kURLLoadOptionSynchronous),
+-      factory_->IsForServiceWorkerScript(), factory_->navigation_id_));
++      factory_->IsForServiceWorkerScript(), factory_->navigation_id_);
++  params.is_private = factory_->is_private_;
++  info_.emplace(std::move(params));
+ 
+   // The value of `has_any_extra_headers_listeners_` is constant for the
+   // lifetime of InProgressRequest and determines whether the request is made
+@@ -1584,7 +1586,8 @@ WebRequestProxyingURLLoaderFactory::WebRequestProxyingURLLoaderFactory(
+         header_client_receiver,
+     WebRequestAPI::ProxySet* proxies,
+     content::ContentBrowserClient::URLLoaderFactoryType loader_factory_type,
+-    scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner)
++    scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
++    bool is_private)
+     : browser_context_(browser_context),
+       render_process_id_(render_process_id),
+       frame_routing_id_(frame_routing_id),
+@@ -1594,6 +1597,7 @@ WebRequestProxyingURLLoaderFactory::WebRequestProxyingURLLoaderFactory(
+       navigation_id_(std::move(navigation_id)),
+       proxies_(proxies),
+       loader_factory_type_(loader_factory_type),
++      is_private_(is_private),
+       ukm_source_id_(ukm_source_id),
+       navigation_response_task_runner_(
+           std::move(navigation_response_task_runner)) {
+@@ -1640,7 +1644,8 @@ void WebRequestProxyingURLLoaderFactory::StartProxying(
+         header_client_receiver,
+     WebRequestAPI::ProxySet* proxies,
+     content::ContentBrowserClient::URLLoaderFactoryType loader_factory_type,
+-    scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner) {
++    scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
++    bool is_private) {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+ 
+   TRACE_EVENT("extensions",
+@@ -1651,7 +1656,7 @@ void WebRequestProxyingURLLoaderFactory::StartProxying(
+       request_id_generator, std::move(navigation_ui_data),
+       std::move(navigation_id), ukm_source_id, factory_builder,
+       std::move(header_client_receiver), proxies, loader_factory_type,
+-      std::move(navigation_response_task_runner));
++      std::move(navigation_response_task_runner), is_private);
+ 
+   proxies->AddProxy(std::move(proxy));
+ }
+diff --git a/extensions/browser/api/web_request/web_request_proxying_url_loader_factory.h b/extensions/browser/api/web_request/web_request_proxying_url_loader_factory.h
+index 4cb84b2ddf..e56d905913 100644
+--- a/extensions/browser/api/web_request/web_request_proxying_url_loader_factory.h
++++ b/extensions/browser/api/web_request/web_request_proxying_url_loader_factory.h
+@@ -351,7 +351,8 @@ class WebRequestProxyingURLLoaderFactory
+           header_client_receiver,
+       WebRequestAPI::ProxySet* proxies,
+       content::ContentBrowserClient::URLLoaderFactoryType loader_factory_type,
+-      scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner);
++      scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
++      bool is_private);
+ 
+   WebRequestProxyingURLLoaderFactory(
+       const WebRequestProxyingURLLoaderFactory&) = delete;
+@@ -374,7 +375,8 @@ class WebRequestProxyingURLLoaderFactory
+           header_client_receiver,
+       WebRequestAPI::ProxySet* proxies,
+       content::ContentBrowserClient::URLLoaderFactoryType loader_factory_type,
+-      scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner);
++      scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
++      bool is_private);
+ 
+   // network::mojom::URLLoaderFactory:
+   void CreateLoaderAndStart(
+@@ -454,6 +456,8 @@ class WebRequestProxyingURLLoaderFactory
+ 
+   const content::ContentBrowserClient::URLLoaderFactoryType
+       loader_factory_type_;
++  // Solen: whether the requests belong to a tab of private mode.
++  const bool is_private_;
+   // A UKM source ID to attribute activity to.
+   ukm::SourceIdObj ukm_source_id_;
+ 
+diff --git a/extensions/browser/api/web_request/web_request_proxying_websocket.cc b/extensions/browser/api/web_request/web_request_proxying_websocket.cc
+index e792bd83a6..70200b682b 100644
+--- a/extensions/browser/api/web_request/web_request_proxying_websocket.cc
++++ b/extensions/browser/api/web_request/web_request_proxying_websocket.cc
+@@ -10,6 +10,8 @@
+ #include "base/strings/stringprintf.h"
+ #include "components/keyed_service/content/browser_context_keyed_service_shutdown_notifier_factory.h"
+ #include "content/public/browser/browser_thread.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
+ #include "extensions/browser/api/web_request/extension_web_request_event_router.h"
+ #include "extensions/browser/api/web_request/permission_helper.h"
+ #include "extensions/browser/api/web_request/web_request_api.h"
+@@ -57,6 +59,26 @@ class ShutdownNotifierFactory
+ 
+ }  // namespace
+ 
++namespace {
++
++WebRequestInfoInitParams ParamsFor(
++    uint64_t request_id,
++    const content::GlobalRenderFrameHostId& frame_id,
++    const network::ResourceRequest& request) {
++  WebRequestInfoInitParams params(request_id, frame_id, nullptr, request,
++                                  /*is_download=*/false,
++                                  /*is_async=*/true,
++                                  /*is_service_worker_script=*/false,
++                                  /*navigation_id=*/std::nullopt);
++  content::RenderFrameHost* frame = content::RenderFrameHost::FromID(frame_id);
++  params.is_private =
++      frame && content::WebContents::FromRenderFrameHost(frame)
++                   ->GetPrivateSession();
++  return params;
++}
++
++}  // namespace
++
+ WebRequestProxyingWebSocket::WebRequestProxyingWebSocket(
+     WebSocketFactory factory,
+     const network::ResourceRequest& request,
+@@ -79,15 +101,10 @@ WebRequestProxyingWebSocket::WebRequestProxyingWebSocket(
+       has_extra_headers_(has_extra_headers),
+       has_security_info_(has_security_info),
+       // TODO(crbug.com/379869738): Port process_id to ChildProcessId.
+-      info_(WebRequestInfoInitParams(
++      info_(ParamsFor(
+           request_id_generator->Generate(IPC::mojom::kRoutingIdNone, 0),
+           content::GlobalRenderFrameHostId(process_id, render_frame_id),
+-          nullptr,
+-          request,
+-          /*is_download=*/false,
+-          /*is_async=*/true,
+-          /*is_service_worker_script=*/false,
+-          /*navigation_id=*/std::nullopt)),
++          request)),
+       proxies_(proxies) {
+   // base::Unretained is safe here because the callback will be canceled when
+   // |shutdown_notifier_subscription_| is destroyed, and |proxies_| owns this.
+diff --git a/extensions/browser/api/web_request/web_request_proxying_webtransport.cc b/extensions/browser/api/web_request/web_request_proxying_webtransport.cc
+index 966201230d..2cb36990e0 100644
+--- a/extensions/browser/api/web_request/web_request_proxying_webtransport.cc
++++ b/extensions/browser/api/web_request/web_request_proxying_webtransport.cc
+@@ -9,7 +9,9 @@
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/raw_ref.h"
+ #include "components/keyed_service/core/keyed_service_shutdown_notifier.h"
++#include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_process_host.h"
++#include "content/public/browser/web_contents.h"
+ #include "extensions/browser/api/web_request/extension_web_request_event_router.h"
+ #include "extensions/browser/api/web_request/web_request_api.h"
+ #include "extensions/browser/api/web_request/web_request_info.h"
+@@ -344,6 +346,11 @@ void StartWebRequestProxyingWebTransport(
+       /*is_service_worker_script=*/false,
+       /*navigation_id=*/std::nullopt);
+   params.web_request_type = WebRequestResourceType::WEB_TRANSPORT;
++  content::RenderFrameHost* frame =
++      content::RenderFrameHost::FromID(params.global_id);
++  params.is_private =
++      frame && content::WebContents::FromRenderFrameHost(frame)
++                   ->GetPrivateSession();
+ 
+   auto proxy = std::make_unique<WebTransportHandshakeProxy>(
+       std::move(handshake_client), proxies, browser_context, std::move(params),
+diff --git a/extensions/browser/extension_protocols.cc b/extensions/browser/extension_protocols.cc
+index 067d688974..9dcf588a84 100644
+--- a/extensions/browser/extension_protocols.cc
++++ b/extensions/browser/extension_protocols.cc
+@@ -56,6 +56,7 @@
+ #include "content/public/browser/navigation_ui_data.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_process_host.h"
++#include "content/public/browser/web_contents.h"
+ #include "content/public/common/child_process_id.h"
+ #include "content/public/common/content_features.h"
+ #include "extensions/browser/component_extension_resource_manager.h"
+@@ -611,6 +612,7 @@ class ExtensionURLLoader : public network::mojom::URLLoader {
+       mojo::PendingRemote<network::mojom::URLLoaderClient> client,
+       const network::ResourceRequest& request,
+       bool is_web_view_request,
++      bool is_private,
+       content::ChildProcessId render_process_id,
+       content::BrowserContext* browser_context,
+       const std::optional<url::Origin>& initiator_origin) {
+@@ -620,7 +622,7 @@ class ExtensionURLLoader : public network::mojom::URLLoader {
+     // the URLLoader or the URLLoaderClient connection gets dropped).
+     auto* url_loader = new ExtensionURLLoader(
+         std::move(loader), std::move(client), request, is_web_view_request,
+-        render_process_id, browser_context, initiator_origin);
++        is_private, render_process_id, browser_context, initiator_origin);
+     url_loader->Start();
+   }
+ 
+@@ -651,12 +653,14 @@ class ExtensionURLLoader : public network::mojom::URLLoader {
+       mojo::PendingRemote<network::mojom::URLLoaderClient> client,
+       const network::ResourceRequest& request,
+       bool is_web_view_request,
++      bool is_private,
+       content::ChildProcessId render_process_id,
+       content::BrowserContext* browser_context,
+       const std::optional<url::Origin>& initiator_origin)
+       : request_(request),
+         browser_context_(browser_context),
+         is_web_view_request_(is_web_view_request),
++        is_private_(is_private),
+         render_process_id_(render_process_id) {
+     if (base::FeatureList::IsEnabled(
+             features::kEnforceDedicatedWorkerSameOriginCheck)) {
+@@ -724,6 +728,12 @@ class ExtensionURLLoader : public network::mojom::URLLoader {
+       return;
+     }
+ 
++    // Solen: tabs of private mode share the browser context with the others.
++    if (is_private_ && !incognito_enabled) {
++      CompleteRequestAndDeleteThis(net::ERR_BLOCKED_BY_CLIENT);
++      return;
++    }
++
+     if (!AllowExtensionResourceLoad(
+             request_, request_.destination,
+             static_cast<ui::PageTransition>(request_.transition_type),
+@@ -1064,6 +1074,7 @@ class ExtensionURLLoader : public network::mojom::URLLoader {
+   raw_ptr<content::BrowserContext, AcrossTasksDanglingUntriaged>
+       browser_context_;
+   const bool is_web_view_request_;
++  const bool is_private_;
+ 
+   // We store the ID and get RenderProcessHost each time it's needed. This is to
+   // avoid holding on to stale pointers if we get requests past the lifetime of
+@@ -1091,7 +1102,8 @@ class ExtensionURLLoaderFactory : public network::SelfDeletingURLLoaderFactory {
+       content::BrowserContext* browser_context,
+       bool is_web_view_request,
+       content::ChildProcessId render_process_id,
+-      std::optional<url::Origin> initiator_origin = std::nullopt) {
++      std::optional<url::Origin> initiator_origin = std::nullopt,
++      bool is_private = false) {
+     DCHECK(browser_context);
+ 
+     mojo::PendingRemote<network::mojom::URLLoaderFactory> pending_remote;
+@@ -1108,7 +1120,7 @@ class ExtensionURLLoaderFactory : public network::SelfDeletingURLLoaderFactory {
+     }
+ 
+     base::MakeSelfDeleting<ExtensionURLLoaderFactory>(
+-        browser_context, is_web_view_request, render_process_id,
++        browser_context, is_web_view_request, is_private, render_process_id,
+         std::move(initiator_origin),
+         pending_remote.InitWithNewPipeAndPassReceiver());
+ 
+@@ -1124,6 +1136,7 @@ class ExtensionURLLoaderFactory : public network::SelfDeletingURLLoaderFactory {
+   ExtensionURLLoaderFactory(
+       content::BrowserContext* browser_context,
+       bool is_web_view_request,
++      bool is_private,
+       content::ChildProcessId render_process_id,
+       std::optional<url::Origin> initiator_origin,
+       mojo::PendingReceiver<network::mojom::URLLoaderFactory> factory_receiver,
+@@ -1131,6 +1144,7 @@ class ExtensionURLLoaderFactory : public network::SelfDeletingURLLoaderFactory {
+       : network::SelfDeletingURLLoaderFactory(std::move(factory_receiver), key),
+         browser_context_(browser_context),
+         is_web_view_request_(is_web_view_request),
++        is_private_(is_private),
+         render_process_id_(render_process_id),
+         initiator_origin_(std::move(initiator_origin)) {
+     DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+@@ -1166,7 +1180,7 @@ class ExtensionURLLoaderFactory : public network::SelfDeletingURLLoaderFactory {
+     DCHECK_EQ(kExtensionScheme, request.url.GetScheme());
+     ExtensionURLLoader::CreateAndStart(
+         std::move(loader), std::move(client), request, is_web_view_request_,
+-        render_process_id_, browser_context_, initiator_origin_);
++        is_private_, render_process_id_, browser_context_, initiator_origin_);
+   }
+ 
+   void OnBrowserContextDestroyed() {
+@@ -1177,6 +1191,7 @@ class ExtensionURLLoaderFactory : public network::SelfDeletingURLLoaderFactory {
+ 
+   raw_ptr<content::BrowserContext> browser_context_;
+   bool is_web_view_request_;
++  const bool is_private_;
+ 
+   // We store the ID and get RenderProcessHost each time it's needed. This is to
+   // avoid holding on to stale pointers if we get requests past the lifetime of
+@@ -1197,9 +1212,11 @@ void SetExtensionProtocolTestHandler(ExtensionProtocolTestHandler* handler) {
+ mojo::PendingRemote<network::mojom::URLLoaderFactory>
+ CreateExtensionNavigationURLLoaderFactory(
+     content::BrowserContext* browser_context,
+-    bool is_web_view_request) {
+-  return ExtensionURLLoaderFactory::Create(browser_context, is_web_view_request,
+-                                           content::ChildProcessId());
++    bool is_web_view_request,
++    bool is_private) {
++  return ExtensionURLLoaderFactory::Create(
++      browser_context, is_web_view_request, content::ChildProcessId(),
++      /*initiator_origin=*/std::nullopt, is_private);
+ }
+ 
+ mojo::PendingRemote<network::mojom::URLLoaderFactory>
+@@ -1235,8 +1252,13 @@ CreateExtensionURLLoaderFactory(content::ChildProcessId render_process_id,
+       WebViewGuest::FromRenderFrameHost(render_frame_host) != nullptr;
+ #endif
+ 
+-  return ExtensionURLLoaderFactory::Create(browser_context, is_web_view_request,
+-                                           render_process_id);
++  content::WebContents* web_contents =
++      content::WebContents::FromRenderFrameHost(
++          content::RenderFrameHost::FromID(render_process_id, render_frame_id));
++  return ExtensionURLLoaderFactory::Create(
++      browser_context, is_web_view_request, render_process_id,
++      /*initiator_origin=*/std::nullopt,
++      web_contents && web_contents->GetPrivateSession());
+ }
+ 
+ void EnsureExtensionURLLoaderFactoryShutdownNotifierFactoryBuilt() {
+diff --git a/extensions/browser/extension_protocols.h b/extensions/browser/extension_protocols.h
+index af4bc2d3b2..2e941e2b63 100644
+--- a/extensions/browser/extension_protocols.h
++++ b/extensions/browser/extension_protocols.h
+@@ -43,7 +43,8 @@ void SetExtensionProtocolTestHandler(ExtensionProtocolTestHandler* handler);
+ mojo::PendingRemote<network::mojom::URLLoaderFactory>
+ CreateExtensionNavigationURLLoaderFactory(
+     content::BrowserContext* browser_context,
+-    bool is_web_view_request);
++    bool is_web_view_request,
++    bool is_private = false);
+ 
+ // Creates a new network::mojom::URLLoaderFactory implementation suitable for
+ // handling dedicated/shared worker main script requests initiated by the
+diff --git a/extensions/common/mojom/frame.mojom b/extensions/common/mojom/frame.mojom
+index fcc6e6f2fc..30e7c6ab08 100644
+--- a/extensions/common/mojom/frame.mojom
++++ b/extensions/common/mojom/frame.mojom
+@@ -99,6 +99,10 @@ interface LocalFrame {
+   // Tells the render view what its tab ID is.
+   SetTabId(int32 tab_id);
+ 
++  // Solen: tells the frame that it belongs to a tab of private mode, where only
++  // some extensions may run their scripts.
++  SetPrivate();
++
+   // Notifies the renderer that its window has closed.
+   AppWindowClosed(bool send_onclosed);
+ 
+diff --git a/extensions/renderer/extension_frame_helper.cc b/extensions/renderer/extension_frame_helper.cc
+index 7faa27b432..a0340f7990 100644
+--- a/extensions/renderer/extension_frame_helper.cc
++++ b/extensions/renderer/extension_frame_helper.cc
+@@ -465,6 +465,10 @@ void ExtensionFrameHelper::SetTabId(int32_t tab_id) {
+   tab_id_ = tab_id;
+ }
+ 
++void ExtensionFrameHelper::SetPrivate() {
++  is_private_ = true;
++}
++
+ void ExtensionFrameHelper::NotifyRenderViewType(mojom::ViewType type) {
+   // TODO(devlin): It'd be really nice to be able to
+   // DCHECK_EQ(mojom::ViewType::kInvalid, view_type_) here.
+diff --git a/extensions/renderer/extension_frame_helper.h b/extensions/renderer/extension_frame_helper.h
+index b74b195e3d..59257c2d34 100644
+--- a/extensions/renderer/extension_frame_helper.h
++++ b/extensions/renderer/extension_frame_helper.h
+@@ -108,6 +108,7 @@ class ExtensionFrameHelper
+ 
+   mojom::ViewType view_type() const { return view_type_; }
+   int tab_id() const { return tab_id_; }
++  bool is_private() const { return is_private_; }
+   int browser_window_id() const { return browser_window_id_; }
+   bool did_create_current_document_element() const {
+     return did_create_current_document_element_;
+@@ -117,6 +118,7 @@ class ExtensionFrameHelper
+   void SetFrameName(const std::string& name) override;
+   void SetSpatialNavigationEnabled(bool enabled) override;
+   void SetTabId(int32_t id) override;
++  void SetPrivate() override;
+   void AppWindowClosed(bool send_onclosed) override;
+   void NotifyRenderViewType(mojom::ViewType view_type) override;
+   void MessageInvoke(const ExtensionId& extension_id,
+@@ -208,6 +210,9 @@ class ExtensionFrameHelper
+   // The id of the tab the render frame is attached to.
+   int tab_id_ = -1;
+ 
++  // Whether the tab belongs to private mode.
++  bool is_private_ = false;
++
+   // The id of the browser window the render frame is attached to.
+   int browser_window_id_ = -1;
+ 
+diff --git a/extensions/renderer/user_script_set.cc b/extensions/renderer/user_script_set.cc
+index fba356252e..f6a740edfb 100644
+--- a/extensions/renderer/user_script_set.cc
++++ b/extensions/renderer/user_script_set.cc
+@@ -24,6 +24,7 @@
+ #include "extensions/common/extensions_client.h"
+ #include "extensions/common/mojom/host_id.mojom.h"
+ #include "extensions/common/mojom/injection_type.mojom-shared.h"
++#include "extensions/renderer/extension_frame_helper.h"
+ #include "extensions/renderer/extension_injection_host.h"
+ #include "extensions/renderer/extensions_renderer_client.h"
+ #include "extensions/renderer/injection_host.h"
+@@ -260,6 +261,14 @@ std::unique_ptr<ScriptInjection> UserScriptSet::GetInjectionForScript(
+   std::unique_ptr<const InjectionHost> injection_host;
+   blink::WebLocalFrame* web_frame = render_frame->GetWebFrame();
+ 
++  // Solen: this process shows private tabs next to others.
++  const ExtensionFrameHelper* frame_helper =
++      ExtensionFrameHelper::Get(render_frame);
++  if (frame_helper && frame_helper->is_private() &&
++      !script->is_incognito_enabled()) {
++    return injection;
++  }
++
+   switch (host_id_.type) {
+     case mojom::HostID::HostType::kExtensions:
+       injection_host = ExtensionInjectionHost::Create(host_id_.id);
+diff --git a/net/http/http_cache.cc b/net/http/http_cache.cc
+index 10718a6361..ae272ccf72 100644
+--- a/net/http/http_cache.cc
++++ b/net/http/http_cache.cc
+@@ -764,6 +764,44 @@ HttpCache* HttpCache::GetCache() {
+   return this;
+ }
+ 
++HttpCache* HttpCache::GetCacheForNonces() {
++  // The network layer belongs to this cache, which owns the other one.
++  class SameNetwork : public HttpTransactionFactory {
++   public:
++    explicit SameNetwork(HttpCache* cache) : cache_(cache) {}
++    std::unique_ptr<HttpTransaction> CreateTransaction(
++        RequestPriority priority) override {
++      return cache_->network_layer_->CreateTransaction(priority);
++    }
++    HttpCache* GetCache() override { return nullptr; }
++    HttpNetworkSession* GetSession() override { return cache_->GetSession(); }
++
++   private:
++    const raw_ptr<HttpCache> cache_;
++  };
++  if (!cache_for_nonces_) {
++    cache_for_nonces_ = std::make_unique<HttpCache>(
++        std::make_unique<SameNetwork>(this),
++        DefaultBackend::InMemory(/*max_bytes=*/0), /*file_operations=*/nullptr);
++    cache_for_nonces_->is_for_nonces_ = true;
++  }
++  cache_for_nonces_timer_.Start(
++      FROM_HERE, base::Minutes(5),
++      base::BindOnce(&HttpCache::EndCacheForNonces, base::Unretained(this)));
++  return cache_for_nonces_.get();
++}
++
++void HttpCache::EndCacheForNonces() {
++  if (cache_for_nonces_->active_entries_.empty() &&
++      cache_for_nonces_->doomed_entries_.empty() &&
++      cache_for_nonces_->pending_ops_.empty()) {
++    cache_for_nonces_.reset();
++  } else {
++    // Something is still loading.
++    GetCacheForNonces();
++  }
++}
++
+ HttpNetworkSession* HttpCache::GetSession() {
+   return network_layer_->GetSession();
+ }
+@@ -831,7 +869,16 @@ std::optional<std::string> HttpCache::GenerateCacheKey(
+     std::optional<url::Origin> initiator,
+     bool include_url) {
+   std::string isolation_key;
+-  if (IsSplitCacheEnabled()) {
++  if (const auto& nonce = network_isolation_key.GetNonce()) {
++    // Solen: only for the cache of GetCacheForNonces().
++    isolation_key = base::StrCat(
++        {nonce->ToString(), " ",
++         network_isolation_key.GetTopFrameSite()
++             ? network_isolation_key.GetTopFrameSite()->Serialize()
++             : std::string(),
++         is_subframe_document_resource ? " s " : " ",
++         include_url ? kDoubleKeySeparator : ""});
++  } else if (IsSplitCacheEnabled()) {
+     // Requests with a transient NetworkIsolationKey should not be cached when
+     // network state partitioning is enabled. Transient keys have no persistent
+     // string representation, and caching them could cause cross-site leaks.
+diff --git a/net/http/http_cache.h b/net/http/http_cache.h
+index 0a011e4430..c7923eea51 100644
+--- a/net/http/http_cache.h
++++ b/net/http/http_cache.h
+@@ -38,6 +38,7 @@
+ #include "base/memory/weak_ptr.h"
+ #include "base/threading/thread_checker.h"
+ #include "base/time/clock.h"
++#include "base/timer/timer.h"
+ #include "build/build_config.h"
+ #include "net/base/cache_type.h"
+ #include "net/base/completion_once_callback.h"
+@@ -236,6 +237,11 @@ class NET_EXPORT HttpCache : public HttpTransactionFactory {
+ 
+   HttpTransactionFactory* network_layer() { return network_layer_.get(); }
+ 
++  // Solen: a cache in memory for requests with a nonce, such as those of
++  // private tabs. This cache itself does not keep them. The one in memory ends
++  // when it was not used for a few minutes.
++  HttpCache* GetCacheForNonces();
++
+   using GetBackendResult = std::pair<int, raw_ptr<disk_cache::Backend>>;
+   using GetBackendCallback = base::OnceCallback<void(GetBackendResult)>;
+ 
+@@ -925,6 +931,11 @@ class NET_EXPORT HttpCache : public HttpTransactionFactory {
+ 
+   std::unique_ptr<HttpTransactionFactory> network_layer_;
+ 
++  void EndCacheForNonces();
++  bool is_for_nonces_ = false;
++  std::unique_ptr<HttpCache> cache_for_nonces_;
++  base::OneShotTimer cache_for_nonces_timer_;
++
+   std::unique_ptr<disk_cache::Backend> disk_cache_;
+ 
+   // The set of active entries indexed by cache key.
+diff --git a/net/http/http_cache_transaction.cc b/net/http/http_cache_transaction.cc
+index 96195cc46b..954a80c4ab 100644
+--- a/net/http/http_cache_transaction.cc
++++ b/net/http/http_cache_transaction.cc
+@@ -2973,6 +2973,11 @@ bool HttpCache::Transaction::ShouldPassThrough() {
+     return true;
+   }
+ 
++  // Solen: see HttpCache::GetCacheForNonces().
++  if (request_->network_isolation_key.GetNonce() && !cache_->is_for_nonces_) {
++    return true;
++  }
++
+   if (effective_load_flags_ & LOAD_DISABLE_CACHE) {
+     return true;
+   }
+diff --git a/net/url_request/url_request_http_job.cc b/net/url_request/url_request_http_job.cc
+index dc383706ea..f9063f62cb 100644
+--- a/net/url_request/url_request_http_job.cc
++++ b/net/url_request/url_request_http_job.cc
+@@ -72,6 +72,7 @@
+ #include "net/filter/filter_source_stream.h"
+ #include "net/filter/source_stream.h"
+ #include "net/filter/source_stream_type.h"
++#include "net/http/http_cache.h"
+ #include "net/http/http_content_disposition.h"
+ #include "net/http/http_log_util.h"
+ #include "net/http/http_network_session.h"
+@@ -731,6 +732,11 @@ void URLRequestHttpJob::StartTransactionInternal() {
+         HttpTransactionFactoryOverride::Get(request_);
+     if (!factory) {
+       factory = request_->context()->http_transaction_factory();
++      // Solen: private tabs leave nothing on disk.
++      if (request_info_.network_isolation_key.GetNonce() && factory &&
++          factory->GetCache()) {
++        factory = factory->GetCache()->GetCacheForNonces();
++      }
+     }
+     DCHECK(factory);
+     transaction_ = factory->CreateTransaction(priority_);
+@@ -1278,6 +1284,11 @@ void URLRequestHttpJob::ProcessStrictTransportSecurityHeader() {
+     return;
+   }
+ 
++  // Solen: the list is kept on disk, and private mode leaves nothing there.
++  if (request_->isolation_info().nonce()) {
++    return;
++  }
++
+   // Don't accept HSTS headers when the hostname is an IP address.
+   if (request_info_.url.HostIsIPAddress()) {
+     return;
+diff --git a/solen/extensions/solen_capture.cc b/solen/extensions/solen_capture.cc
+index feaf4845fe..f1c44ee5e8 100644
+--- a/solen/extensions/solen_capture.cc
++++ b/solen/extensions/solen_capture.cc
+@@ -386,8 +386,9 @@ class TabCaptureFunction : public ExtensionFunction {
+   SolenTabHelper* ActiveTab() const {
+     SolenTabHelper* found = nullptr;
+     for (int id : SolenTabHelper::GetTabIds()) {
+-      SolenTabHelper* tab = SolenTabHelper::FromTabId(id);
+-      if (tab->contents()->GetVisibility() == content::Visibility::VISIBLE) {
++      SolenTabHelper* tab = SolenTabHelper::FromTabId(id, extension_id());
++      if (tab &&
++          tab->contents()->GetVisibility() == content::Visibility::VISIBLE) {
+         found = tab;
+         if (MayCapture(id)) {
+           break;
+@@ -490,7 +491,7 @@ class TabCaptureGetMediaStreamIdFunction : public TabCaptureFunction {
+         !args().empty() && args()[0].is_dict() ? args()[0].GetDict() : none;
+     SolenTabHelper* target = nullptr;
+     if (const std::optional<int> id = options.FindInt("targetTabId")) {
+-      target = SolenTabHelper::FromTabId(*id);
++      target = SolenTabHelper::FromTabId(*id, extension_id());
+       if (!target) {
+         return RespondNow(Error(kInvalidTab));
+       }
+@@ -500,7 +501,7 @@ class TabCaptureGetMediaStreamIdFunction : public TabCaptureFunction {
+     content::RenderFrameHost* consumer = nullptr;
+     url::Origin origin = extension()->origin();
+     if (const std::optional<int> id = options.FindInt("consumerTabId")) {
+-      SolenTabHelper* tab = SolenTabHelper::FromTabId(*id);
++      SolenTabHelper* tab = SolenTabHelper::FromTabId(*id, extension_id());
+       if (!tab) {
+         return RespondNow(Error(kInvalidTab));
+       }
+@@ -537,7 +538,8 @@ class ChooseDesktopMediaFunction : public ExtensionFunction {
+     content::RenderFrameHost* consumer = nullptr;
+     if (args().size() > 2 && args()[2].is_dict()) {
+       const std::optional<int> id = args()[2].GetDict().FindInt("id");
+-      SolenTabHelper* tab = id ? SolenTabHelper::FromTabId(*id) : nullptr;
++      SolenTabHelper* tab =
++          id ? SolenTabHelper::FromTabId(*id, extension_id()) : nullptr;
+       if (!tab) {
+         return RespondNow(Error(kInvalidTab));
+       }
+@@ -609,7 +611,7 @@ class SaveAsMHTMLFunction : public ExtensionFunction {
+     EXTENSION_FUNCTION_VALIDATE(!args().empty() && args()[0].is_dict());
+     const std::optional<int> id = args()[0].GetDict().FindInt("tabId");
+     EXTENSION_FUNCTION_VALIDATE(id);
+-    SolenTabHelper* tab = SolenTabHelper::FromTabId(*id);
++    SolenTabHelper* tab = SolenTabHelper::FromTabId(*id, extension_id());
+     if (!tab) {
+       return RespondNow(
+           Error("Cannot find the tab for this request."));
+diff --git a/solen/extensions/solen_content_rules.cc b/solen/extensions/solen_content_rules.cc
+index 3eb5042569..e105ee6b4e 100644
+--- a/solen/extensions/solen_content_rules.cc
++++ b/solen/extensions/solen_content_rules.cc
+@@ -579,7 +579,7 @@ bool SolenContentRules::Matches(const Rule& rule, const Page& page) const {
+ }
+ 
+ void SolenContentRules::Evaluate(Page& page) {
+-  const SolenTabHelper* tab = SolenTabHelper::FromWebContents(&page.contents());
++  SolenTabHelper* tab = SolenTabHelper::FromWebContents(&page.contents());
+   if (!tab || (rules_.empty() && page.buttons.empty())) {
+     return;
+   }
+@@ -588,6 +588,9 @@ void SolenContentRules::Evaluate(Page& page) {
+   std::map<ExtensionId, Page::Button> buttons;
+   std::map<ExtensionId, int> icons;
+   for (const auto& [key, rule] : rules_) {
++    if (!tab->IsVisibleTo(key.first)) {
++      continue;
++    }
+     if (!Matches(*rule, page)) {
+       // A script can come again when the rule holds again.
+       page.done.erase(key);
+diff --git a/solen/extensions/solen_extension_system.cc b/solen/extensions/solen_extension_system.cc
+index f4624239ca..01b49b8aef 100644
+--- a/solen/extensions/solen_extension_system.cc
++++ b/solen/extensions/solen_extension_system.cc
+@@ -332,6 +332,7 @@ void SolenExtensionSystem::OnFolderRead(std::vector<Candidate> candidates) {
+   if (pause) {
+     SavePrefs();
+   }
++  loaded_.Signal();
+   solen::NotifyExtensionsChanged();
+ }
+ 
+@@ -506,6 +507,22 @@ void SolenExtensionSystem::SetUserScriptsAllowed(const ExtensionId& id,
+   solen::NotifyExtensionsChanged();
+ }
+ 
++void SolenExtensionSystem::SetPrivateAllowed(const ExtensionId& id,
++                                             bool allowed) {
++  ExtensionRegistry* registry = ExtensionRegistry::Get(browser_context_);
++  if (!registrar_ || !registry->GetInstalledExtension(id) ||
++      util::IsIncognitoEnabled(id, browser_context_) == allowed) {
++    return;
++  }
++  ExtensionPrefs::Get(browser_context_)->SetIsIncognitoEnabled(id, allowed);
++  SavePrefs();
++  // Its scripts and rules carry the permission in them.
++  if (registry->enabled_extensions().Contains(id)) {
++    registrar_->ReloadExtension(id);
++  }
++  solen::NotifyExtensionsChanged();
++}
++
+ bool SolenExtensionSystem::RemoveExtension(const ExtensionId& id) {
+   std::u16string error;
+   if (!registrar_ ||
+diff --git a/solen/extensions/solen_extension_system.h b/solen/extensions/solen_extension_system.h
+index a425d93702..0db5328afb 100644
+--- a/solen/extensions/solen_extension_system.h
++++ b/solen/extensions/solen_extension_system.h
+@@ -36,6 +36,8 @@ class SolenExtensionSystem : public ExtensionSystem,
+   // Loads every unpacked extension that lies directly in `folder`. Results go
+   // to the log. Later installations go to this folder as well.
+   void LoadFolder(const base::FilePath& folder);
++  // Signaled when that is done.
++  const base::OneShotEvent& loaded() const { return loaded_; }
+ 
+   // One of the two is empty.
+   using InstallCallback = base::OnceCallback<void(const ExtensionId& id,
+@@ -50,6 +52,8 @@ class SolenExtensionSystem : public ExtensionSystem,
+   void SetEnabled(const ExtensionId& id, bool enabled);
+   // Whether the extension may run scripts that the user gave to it.
+   void SetUserScriptsAllowed(const ExtensionId& id, bool allowed);
++  // Whether the extension may see the tabs of private mode.
++  void SetPrivateAllowed(const ExtensionId& id, bool allowed);
+   // Also deletes its folder and its data. False if there is no such extension.
+   bool RemoveExtension(const ExtensionId& id);
+   bool IsFromStore(const ExtensionId& id) const;
+@@ -162,6 +166,7 @@ class SolenExtensionSystem : public ExtensionSystem,
+   std::unique_ptr<AppSorting> app_sorting_;
+ 
+   base::OneShotEvent ready_;
++  base::OneShotEvent loaded_;
+ 
+   base::WeakPtrFactory<SolenExtensionSystem> weak_factory_{this};
+ };
+diff --git a/solen/extensions/solen_extensions.cc b/solen/extensions/solen_extensions.cc
+index bfffcb0655..77d759453a 100644
+--- a/solen/extensions/solen_extensions.cc
++++ b/solen/extensions/solen_extensions.cc
+@@ -20,7 +20,10 @@
+ #include "base/json/json_reader.h"
+ #include "base/json/json_writer.h"
+ #include "base/logging.h"
++#include "base/memory/raw_ref.h"
+ #include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/one_shot_event.h"
+ #include "base/scoped_observation.h"
+ #include "base/values.h"
+ #include "build/build_config.h"
+@@ -38,6 +41,7 @@
+ #include "content/public/browser/browsing_data_remover.h"
+ #include "content/public/browser/child_process_security_policy.h"
+ #include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/navigation_throttle.h"
+ #include "content/public/browser/navigation_throttle_registry.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_process_host.h"
+@@ -50,6 +54,7 @@
+ #include "content/public/browser/web_contents_user_data.h"
+ #include "content/public/common/child_process_id.h"
+ #include "content/public/common/content_switches.h"
++#include "extensions/browser/api/offscreen/offscreen_document_manager.h"
+ #include "extensions/browser/api/runtime/runtime_api.h"
+ #include "extensions/browser/api/web_request/extension_web_request_event_router.h"
+ #include "extensions/browser/api/web_request/web_request_api.h"
+@@ -61,6 +66,7 @@
+ #include "extensions/browser/extension_protocols.h"
+ #include "extensions/browser/extension_registry.h"
+ #include "extensions/browser/extension_system.h"
++#include "extensions/browser/extension_util.h"
+ #include "extensions/browser/extension_web_contents_observer.h"
+ #include "extensions/browser/permissions/active_tab_permission_granter.h"
+ #include "extensions/browser/permissions_manager.h"
+@@ -90,6 +96,7 @@
+ #include "services/network/public/cpp/url_loader_factory_builder.h"
+ #include "services/network/public/mojom/network_context.mojom.h"
+ #include "services/network/public/mojom/url_loader_factory.mojom.h"
++#include "services/network/public/mojom/web_transport.mojom.h"
+ #include "services/network/public/mojom/websocket.mojom.h"
+ #include "solen/extensions/extensions_switch.h"
+ #include "solen/extensions/solen_bridge.h"
+@@ -172,6 +179,32 @@ const extensions::Extension* EnabledExtension(const std::string& id) {
+ }
+ 
+ // Makes the page of a popup tell how large it wants to be.
++// Pages that are opened at the start wait for the extensions, which are read
++// from their folder then: for their own pages, and to block and change others.
++class ExtensionsLoadedThrottle : public content::NavigationThrottle {
++ public:
++  ExtensionsLoadedThrottle(content::NavigationThrottleRegistry& registry,
++                           const base::OneShotEvent& loaded)
++      : content::NavigationThrottle(registry), loaded_(loaded) {}
++
++  // content::NavigationThrottle:
++  ThrottleCheckResult WillStartRequest() override {
++    if (loaded_->is_signaled()) {
++      return PROCEED;
++    }
++    loaded_->Post(FROM_HERE, base::BindOnce(&ExtensionsLoadedThrottle::Resume,
++                                            weak_factory_.GetWeakPtr()));
++    return DEFER;
++  }
++  const char* GetNameForLogging() override {
++    return "ExtensionsLoadedThrottle";
++  }
++
++ private:
++  const raw_ref<const base::OneShotEvent> loaded_;
++  base::WeakPtrFactory<ExtensionsLoadedThrottle> weak_factory_{this};
++};
++
+ class PopupSizeObserver
+     : public content::WebContentsObserver,
+       public content::WebContentsUserData<PopupSizeObserver> {
+@@ -322,6 +355,8 @@ base::ListValue DescribeExtensions() {
+                              *extension))
+                     .Set("enabled", registry->enabled_extensions().Contains(
+                                         extension->id()))
++                    .Set("private", extensions::util::IsIncognitoEnabled(
++                                        extension.get(), context))
+                     .Set("manifest",
+                          base::WriteJson(*extension->manifest()->value())
+                              .value_or("{}"))
+@@ -358,6 +393,24 @@ void SetExtensionUserScripts(const std::string& id, bool allowed) {
+   }
+ }
+ 
++void SetExtensionPrivate(const std::string& id, bool allowed) {
++  if (content::BrowserContext* context = MainContext()) {
++    extensions::SolenExtensionSystem::Get(context)->SetPrivateAllowed(id,
++                                                                      allowed);
++  }
++}
++
++bool HasOffscreenPage(const std::string& id) {
++  content::BrowserContext* context = MainContext();
++  const extensions::Extension* extension =
++      context ? extensions::ExtensionRegistry::Get(context)
++                    ->enabled_extensions()
++                    .GetByID(id)
++              : nullptr;
++  return extension && extensions::OffscreenDocumentManager::Get(context)
++                          ->GetOffscreenDocumentForExtension(*extension);
++}
++
+ void RemoveExtension(const std::string& id) {
+   if (content::BrowserContext* context = MainContext()) {
+     extensions::SolenExtensionSystem::Get(context)->RemoveExtension(id);
+@@ -487,13 +540,14 @@ bool ExtensionCanAccess(const std::string& id,
+   const GURL page(url);
+   std::string error;
+   return extension && page.is_valid() &&
++         (tab_id == -1 || extensions::SolenTabHelper::FromTabId(tab_id, id)) &&
+          extension->permissions_data()->CanAccessPage(page, tab_id, &error);
+ }
+ 
+ void GrantActiveTab(content::WebContents* web_contents, const std::string& id) {
+   const extensions::Extension* extension = EnabledExtension(id);
+   const int tab_id = GetTabId(web_contents);
+-  if (extension && tab_id != -1) {
++  if (extension && extensions::SolenTabHelper::FromTabId(tab_id, id)) {
+     extensions::ActiveTabPermissionGranter::CreateForWebContents(
+         web_contents, tab_id, web_contents->GetBrowserContext());
+     extensions::ActiveTabPermissionGranter::FromWebContents(web_contents)
+@@ -526,6 +580,12 @@ bool IsExtensionURL(const GURL& url) {
+   return url.SchemeIs(extensions::kExtensionScheme);
+ }
+ 
++bool MayWriteToClipboard(const url::Origin& origin,
++                         content::BrowserContext* context) {
++  return origin.scheme() == extensions::kExtensionScheme &&
++         extensions::util::HasClipboardWritePermission(origin.host(), context);
++}
++
+ // As in ChromeContentBrowserClientExtensionsPart.
+ static const extensions::Extension* ExtensionOfBackground(
+     const GURL& scope,
+@@ -714,9 +774,15 @@ void RegisterAssociatedServiceWorkerBinders(
+ 
+ void CreateThrottlesForNavigation(
+     content::NavigationThrottleRegistry& registry) {
+-  if (IsExtensionContext(registry.GetNavigationHandle()
+-                             .GetWebContents()
+-                             ->GetBrowserContext())) {
++  content::BrowserContext* context =
++      registry.GetNavigationHandle().GetWebContents()->GetBrowserContext();
++  if (IsExtensionContext(context)) {
++    const base::OneShotEvent& loaded =
++        extensions::SolenExtensionSystem::Get(context)->loaded();
++    if (!loaded.is_signaled()) {
++      registry.AddThrottle(
++          std::make_unique<ExtensionsLoadedThrottle>(registry, loaded));
++    }
+     registry.AddThrottle(
+         std::make_unique<extensions::ExtensionNavigationThrottle>(registry));
+   }
+@@ -732,7 +798,8 @@ CreateNavigationURLLoaderFactory(const std::string& scheme,
+     return {};
+   }
+   return extensions::CreateExtensionNavigationURLLoaderFactory(
+-      web_contents->GetBrowserContext(), /*is_web_view_request=*/false);
++      web_contents->GetBrowserContext(), /*is_web_view_request=*/false,
++      web_contents->GetPrivateSession().has_value());
+ }
+ 
+ void RegisterWorkerMainResourceFactories(
+@@ -796,7 +863,8 @@ void WillCreateURLLoaderFactory(
+     mojo::PendingRemote<network::mojom::TrustedURLLoaderHeaderClient>*
+         header_client,
+     bool* bypass_redirect_checks,
+-    scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner) {
++    scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
++    bool is_private_worker) {
+   if (!IsExtensionContext(context)) {
+     return;
+   }
+@@ -808,7 +876,8 @@ void WillCreateURLLoaderFactory(
+   const bool use_proxy = web_request->MaybeProxyURLLoaderFactory(
+       context, frame, render_process_id, type, navigation_id, ukm_source_id,
+       factory_builder, header_client,
+-      std::move(navigation_response_task_runner), request_initiator);
++      std::move(navigation_response_task_runner), request_initiator,
++      is_private_worker);
+   if (bypass_redirect_checks) {
+     *bypass_redirect_checks = use_proxy;
+   }
+@@ -824,6 +893,29 @@ bool WillInterceptWebSocket(content::RenderFrameHost* frame,
+   return web_request && web_request->MayHaveProxiesForFrame(frame);
+ }
+ 
++void WillCreateWebTransport(
++    int render_process_id,
++    int frame_routing_id,
++    const GURL& url,
++    const url::Origin& initiator_origin,
++    mojo::PendingRemote<network::mojom::WebTransportHandshakeClient>
++        handshake_client,
++    content::ContentBrowserClient::WillCreateWebTransportCallback callback) {
++  content::RenderProcessHost* process =
++      content::RenderProcessHost::FromID(render_process_id);
++  extensions::WebRequestAPI* web_request =
++      process && IsExtensionContext(process->GetBrowserContext())
++          ? WebRequestFor(process->GetBrowserContext())
++          : nullptr;
++  if (!web_request) {
++    std::move(callback).Run(std::move(handshake_client), std::nullopt);
++    return;
++  }
++  web_request->ProxyWebTransport(*process, frame_routing_id, url,
++                                 initiator_origin, std::move(handshake_client),
++                                 std::move(callback));
++}
++
+ void CreateWebSocket(
+     content::RenderFrameHost* frame,
+     content::ContentBrowserClient::WebSocketFactory factory,
+diff --git a/solen/extensions/solen_extensions.h b/solen/extensions/solen_extensions.h
+index 5f4ead31d1..4e11eec1c8 100644
+--- a/solen/extensions/solen_extensions.h
++++ b/solen/extensions/solen_extensions.h
+@@ -71,7 +71,8 @@ void SetPanelScript(content::WebContents* web_contents,
+ // nothing for an extension that does not exist.
+ //
+ // A list of dictionaries: id, name, version, description, enabled, manifest
+-// (JSON text), path, fromStore, userScripts (whether chrome.userScripts is
++// (JSON text), path, fromStore, private (whether it may see the tabs of private
++// mode), userScripts (whether chrome.userScripts is
+ // allowed, or null if the extension does not use it).
+ base::ListValue DescribeExtensions();
+ void InstallExtension(
+@@ -81,7 +82,10 @@ void InstallExtension(
+         callback);
+ void SetExtensionEnabled(const std::string& id, bool enabled);
+ void SetExtensionUserScripts(const std::string& id, bool allowed);
++// Starts the extension anew, as Chrome does.
++void SetExtensionPrivate(const std::string& id, bool allowed);
+ void RemoveExtension(const std::string& id);
++bool HasOffscreenPage(const std::string& id);
+ // `arguments`: a JSON array.
+ void SendEventToExtensions(const std::string& name,
+                            const std::string& arguments,
+@@ -112,6 +116,8 @@ bool IsExtensionPopup(content::WebContents* web_contents);
+ 
+ // ContentBrowserClient:
+ bool IsExtensionURL(const GURL& url);
++bool MayWriteToClipboard(const url::Origin& origin,
++                         content::BrowserContext* context);
+ // Whether `scope` belongs to the background of an extension that is turned on.
+ bool IsExtensionBackground(const GURL& scope, content::BrowserContext* context);
+ // The same, if this very version of the extension uses it: clearing website
+@@ -173,7 +179,8 @@ void WillCreateURLLoaderFactory(
+     mojo::PendingRemote<network::mojom::TrustedURLLoaderHeaderClient>*
+         header_client,
+     bool* bypass_redirect_checks,
+-    scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner);
++    scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
++    bool is_private_worker);
+ bool WillInterceptWebSocket(content::RenderFrameHost* frame,
+                             content::BrowserContext* context);
+ void CreateWebSocket(
+@@ -185,6 +192,14 @@ void CreateWebSocket(
+     mojo::PendingRemote<network::mojom::WebSocketHandshakeClient>
+         handshake_client,
+     mojo::PendingRemote<network::mojom::TrustedHeaderClient> header_client);
++void WillCreateWebTransport(
++    int render_process_id,
++    int frame_routing_id,
++    const GURL& url,
++    const url::Origin& initiator_origin,
++    mojo::PendingRemote<network::mojom::WebTransportHandshakeClient>
++        handshake_client,
++    content::ContentBrowserClient::WillCreateWebTransportCallback callback);
+ 
+ }  // namespace solen
+ 
+diff --git a/solen/extensions/solen_extensions_browser_client.cc b/solen/extensions/solen_extensions_browser_client.cc
+index 3769a94393..af0b0595d2 100644
+--- a/solen/extensions/solen_extensions_browser_client.cc
++++ b/solen/extensions/solen_extensions_browser_client.cc
+@@ -31,6 +31,7 @@
+ #include "extensions/browser/event_router.h"
+ #include "extensions/browser/extension_install_prompt_client.h"
+ #include "extensions/browser/extension_registry.h"
++#include "extensions/browser/extension_util.h"
+ #include "extensions/browser/extensions_browser_interface_binders.h"
+ #include "extensions/browser/install_prompt_data.h"
+ #include "extensions/browser/url_request_util.h"
+@@ -196,22 +197,24 @@ bool SolenExtensionsBrowserClient::IsGuestSession(
+   return false;
+ }
+ 
++// The tabs of private mode belong to the same browser context as the others. So
++// an extension runs once for both, also one that asks for "split".
+ bool SolenExtensionsBrowserClient::IsExtensionIncognitoEnabled(
+     const ExtensionId& extension_id,
+     content::BrowserContext* context) const {
+-  return false;
++  return util::IsIncognitoEnabled(extension_id, context);
+ }
+ 
+ bool SolenExtensionsBrowserClient::IsExtensionIncognitoEnabled(
+     const Extension* extension,
+     content::BrowserContext* context) const {
+-  return false;
++  return util::IsIncognitoEnabled(extension, context);
+ }
+ 
+ bool SolenExtensionsBrowserClient::CanExtensionCrossIncognito(
+     const Extension* extension,
+     content::BrowserContext* context) const {
+-  return false;
++  return util::IsIncognitoEnabled(extension, context);
+ }
+ 
+ BrowserContextLifetimeTracker*
+@@ -468,7 +471,7 @@ bool SolenExtensionsBrowserClient::IsValidTabId(
+     bool include_incognito,
+     content::WebContents** web_contents) const {
+   SolenTabHelper* helper = SolenTabHelper::FromTabId(tab_id);
+-  if (!helper) {
++  if (!helper || (helper->is_private() && !include_incognito)) {
+     return false;
+   }
+   if (web_contents) {
+diff --git a/solen/extensions/solen_functions.cc b/solen/extensions/solen_functions.cc
+index e36a4d7321..e8ba6b806c 100644
+--- a/solen/extensions/solen_functions.cc
++++ b/solen/extensions/solen_functions.cc
+@@ -19,6 +19,7 @@
+ #include "extensions/browser/extension_function_histogram_value.h"
+ #include "extensions/browser/extension_function_registry.h"
+ #include "extensions/browser/extension_prefs.h"
++#include "extensions/browser/extension_util.h"
+ #include "extensions/browser/script_executor.h"
+ #include "extensions/common/api/extension_types.h"
+ #include "extensions/common/extension.h"
+@@ -59,7 +60,7 @@ class SolenTabCodeFunction : public ExecuteCodeFunction {
+       return set_init_result(VALIDATION_FAILURE);
+     }
+     tab_id_ = args()[0].is_int() ? args()[0].GetInt() : VisibleTab();
+-    if (!SolenTabHelper::FromTabId(tab_id_)) {
++    if (!SolenTabHelper::FromTabId(tab_id_, extension_id())) {
+       return set_init_result_error("No tab with id: " +
+                                    base::NumberToString(tab_id_) + ".");
+     }
+@@ -70,7 +71,7 @@ class SolenTabCodeFunction : public ExecuteCodeFunction {
+   bool ShouldInsertCSS() const override { return false; }
+   bool ShouldRemoveCSS() const override { return false; }
+   bool CanExecuteScriptOnPage(std::string* error) override {
+-    SolenTabHelper* tab = SolenTabHelper::FromTabId(tab_id_);
++    SolenTabHelper* tab = SolenTabHelper::FromTabId(tab_id_, extension_id());
+     content::RenderFrameHost* frame =
+         tab ? ExtensionApiFrameIdMap::GetRenderFrameHostById(
+                   tab->contents(), details_->frame_id.value_or(
+@@ -90,7 +91,7 @@ class SolenTabCodeFunction : public ExecuteCodeFunction {
+                                   url, tab_id_, error);
+   }
+   ScriptExecutor* GetScriptExecutor(std::string* error) override {
+-    SolenTabHelper* tab = SolenTabHelper::FromTabId(tab_id_);
++    SolenTabHelper* tab = SolenTabHelper::FromTabId(tab_id_, extension_id());
+     if (!tab) {
+       *error = "The tab was closed.";
+       return nullptr;
+@@ -103,10 +104,11 @@ class SolenTabCodeFunction : public ExecuteCodeFunction {
+   }
+   const GURL& GetWebViewSrc() const override { return GURL::EmptyGURL(); }
+ 
+-  static int VisibleTab() {
++  int VisibleTab() const {
+     for (int id : SolenTabHelper::GetTabIds()) {
+-      if (SolenTabHelper::FromTabId(id)->contents()->GetVisibility() ==
+-          content::Visibility::VISIBLE) {
++      SolenTabHelper* tab = SolenTabHelper::FromTabId(id, extension_id());
++      if (tab && tab->contents()->GetVisibility() ==
++                     content::Visibility::VISIBLE) {
+         return id;
+       }
+     }
+@@ -138,11 +140,13 @@ class SolenIsAllowedFileAccessFunction : public ExtensionFunction {
+   }
+ };
+ 
+-// Extensions never run in private tabs.
+ class SolenIsAllowedIncognitoAccessFunction : public ExtensionFunction {
+  private:
+   ~SolenIsAllowedIncognitoAccessFunction() override = default;
+-  ResponseAction Run() override { return RespondNow(WithArguments(false)); }
++  ResponseAction Run() override {
++    return RespondNow(WithArguments(
++        util::IsIncognitoEnabled(extension_id(), browser_context())));
++  }
+ };
+ 
+ constexpr ExtensionFunctionRegistry::FactoryEntry kFunctions[] = {
+diff --git a/solen/extensions/solen_tab_helper.cc b/solen/extensions/solen_tab_helper.cc
+index 2229262d15..f364cbc7e9 100644
+--- a/solen/extensions/solen_tab_helper.cc
++++ b/solen/extensions/solen_tab_helper.cc
+@@ -21,6 +21,7 @@
+ #include "content/public/browser/visibility.h"
+ #include "content/public/browser/web_contents.h"
+ #include "extensions/browser/extension_frame_host.h"
++#include "extensions/browser/extension_util.h"
+ #include "extensions/browser/view_type_utils.h"
+ #include "extensions/common/constants.h"
+ #include "extensions/common/mojom/frame.mojom.h"
+@@ -97,6 +98,7 @@ WEB_CONTENTS_USER_DATA_KEY_IMPL(SolenExtensionWebContentsObserver);
+ SolenTabHelper::SolenTabHelper(content::WebContents* web_contents)
+     : content::WebContentsObserver(web_contents),
+       content::WebContentsUserData<SolenTabHelper>(*web_contents),
++      is_private_(web_contents->GetPrivateSession().has_value()),
+       script_executor_(web_contents) {
+   SolenExtensionWebContentsObserver::CreateForWebContents(web_contents);
+   SetViewType(web_contents, mojom::ViewType::kTabContents);
+@@ -126,6 +128,19 @@ SolenTabHelper* SolenTabHelper::FromTabId(int tab_id) {
+   return it == Tabs().end() ? nullptr : it->second.get();
+ }
+ 
++// static
++SolenTabHelper* SolenTabHelper::FromTabId(int tab_id,
++                                          const std::string& extension_id) {
++  SolenTabHelper* tab = FromTabId(tab_id);
++  return tab && tab->IsVisibleTo(extension_id) ? tab : nullptr;
++}
++
++bool SolenTabHelper::IsVisibleTo(const std::string& extension_id) {
++  return !is_private_ ||
++         util::IsIncognitoEnabled(extension_id,
++                                  web_contents()->GetBrowserContext());
++}
++
+ // static
+ std::vector<int> SolenTabHelper::GetTabIds() {
+   std::vector<int> ids;
+@@ -157,7 +172,7 @@ base::DictValue SolenTabHelper::Describe() {
+   tab.Set("discarded", false);
+   tab.Set("frozen", false);
+   tab.Set("autoDiscardable", true);
+-  tab.Set("incognito", false);
++  tab.Set("incognito", is_private_);
+   tab.Set("status", web_contents()->IsLoading() ? "loading" : "complete");
+   tab.Set("url", web_contents()->GetLastCommittedURL().spec());
+   tab.Set("title", web_contents()->GetTitle());
+@@ -208,6 +223,9 @@ void SolenTabHelper::SendTabId(content::RenderFrameHost* host) {
+           ->GetLocalFrame(host);
+   if (frame) {
+     frame->SetTabId(tab_id_);
++    if (is_private_) {
++      frame->SetPrivate();
++    }
+   }
+ }
+ 
+diff --git a/solen/extensions/solen_tab_helper.h b/solen/extensions/solen_tab_helper.h
+index 5d8ab588ef..531236a537 100644
+--- a/solen/extensions/solen_tab_helper.h
++++ b/solen/extensions/solen_tab_helper.h
+@@ -54,9 +54,13 @@ class SolenTabHelper : public content::WebContentsObserver,
+   ~SolenTabHelper() override;
+ 
+   static SolenTabHelper* FromTabId(int tab_id);
++  // Null also for a tab of private mode that this extension may not see.
++  static SolenTabHelper* FromTabId(int tab_id, const std::string& extension_id);
+   static std::vector<int> GetTabIds();
+ 
+   int tab_id() const { return tab_id_; }
++  bool is_private() const { return is_private_; }
++  bool IsVisibleTo(const std::string& extension_id);
+   content::WebContents* contents() { return web_contents(); }
+   ScriptExecutor* script_executor() { return &script_executor_; }
+ 
+@@ -78,6 +82,7 @@ class SolenTabHelper : public content::WebContentsObserver,
+   void SendTabId(content::RenderFrameHost* host);
+ 
+   int tab_id_ = -1;
++  const bool is_private_;
+   std::map<std::string, std::string> panel_scripts_;
+   ScriptExecutor script_executor_;
+ 
+diff --git a/solen/extensions/solen_web_navigation.cc b/solen/extensions/solen_web_navigation.cc
+index d48f3bd093..e76b7ece6d 100644
+--- a/solen/extensions/solen_web_navigation.cc
++++ b/solen/extensions/solen_web_navigation.cc
+@@ -9,6 +9,7 @@
+ #include <string>
+ #include <utility>
+ 
++#include "base/functional/bind.h"
+ #include "base/memory/ref_counted.h"
+ #include "base/supports_user_data.h"
+ #include "base/time/time.h"
+@@ -21,6 +22,7 @@
+ #include "extensions/browser/event_router.h"
+ #include "extensions/browser/extension_api_frame_id_map.h"
+ #include "extensions/browser/extension_event_histogram_value.h"
++#include "extensions/browser/extension_util.h"
+ #include "extensions/common/api/extension_types.h"
+ #include "extensions/common/mojom/event_dispatcher.mojom.h"
+ #include "net/base/net_errors.h"
+@@ -91,6 +93,15 @@ void Send(content::WebContents* contents,
+                                        contents->GetBrowserContext());
+   event->filter_info = mojom::EventFilteringInfo::New();
+   event->filter_info->url = url;
++  if (contents->GetPrivateSession()) {
++    event->will_dispatch_callback = base::BindRepeating(
++        [](content::BrowserContext* context, mojom::ContextType,
++           const Extension* extension, const base::DictValue*,
++           std::optional<base::ListValue>&, mojom::EventFilteringInfoPtr&,
++           bool*) {
++          return extension && util::IsIncognitoEnabled(extension, context);
++        });
++  }
+   router->BroadcastEvent(std::move(event));
+ }
+ 
+@@ -389,16 +400,16 @@ ExtensionFunction::ResponseAction SolenGetFrameFunction::Run() {
+       return RespondNow(Error(
+           "Either documentId or both tabId and frameId must be specified."));
+     }
+-    SolenTabHelper* tab = SolenTabHelper::FromTabId(*tab_id);
++    SolenTabHelper* tab = SolenTabHelper::FromTabId(*tab_id, extension_id());
+     host = tab ? FrameMap::GetRenderFrameHostById(tab->contents(), *frame_id)
+                : nullptr;
+   }
+ 
+   FrameState* state = VisibleState(host);
+-  // Private tabs have no tab id.
+   const int found_tab =
+       host ? TabIdOf(content::WebContents::FromRenderFrameHost(host)) : -1;
+-  if (!state || found_tab == -1 || (tab_id && *tab_id != found_tab) ||
++  if (!state || !SolenTabHelper::FromTabId(found_tab, extension_id()) ||
++      (tab_id && *tab_id != found_tab) ||
+       (frame_id && *frame_id != FrameMap::GetFrameId(host))) {
+     return RespondNow(WithArguments(base::Value()));
+   }
+@@ -415,7 +426,7 @@ ExtensionFunction::ResponseAction SolenGetAllFramesFunction::Run() {
+   EXTENSION_FUNCTION_VALIDATE(details);
+   const std::optional<int> tab_id = details->FindInt("tabId");
+   EXTENSION_FUNCTION_VALIDATE(tab_id);
+-  SolenTabHelper* tab = SolenTabHelper::FromTabId(*tab_id);
++  SolenTabHelper* tab = SolenTabHelper::FromTabId(*tab_id, extension_id());
+   if (!tab) {
+     return RespondNow(WithArguments(base::Value()));
+   }
+diff --git a/third_party/blink/renderer/core/loader/frame_fetch_context.cc b/third_party/blink/renderer/core/loader/frame_fetch_context.cc
+index db9d7af4d6..368a097621 100644
+--- a/third_party/blink/renderer/core/loader/frame_fetch_context.cc
++++ b/third_party/blink/renderer/core/loader/frame_fetch_context.cc
+@@ -1305,6 +1305,15 @@ String FrameFetchContext::GetSVGCacheIdentifier() const {
+   return page->GetSVGDocumentResourceTracker().GetCacheIdentifier();
+ }
+ 
++String FrameFetchContext::GetPrivateCacheIdentifier() const {
++  if (GetResourceFetcherProperties().IsDetached()) {
++    return String();
++  }
++  const std::optional<base::UnguessableToken>& nonce =
++      document_->domWindow()->GetStorageKey().GetNonce();
++  return nonce ? String::FromUtf8(nonce->ToString()) : String();
++}
++
+ const ClientHintsPreferences& FrameFetchContext::GetClientHintsPreferences()
+     const {
+   if (GetResourceFetcherProperties().IsDetached()) {
+diff --git a/third_party/blink/renderer/core/loader/frame_fetch_context.h b/third_party/blink/renderer/core/loader/frame_fetch_context.h
+index 118a0861d5..978334c716 100644
+--- a/third_party/blink/renderer/core/loader/frame_fetch_context.h
++++ b/third_party/blink/renderer/core/loader/frame_fetch_context.h
+@@ -221,6 +221,7 @@ class CORE_EXPORT FrameFetchContext final : public BaseFetchContext,
+       const String& url,
+       const HashMap<HashAlgorithm, String>& integrity_hashes) override;
+   String GetSVGCacheIdentifier() const override;
++  String GetPrivateCacheIdentifier() const override;
+ 
+   const ClientHintsPreferences& GetClientHintsPreferences() const;
+   float GetDevicePixelRatio() const;
+diff --git a/third_party/blink/renderer/platform/loader/fetch/fetch_context.h b/third_party/blink/renderer/platform/loader/fetch/fetch_context.h
+index 194a1e009b..7dc088b04f 100644
+--- a/third_party/blink/renderer/platform/loader/fetch/fetch_context.h
++++ b/third_party/blink/renderer/platform/loader/fetch/fetch_context.h
+@@ -285,6 +285,9 @@ class PLATFORM_EXPORT FetchContext : public GarbageCollected<FetchContext> {
+       const HashMap<HashAlgorithm, String>& integrity_hashes) {}
+ 
+   virtual String GetSVGCacheIdentifier() const { return String(); }
++  // Solen: not null for a page with a storage of its own, which then shares
++  // nothing with other pages in the memory cache either.
++  virtual String GetPrivateCacheIdentifier() const { return String(); }
+ 
+  protected:
+   const Vector<KURL> empty_unused_preloads_;
+diff --git a/third_party/blink/renderer/platform/loader/fetch/resource_fetcher.cc b/third_party/blink/renderer/platform/loader/fetch/resource_fetcher.cc
+index d368ad93a5..3fc674715a 100644
+--- a/third_party/blink/renderer/platform/loader/fetch/resource_fetcher.cc
++++ b/third_party/blink/renderer/platform/loader/fetch/resource_fetcher.cc
+@@ -3140,6 +3140,10 @@ String ResourceFetcher::GetCacheIdentifier(const KURL& url,
+     return bundle->GetCacheIdentifier();
+   }
+ 
++  if (String identifier = context_->GetPrivateCacheIdentifier()) {
++    return identifier;
++  }
++
+   return MemoryCache::DefaultCacheIdentifier();
+ }
+ 

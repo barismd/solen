@@ -1,0 +1,1072 @@
+diff --git a/content/browser/web_contents/web_contents_impl.cc b/content/browser/web_contents/web_contents_impl.cc
+index eb1397a..629d39c 100644
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -79,6 +79,7 @@
+ #include "content/browser/devtools/protocol/page_handler.h"
+ #include "content/browser/devtools/render_frame_devtools_agent_host.h"
+ #include "content/browser/display_cutout/display_cutout_host_impl.h"
++#include "content/browser/display_cutout/safe_area_insets_host_impl.h"
+ #include "content/browser/dom_storage/dom_storage_context_wrapper.h"
+ #include "content/browser/dom_storage/session_storage_namespace_handle_impl.h"
+ #include "content/browser/download/mhtml_generation_manager.h"
+@@ -171,6 +172,7 @@
+ #include "content/public/browser/restore_type.h"
+ #include "content/public/browser/scoped_accessibility_mode.h"
+ #include "content/public/browser/site_isolation_policy.h"
++#include "content/public/browser/solen_safe_area.h"
+ #include "content/public/browser/ssl_status.h"
+ #include "content/public/browser/storage_partition.h"
+ #include "content/public/browser/user_browser_context.h"
+@@ -1481,6 +1483,9 @@ WebContentsImpl::WebContentsImpl(BrowserContext* browser_context)
+   node_.SetFocusedFrameTree(&primary_frame_tree_);
+ #if BUILDFLAG(IS_ANDROID)
+   safe_area_insets_host_ = SafeAreaInsetsHost::Create(this);
++#elif BUILDFLAG(IS_IOS)
++  // Solen: the one that does not ask for full screen.
++  safe_area_insets_host_ = std::make_unique<SafeAreaInsetsHostImpl>(this);
+ #endif
+ 
+   auto* const native_theme = ui::NativeTheme::GetInstanceForWeb();
+@@ -2725,7 +2730,7 @@ bool WebContentsImpl::IsFullAccessibilityModeForTesting() {
+   return accessibility_mode_ == ui::kAXModeDefaultForTests;
+ }
+ 
+-#if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
+ 
+ void WebContentsImpl::SetDisplayCutoutSafeArea(gfx::Insets insets) {
+   OPTIONAL_TRACE_EVENT0("content", "WebContentsImpl::SetDisplayCutoutSafeArea");
+@@ -2736,6 +2741,13 @@ void WebContentsImpl::SetDisplayCutoutSafeArea(gfx::Insets insets) {
+ 
+ #endif
+ 
++#if BUILDFLAG(IS_IOS)
++// Solen: for content/shell, which knows only WebContents.
++void SetSolenSafeArea(WebContents* contents, const gfx::Insets& insets) {
++  static_cast<WebContentsImpl*>(contents)->SetDisplayCutoutSafeArea(insets);
++}
++#endif
++
+ void WebContentsImpl::ShowInterestInElement(const GlobalDOMNodeId& node_id) {
+   OPTIONAL_TRACE_EVENT0("content", "WebContentsImpl::ShowInterestInElement");
+   auto* rfh = static_cast<RenderFrameHostImpl*>(
+diff --git a/content/browser/web_contents/web_contents_impl.h b/content/browser/web_contents/web_contents_impl.h
+index 4ee8745..0bd138f 100644
+--- a/content/browser/web_contents/web_contents_impl.h
++++ b/content/browser/web_contents/web_contents_impl.h
+@@ -1575,7 +1575,8 @@ class CONTENT_EXPORT WebContentsImpl
+                                  const gfx::RectF& active_rect);
+ #endif
+ 
+-#if BUILDFLAG(IS_ANDROID)
++// Solen: on iOS as well.
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
+   // Called by WebContentsAndroid to send the Display Cutout safe area to
+   // DisplayCutoutHostImpl.
+   void SetDisplayCutoutSafeArea(gfx::Insets insets);
+diff --git a/content/public/browser/solen_safe_area.h b/content/public/browser/solen_safe_area.h
+new file mode 100644
+index 0000000..5d2e44c
+--- /dev/null
++++ b/content/public/browser/solen_safe_area.h
+@@ -0,0 +1,22 @@
++// Solen: env(safe-area-inset-*) of a page. The LICENSE of Solen applies.
++
++#ifndef CONTENT_PUBLIC_BROWSER_SOLEN_SAFE_AREA_H_
++#define CONTENT_PUBLIC_BROWSER_SOLEN_SAFE_AREA_H_
++
++#include "content/common/content_export.h"
++
++namespace gfx {
++class Insets;
++}
++
++namespace content {
++
++class WebContents;
++
++// In points.
++CONTENT_EXPORT void SetSolenSafeArea(WebContents* contents,
++                                     const gfx::Insets& insets);
++
++}  // namespace content
++
++#endif  // CONTENT_PUBLIC_BROWSER_SOLEN_SAFE_AREA_H_
+diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
+index d9a1df4..faba214 100644
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -303,6 +303,8 @@ static_library("content_shell_lib") {
+       "browser/solen_services_ios.mm",
+       "browser/solen_tabs_ios.h",
+       "browser/solen_tabs_ios.mm",
++      "browser/solen_web_apps_ios.h",
++      "browser/solen_web_apps_ios.mm",
+       "browser/solen_ui_api.h",
+     ]
+     frameworks = [
+diff --git a/content/shell/browser/shell.cc b/content/shell/browser/shell.cc
+index 9759fed..2ff535d 100644
+--- a/content/shell/browser/shell.cc
++++ b/content/shell/browser/shell.cc
+@@ -28,6 +28,8 @@
+ #include "content/shell/browser/solen_private_session_ios.h"
+ #include "content/shell/browser/solen_services_ios.h"
+ #include "content/shell/browser/solen_tabs_ios.h"
++#include "content/shell/browser/solen_web_apps_ios.h"
++#include "third_party/blink/public/mojom/manifest/application_context.mojom.h"
+ #include "third_party/blink/public/common/permissions/permission_utils.h"
+ #endif
+ #include "cc/input/browser_controls_offset_tag_modifications.h"
+@@ -694,11 +696,27 @@ blink::mojom::DisplayMode Shell::GetDisplayMode(
+   // TODO: should return blink::mojom::DisplayModeFullscreen wherever user puts
+   // a browser window into fullscreen (not only in case of renderer-initiated
+   // fullscreen mode): crbug.com/476874.
+-  return IsFullscreenForTabOrPending(web_contents)
+-             ? blink::mojom::DisplayMode::kFullscreen
+-             : blink::mojom::DisplayMode::kBrowser;
++  if (IsFullscreenForTabOrPending(web_contents)) {
++    return blink::mojom::DisplayMode::kFullscreen;
++  }
++#if BUILDFLAG(IS_IOS)
++  // Solen: an installed website.
++  if (const SolenAppMode* app = SolenAppModeFor(web_contents)) {
++    return app->display;
++  }
++#endif
++  return blink::mojom::DisplayMode::kBrowser;
+ }
+ 
++#if BUILDFLAG(IS_IOS)
++blink::mojom::ApplicationContext Shell::GetApplicationContext(
++    const WebContents* web_contents) {
++  return SolenAppModeFor(web_contents)
++             ? blink::mojom::ApplicationContext::kApplication
++             : blink::mojom::ApplicationContext::kNone;
++}
++#endif
++
+ #if !BUILDFLAG(IS_ANDROID)
+ void Shell::RegisterProtocolHandler(RenderFrameHost* requesting_frame,
+                                     const std::string& protocol,
+diff --git a/content/shell/browser/shell.h b/content/shell/browser/shell.h
+index ece1d02..14ab2cb 100644
+--- a/content/shell/browser/shell.h
++++ b/content/shell/browser/shell.h
+@@ -148,6 +148,10 @@ class Shell : public WebContentsDelegate, public WebContentsObserver {
+   bool IsFullscreenForTabOrPending(const WebContents* web_contents) override;
+   blink::mojom::DisplayMode GetDisplayMode(
+       const WebContents* web_contents) override;
++#if BUILDFLAG(IS_IOS)
++  blink::mojom::ApplicationContext GetApplicationContext(
++      const WebContents* web_contents) override;
++#endif
+ #if !BUILDFLAG(IS_ANDROID)
+   void RegisterProtocolHandler(RenderFrameHost* requesting_frame,
+                                const std::string& protocol,
+diff --git a/content/shell/browser/shell_content_browser_client.cc b/content/shell/browser/shell_content_browser_client.cc
+index 9f1652e..e705dfb 100644
+--- a/content/shell/browser/shell_content_browser_client.cc
++++ b/content/shell/browser/shell_content_browser_client.cc
+@@ -12,6 +12,8 @@
+ #include "content/shell/browser/solen_passkeys_ios.h"
+ #include "content/shell/browser/solen_services_ios.h"
+ #include "content/shell/browser/solen_tabs_ios.h"
++#include "content/shell/browser/solen_web_apps_ios.h"
++#include "third_party/blink/public/mojom/badging/badging.mojom.h"
+ #endif
+ 
+ #include <stddef.h>
+@@ -66,6 +68,7 @@
+ #include "content/public/browser/page_navigator.h"
+ #include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/security_principal.h"
++#include "content/public/browser/service_worker_version_base_info.h"
+ #include "content/public/browser/storage_partition.h"
+ #include "content/public/browser/web_authentication_delegate.h"
+ #include "content/public/browser/web_authentication_request_proxy.h"
+@@ -643,6 +646,10 @@ void ShellContentBrowserClient::OverrideWebPreferences(
+   // Solen: there are no tabs yet, and a second window would be invisible. Links
+   // for a new window open in the same page.
+   prefs->supports_multiple_windows = HasSolenUI();
++  // As in Chrome: an installed website may play without a tap.
++  if (const SolenAppMode* app = SolenAppModeFor(web_contents)) {
++    prefs->web_app_scope = app->scope;
++  }
+   // A desktop page is as wide as a desktop, except for the store, which fits.
+   if (IsExtensionStore(web_contents->GetVisibleURL())) {
+     prefs->viewport_meta_enabled = true;
+@@ -731,6 +738,28 @@ ShellContentBrowserClient::RunSecondaryMediaService() {
+   return remote;
+ }
+ 
++#if BUILDFLAG(IS_IOS)
++namespace {
++void BindBadgeOfFrame(
++    RenderFrameHost* frame,
++    mojo::PendingReceiver<blink::mojom::BadgeService> receiver) {
++  BindSolenBadge(frame->GetLastCommittedURL(), std::move(receiver));
++}
++void BindBadgeOfWorker(
++    const ServiceWorkerVersionBaseInfo& info,
++    mojo::PendingReceiver<blink::mojom::BadgeService> receiver) {
++  BindSolenBadge(info.scope, std::move(receiver));
++}
++}  // namespace
++
++void ShellContentBrowserClient::RegisterBrowserInterfaceBindersForServiceWorker(
++    BrowserContext* browser_context,
++    const ServiceWorkerVersionBaseInfo& service_worker_version_info,
++    mojo::BinderMapWithContext<const ServiceWorkerVersionBaseInfo&>* map) {
++  map->Add<blink::mojom::BadgeService>(&BindBadgeOfWorker);
++}
++#endif
++
+ void ShellContentBrowserClient::RegisterBrowserInterfaceBindersForFrame(
+     RenderFrameHost* render_frame_host,
+     mojo::BinderMapWithContext<RenderFrameHost*>* map) {
+@@ -747,6 +776,7 @@ void ShellContentBrowserClient::RegisterBrowserInterfaceBindersForFrame(
+       base::BindRepeating(&BindRustTestServiceReceiver));
+ #if BUILDFLAG(IS_IOS)
+   map->Add<blink::mojom::ShareService>(&BindSolenShare);
++  map->Add<blink::mojom::BadgeService>(&BindBadgeOfFrame);
+   map->Add<mojom::SolenPrinterHost>(&BindSolenPrinterHost);
+ #endif
+ #if BUILDFLAG(IS_WIN)
+diff --git a/content/shell/browser/shell_content_browser_client.h b/content/shell/browser/shell_content_browser_client.h
+index b892cea..81fdea7 100644
+--- a/content/shell/browser/shell_content_browser_client.h
++++ b/content/shell/browser/shell_content_browser_client.h
+@@ -103,6 +103,13 @@ class ShellContentBrowserClient : public ContentBrowserClient {
+       override;
+   mojo::Remote<::media::mojom::MediaService> RunSecondaryMediaService()
+       override;
++#if BUILDFLAG(IS_IOS)
++  void RegisterBrowserInterfaceBindersForServiceWorker(
++      BrowserContext* browser_context,
++      const ServiceWorkerVersionBaseInfo& service_worker_version_info,
++      mojo::BinderMapWithContext<const ServiceWorkerVersionBaseInfo&>* map)
++      override;
++#endif
+   void RegisterBrowserInterfaceBindersForFrame(
+       RenderFrameHost* render_frame_host,
+       mojo::BinderMapWithContext<RenderFrameHost*>* map) override;
+diff --git a/content/shell/browser/shell_permission_manager.cc b/content/shell/browser/shell_permission_manager.cc
+index 48082b9..d00e65b 100644
+--- a/content/shell/browser/shell_permission_manager.cc
++++ b/content/shell/browser/shell_permission_manager.cc
+@@ -267,6 +267,14 @@ blink::mojom::PermissionStatus ShellPermissionManager::StatusFor(
+   }
+ #endif
+ 
++#if BUILDFLAG(IS_IOS)
++  // Solen: as in Chrome only for websites that are installed.
++  if (permission_type == PermissionType::PERIODIC_BACKGROUND_SYNC &&
++      (is_private || !SolenHasAppOf(requesting_origin))) {
++    return blink::mojom::PermissionStatus::DENIED;
++  }
++#endif
++
+   return IsAllowlistedPermissionType(permission_type)
+              ? blink::mojom::PermissionStatus::GRANTED
+              : blink::mojom::PermissionStatus::DENIED;
+diff --git a/content/shell/browser/solen_tabs_ios.h b/content/shell/browser/solen_tabs_ios.h
+index b37c08e..4a3fd06 100644
+--- a/content/shell/browser/solen_tabs_ios.h
++++ b/content/shell/browser/solen_tabs_ios.h
+@@ -7,6 +7,8 @@
+ 
+ #ifdef __OBJC__
+ #import <UIKit/UIKit.h>
++@protocol SolenTab;
++@protocol SolenUI;
+ #endif
+ 
+ #include <memory>
+@@ -58,7 +60,12 @@ std::u16string SolenText(const std::string& english);
+ bool SolenIsDark();
+ #ifdef __OBJC__
+ UIWindow* SolenWindow();
++// Nil without an interface.
++id<SolenUI> SolenInterface();
++id<SolenTab> SolenTabOf(WebContents* contents);
+ #endif
++// Whether a website of this origin is installed as an app.
++bool SolenHasAppOf(const GURL& origin);
+ 
+ void SolenTabCreated(Shell* shell);
+ void SolenTabChanged(Shell* shell);
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index a771b30..5f6d103 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "content/shell/browser/solen_tabs_ios.h"
++#include "content/shell/browser/solen_web_apps_ios.h"
++#include "third_party/blink/public/common/manifest/manifest_util.h"
+ 
+ #import <UserNotifications/UserNotifications.h>
+ 
+@@ -62,6 +64,7 @@
+ #include "content/public/browser/ssl_status.h"
+ #include "content/public/browser/storage_partition.h"
+ #include "content/public/browser/web_contents.h"
++#include "content/public/browser/solen_safe_area.h"
+ #include "content/public/browser/web_contents_observer.h"
+ #include "components/viz/common/frame_sinks/copy_output_result.h"
+ #include "content/public/common/isolated_world_ids.h"
+@@ -112,6 +115,8 @@
+ #include "third_party/blink/public/web/blink.h"
+ #include "third_party/skia/include/core/SkBitmap.h"
+ #include "ui/base/device_form_factor.h"
++#include "third_party/blink/public/mojom/page/display_cutout.mojom.h"
++#include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/size.h"
+ #include "ui/gfx/native_ui_types.h"
+@@ -149,6 +154,7 @@
+ // How much a private tab is zoomed. The level of a website holds for all tabs.
+ @property(nonatomic) double privateZoom;
+ @property(nonatomic) NSInteger failure;
++@property(nonatomic) BOOL coversEdges;
+ // The site and its wrong certificate, if a person may accept it.
+ @property(nonatomic, copy) NSString* wrongCertificate;
+ @property(nonatomic) BOOL playing;
+@@ -207,7 +213,12 @@ class TabObserver : public WebContentsObserver {
+   void DidStartLoading() override { [tab_ changed]; }
+   void DidStopLoading() override { [tab_ changed]; }
+   void DidChangeThemeColor() override { [tab_ changed]; }
++  void ViewportFitChanged(blink::mojom::ViewportFit value) override {
++    tab_.coversEdges = value == blink::mojom::ViewportFit::kCover;
++    [tab_ changed];
++  }
+   void OnBackgroundColorChanged() override { [tab_ changed]; }
++  void DidFirstVisuallyNonEmptyPaint() override { [tab_ changed]; }
+   // What the interface opens says this itself.
+   void DidStartNavigation(NavigationHandle* handle) override {
+     if (handle->IsInPrimaryMainFrame() && !handle->IsSameDocument()) {
+@@ -465,6 +476,23 @@ UIWindow* SolenWindow() {
+   return GetUi().window;
+ }
+ 
++id<SolenUI> SolenInterface() {
++  return GetUi().ui;
++}
++
++id<SolenTab> SolenTabOf(WebContents* contents) {
++  Shell* shell = Shell::FromWebContents(contents);
++  return shell ? TabFor(shell) : nil;
++}
++
++bool SolenHasAppOf(const GURL& origin) {
++  id<SolenUI> ui = GetUi().ui;
++  return [ui respondsToSelector:@selector(isAppInstalled:origin:)] &&
++         [ui isAppInstalled:@""
++                     origin:base::SysUTF8ToNSString(
++                                url::Origin::Create(origin).Serialize())];
++}
++
+ void SolenTabCreated(Shell* shell) {
+   Ui& ui = GetUi();
+   SolenTabImpl* tab = [[SolenTabImpl alloc] initWithShell:shell];
+@@ -1400,6 +1428,7 @@ void LoadPicture(RenderFrameHost* frame,
+   std::unique_ptr<content::SolenDebugger> _debugger;
+   raw_ptr<content::Shell> _shell;
+   std::unique_ptr<content::TabObserver> _observer;
++  std::unique_ptr<content::SolenWebApps> _apps;
+   UIView* _view;
+   BOOL _changePending;
+   mojo::Remote<content::mojom::SolenPrinter> _printer;
+@@ -1422,6 +1451,7 @@ void LoadPicture(RenderFrameHost* frame,
+     }
+     _observer =
+         std::make_unique<content::TabObserver>(shell->web_contents(), self);
++    _apps = std::make_unique<content::SolenWebApps>(shell->web_contents());
+     [NSNotificationCenter.defaultCenter
+         addObserver:self
+            selector:@selector(appReturns)
+@@ -1438,6 +1468,7 @@ void LoadPicture(RenderFrameHost* frame,
+ }
+ 
+ - (void)shellClosed {
++  _apps.reset();
+   _observer.reset();
+   _shell = nullptr;
+ }
+@@ -1926,6 +1957,59 @@ void LoadPicture(RenderFrameHost* frame,
+   }
+ }
+ 
++- (void)describeApp:(void (^)(NSDictionary<NSString*, id>* _Nullable,
++                              UIImage* _Nullable))done {
++  if (_apps) {
++    _apps->Describe(done);
++  } else {
++    done(nil, nil);
++  }
++}
++
++- (void)setAppScope:(nullable NSString*)scope
++            display:(nullable NSString*)display {
++  if (!_shell) {
++    return;
++  }
++  const GURL url(base::SysNSStringToUTF8(scope));
++  if (!url.is_valid()) {
++    content::SetSolenAppMode([self contents], std::nullopt);
++    return;
++  }
++  blink::mojom::DisplayMode mode =
++      blink::DisplayModeFromString(base::SysNSStringToUTF8(display));
++  if (mode == blink::mojom::DisplayMode::kUndefined) {
++    mode = blink::mojom::DisplayMode::kStandalone;
++  }
++  content::SetSolenAppMode([self contents], content::SolenAppMode{url, mode});
++}
++
++- (void)setSafeArea:(UIEdgeInsets)insets {
++  if (_shell) {
++    content::SetSolenSafeArea(
++        [self contents],
++        gfx::Insets::TLBR(
++            base::ClampRound(insets.top), base::ClampRound(insets.left),
++            base::ClampRound(insets.bottom), base::ClampRound(insets.right)));
++  }
++}
++
++- (void)launchWithAddress:(NSString*)address loads:(BOOL)loads {
++  if (_apps) {
++    _apps->Launch(GURL(base::SysNSStringToUTF8(address)), loads);
++  }
++}
++
++- (void)appWasInstalled {
++  if (_apps) {
++    _apps->WasInstalled();
++  }
++}
++
++- (BOOL)hasPainted {
++  return _shell && [self contents]->CompletedFirstVisuallyNonEmptyPaint();
++}
++
+ - (void)loadPicture:(NSString*)address
+          completion:(void (^)(NSURL* _Nullable, NSString* _Nullable))done {
+   const GURL url(base::SysNSStringToUTF8(address));
+diff --git a/content/shell/browser/solen_ui_api.h b/content/shell/browser/solen_ui_api.h
+index 7a7c5c8..022d62a 100644
+--- a/content/shell/browser/solen_ui_api.h
++++ b/content/shell/browser/solen_ui_api.h
+@@ -125,6 +125,29 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ - (NSArray<NSArray<NSString*>*>*)pagesBehind:(BOOL)back;
+ // Goes so many pages on, or back if negative.
+ - (void)goBy:(NSInteger)pages;
++// What the website is as an app, from its manifest; nil without one. Text: id,
++// start, scope, name, shortName, display, orientation, launch (the
++// launch_handler), icon, and if it says so theme and ground (#rrggbb).
++// shortcuts: name and address of each. maskable: the icon may be cut at its
++// edges. installable: Chrome would install it. `icon` may be missing.
++- (void)describeApp:(void (^)(NSDictionary<NSString*, id>* _Nullable app,
++                              UIImage* _Nullable icon))completion;
++// The tab runs an installed website; nil ends that. To be called before the
++// first load, so that the first script of the page sees it.
++- (void)setAppScope:(nullable NSString*)scope
++            display:(nullable NSString*)display;
++// How much at the edges of the page lies under the round corners and the line of
++// iOS: env(safe-area-inset-*). Only for what no bar of the interface covers.
++- (void)setSafeArea:(UIEdgeInsets)insets;
++// The page said viewport-fit=cover, so it looks after these edges itself.
++@property(nonatomic, readonly) BOOL coversEdges;
++// What window.launchQueue hears. `loads`: together with the page that is loaded
++// next, otherwise at once.
++- (void)launchWithAddress:(NSString*)address loads:(BOOL)loads;
++// The page gets an appinstalled event.
++- (void)appWasInstalled;
++// The page has drawn something.
++@property(nonatomic, readonly) BOOL hasPainted;
+ @end
+ 
+ @protocol SolenEngine <NSObject>
+@@ -333,6 +356,17 @@ typedef NS_ENUM(NSInteger, SolenFiles) {
+                  persistent:(BOOL)persistent;
+ // Tapped or thrown away by the user, or else taken back by the website.
+ - (void)didEndNotification:(NSString*)notificationId byUser:(BOOL)byUser;
++
++// Whether a website is installed as an app, asked for with its id or with its
++// origin; the other one is empty.
++- (BOOL)isAppInstalled:(NSString*)appId origin:(NSString*)origin;
++// The page could be installed, or is. See describeApp:.
++- (void)tab:(id<SolenTab>)tab didFindApp:(NSDictionary<NSString*, id>*)app;
++// The page called prompt() of a beforeinstallprompt event.
++- (void)tab:(id<SolenTab>)tab
++    askToInstall:(void (^)(BOOL accepted))completion;
++// navigator.setAppBadge() from this address. 0 is a dot, nil no badge.
++- (void)setBadge:(nullable NSNumber*)number forAddress:(NSString*)address;
+ @end
+ 
+ NS_ASSUME_NONNULL_END
+diff --git a/content/shell/browser/solen_web_apps_ios.h b/content/shell/browser/solen_web_apps_ios.h
+new file mode 100644
+index 0000000..94396c5
+--- /dev/null
++++ b/content/shell/browser/solen_web_apps_ios.h
+@@ -0,0 +1,100 @@
++// Copyright 2027 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CONTENT_SHELL_BROWSER_SOLEN_WEB_APPS_IOS_H_
++#define CONTENT_SHELL_BROWSER_SOLEN_WEB_APPS_IOS_H_
++
++#ifdef __OBJC__
++#import <UIKit/UIKit.h>
++#endif
++
++#include <memory>
++#include <optional>
++#include <string>
++
++#include "base/memory/weak_ptr.h"
++#include "base/time/time.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "mojo/public/cpp/bindings/pending_receiver.h"
++#include "mojo/public/cpp/bindings/receiver.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "third_party/blink/public/common/manifest/manifest.h"
++#include "third_party/blink/public/mojom/app_banner/app_banner.mojom.h"
++#include "third_party/blink/public/mojom/badging/badging.mojom-forward.h"
++#include "third_party/blink/public/mojom/manifest/display_mode.mojom.h"
++#include "third_party/blink/public/mojom/manifest/manifest.mojom-forward.h"
++#include "url/gurl.h"
++
++namespace content {
++
++// Websites as apps (PWA). The interface keeps the list of installed ones and
++// shows them; here is what the page and the engine have to know.
++
++// Set by the interface for a tab that runs an installed website.
++struct SolenAppMode {
++  GURL scope;
++  blink::mojom::DisplayMode display = blink::mojom::DisplayMode::kStandalone;
++};
++// Null for an ordinary tab. May be called with null.
++const SolenAppMode* SolenAppModeFor(const WebContents* contents);
++void SetSolenAppMode(WebContents* contents, std::optional<SolenAppMode> mode);
++
++// navigator.setAppBadge(), of a page or of a service worker with this address.
++void BindSolenBadge(const GURL& address,
++                    mojo::PendingReceiver<blink::mojom::BadgeService> receiver);
++
++#ifdef __OBJC__
++// One for each tab. Stands for AppBannerManager and webapps::LaunchQueue, which
++// live in components that need much of Chrome.
++class SolenWebApps : public WebContentsObserver,
++                     public blink::mojom::AppBannerService {
++ public:
++  using Description =
++      void (^)(NSDictionary<NSString*, id>* app, UIImage* icon);
++
++  explicit SolenWebApps(WebContents* contents);
++  SolenWebApps(const SolenWebApps&) = delete;
++  SolenWebApps& operator=(const SolenWebApps&) = delete;
++  ~SolenWebApps() override;
++
++  // See solen_ui_api.h.
++  void Describe(Description done);
++  void Launch(const GURL& address, bool loads);
++  void WasInstalled();
++
++  // WebContentsObserver:
++  void PrimaryPageChanged(Page& page) override;
++  void DidFinishNavigation(NavigationHandle* handle) override;
++  void DidFinishLoad(RenderFrameHost* frame, const GURL& url) override;
++  void DidUpdateWebManifestURL(RenderFrameHost* frame,
++                               const GURL& url) override;
++
++  // blink::mojom::AppBannerService:
++  void DisplayAppBanner() override;
++
++ private:
++  void Look();
++  void Forget();
++  void OnManifest(blink::mojom::ManifestRequestResult result,
++                  const GURL& url,
++                  std::optional<blink::Manifest> manifest);
++  void OfferToPage();
++  void OnAnswer(bool accepted);
++  void Enqueue(const GURL& address, base::TimeTicks began, bool navigated);
++  bool IsSecure();
++
++  bool loaded_ = false;
++  // What window.launchQueue hears when the next page is there.
++  GURL launch_;
++  base::TimeTicks launch_began_;
++  mojo::Receiver<blink::mojom::AppBannerService> service_{this};
++  mojo::Remote<blink::mojom::AppBannerEvent> event_;
++  // Ends with the page.
++  base::WeakPtrFactory<SolenWebApps> page_{this};
++};
++#endif
++
++}  // namespace content
++
++#endif  // CONTENT_SHELL_BROWSER_SOLEN_WEB_APPS_IOS_H_
+diff --git a/content/shell/browser/solen_web_apps_ios.mm b/content/shell/browser/solen_web_apps_ios.mm
+new file mode 100644
+index 0000000..e01b685
+--- /dev/null
++++ b/content/shell/browser/solen_web_apps_ios.mm
+@@ -0,0 +1,426 @@
++// Copyright 2027 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "content/shell/browser/solen_web_apps_ios.h"
++
++#include <algorithm>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_util.h"
++#include "base/strings/stringprintf.h"
++#include "base/strings/sys_string_conversions.h"
++#include "content/public/browser/manifest_icon_downloader.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_entry.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/page.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/render_view_host.h"
++#include "content/public/browser/render_widget_host.h"
++#include "content/public/browser/ssl_status.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_user_data.h"
++#include "content/shell/browser/solen_tabs_ios.h"
++#include "content/shell/browser/solen_ui_api.h"
++#include "mojo/public/cpp/bindings/associated_remote.h"
++#include "mojo/public/cpp/bindings/self_owned_receiver.h"
++#include "net/cert/cert_status_flags.h"
++#include "services/network/public/cpp/is_potentially_trustworthy.h"
++#include "services/service_manager/public/cpp/interface_provider.h"
++#include "skia/ext/skia_utils_ios.h"
++#include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
++#include "third_party/blink/public/common/manifest/manifest_icon_selector.h"
++#include "third_party/blink/public/common/manifest/manifest_util.h"
++#include "third_party/blink/public/mojom/badging/badging.mojom.h"
++#include "third_party/blink/public/mojom/file_system_access/file_system_access_directory_handle.mojom.h"
++#include "third_party/blink/public/mojom/installation/installation.mojom.h"
++#include "third_party/blink/public/mojom/manifest/manifest.mojom.h"
++#include "third_party/blink/public/mojom/manifest/manifest_launch_handler.mojom.h"
++#include "third_party/blink/public/mojom/web_launch/web_launch.mojom.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "url/origin.h"
++
++namespace content {
++namespace {
++
++using blink::mojom::DisplayMode;
++using Purpose = blink::mojom::ManifestImageResource_Purpose;
++
++// The place in `contents` where the mode is kept.
++class AppModeData : public WebContentsUserData<AppModeData> {
++ public:
++  ~AppModeData() override = default;
++  SolenAppMode mode;
++
++ private:
++  friend class WebContentsUserData<AppModeData>;
++  explicit AppModeData(WebContents* contents)
++      : WebContentsUserData<AppModeData>(*contents) {}
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(AppModeData);
++
++// iOS makes icons of 180 pixels; larger ones look better in a list.
++constexpr int kIdealIcon = 512;
++constexpr int kLeastIcon = 144;  // As in Chrome.
++
++class Badge : public blink::mojom::BadgeService {
++ public:
++  explicit Badge(const GURL& address) : address_(address) {}
++  void SetBadge(blink::mojom::BadgeValuePtr value) override {
++    Tell(value->is_number() ? @(value->get_number()) : @0);
++  }
++  void ClearBadge() override { Tell(nil); }
++
++ private:
++  void Tell(NSNumber* number) {
++    id<SolenUI> ui = SolenInterface();
++    if ([ui respondsToSelector:@selector(setBadge:forAddress:)]) {
++      [ui setBadge:number forAddress:base::SysUTF8ToNSString(address_.spec())];
++    }
++  }
++  const GURL address_;
++};
++
++// As in Chrome for Android: the first wish that it knows.
++DisplayMode DisplayOf(const blink::Manifest& manifest) {
++  for (const auto& wish : manifest.display_override()) {
++    if (blink::IsBasicDisplayMode(wish.display())) {
++      return wish.display();
++    }
++  }
++  return manifest.display();
++}
++
++NSString* ToText(const std::u16string& text) {
++  return base::SysUTF16ToNSString(text);
++}
++NSString* ToText(const GURL& url) {
++  return base::SysUTF8ToNSString(url.spec());
++}
++NSString* ToText(SkColor color) {
++  return base::SysUTF8ToNSString(base::StringPrintf(
++      "#%02x%02x%02x", SkColorGetR(color), SkColorGetG(color),
++      SkColorGetB(color)));
++}
++
++// The best icon for a tile that iOS shows without transparency, with whether it
++// is made to be cut ("maskable").
++std::pair<GURL, bool> IconOf(const blink::Manifest& manifest) {
++  blink::ManifestIconSelectorParams params;
++  params.ideal_icon_size_in_px = kIdealIcon;
++  params.minimum_icon_size_in_px = kLeastIcon;
++  params.purpose = Purpose::MASKABLE;
++  const auto cut =
++      blink::ManifestIconSelector::FindBestMatchingIcon(manifest.icons(), params);
++  if (cut) {
++    return {cut->icon_url, true};
++  }
++  params.purpose = Purpose::ANY;
++  const auto any =
++      blink::ManifestIconSelector::FindBestMatchingIcon(manifest.icons(), params);
++  return {any ? any->icon_url : GURL(), false};
++}
++
++NSString* LaunchModeOf(const blink::Manifest& manifest) {
++  using Mode = blink::mojom::ManifestLaunchHandler_ClientMode;
++  if (!manifest.launch_handler()) {
++    return @"auto";
++  }
++  switch (manifest.launch_handler()->parsed_client_mode()) {
++    case Mode::kNavigateNew:
++      return @"navigate-new";
++    case Mode::kNavigateExisting:
++      return @"navigate-existing";
++    case Mode::kFocusExisting:
++      return @"focus-existing";
++    default:
++      return @"auto";
++  }
++}
++
++// Nil if the page has no manifest of its own. The rules for "installable" are
++// those of InstallableEvaluator.
++NSDictionary<NSString*, id>* ToDictionary(
++    const std::optional<blink::Manifest>& manifest,
++    bool secure) {
++  if (!manifest || !manifest->manifest_url().is_valid()) {
++    return nil;
++  }
++  const DisplayMode display = DisplayOf(*manifest);
++  const std::u16string name = manifest->name().value_or(
++      manifest->short_name().value_or(std::u16string()));
++  const auto [icon, maskable] = IconOf(*manifest);
++  const bool installable =
++      secure && !name.empty() && manifest->start_url().is_valid() &&
++      icon.is_valid() &&
++      (display == DisplayMode::kStandalone ||
++       display == DisplayMode::kFullscreen ||
++       display == DisplayMode::kMinimalUi);
++  NSMutableArray* shortcuts = [NSMutableArray array];
++  for (const auto& shortcut : manifest->shortcuts()) {
++    [shortcuts
++        addObject:@[ ToText(shortcut.name), ToText(shortcut.url) ]];
++  }
++  NSMutableDictionary<NSString*, id>* app = [@{
++    @"id" : ToText(manifest->id()),
++    @"start" : ToText(manifest->start_url()),
++    @"scope" : ToText(manifest->scope()),
++    @"name" : ToText(name),
++    @"shortName" : ToText(manifest->short_name().value_or(name)),
++    @"display" : base::SysUTF8ToNSString(blink::DisplayModeToString(display)),
++    @"orientation" : base::SysUTF8ToNSString(
++        blink::WebScreenOrientationLockTypeToString(manifest->orientation())),
++    @"launch" : LaunchModeOf(*manifest),
++    @"shortcuts" : shortcuts,
++    @"maskable" : @(maskable),
++    @"icon" : ToText(icon),
++    @"installable" : @(installable),
++  } mutableCopy];
++  if (manifest->theme_color()) {
++    app[@"theme"] = ToText(*manifest->theme_color());
++  }
++  if (manifest->background_color()) {
++    app[@"ground"] = ToText(*manifest->background_color());
++  }
++  return app;
++}
++
++}  // namespace
++
++const SolenAppMode* SolenAppModeFor(const WebContents* contents) {
++  const AppModeData* data =
++      contents ? AppModeData::FromWebContents(contents) : nullptr;
++  return data ? &data->mode : nullptr;
++}
++
++void SetSolenAppMode(WebContents* contents, std::optional<SolenAppMode> mode) {
++  if (mode) {
++    AppModeData::CreateForWebContents(contents);
++    AppModeData::FromWebContents(contents)->mode = std::move(*mode);
++  } else {
++    contents->RemoveUserData(AppModeData::UserDataKey());
++  }
++  // For a page that is there already: web_app_scope and display-mode.
++  contents->NotifyPreferencesChanged();
++  contents->GetPrimaryMainFrame()
++      ->GetRenderViewHost()
++      ->GetWidget()
++      ->SynchronizeVisualProperties();
++}
++
++void BindSolenBadge(
++    const GURL& address,
++    mojo::PendingReceiver<blink::mojom::BadgeService> receiver) {
++  mojo::MakeSelfOwnedReceiver(std::make_unique<Badge>(address),
++                              std::move(receiver));
++}
++
++SolenWebApps::SolenWebApps(WebContents* contents)
++    : WebContentsObserver(contents) {}
++
++SolenWebApps::~SolenWebApps() = default;
++
++bool SolenWebApps::IsSecure() {
++  NavigationEntry* entry =
++      web_contents()->GetController().GetLastCommittedEntry();
++  return entry &&
++         network::IsOriginPotentiallyTrustworthy(
++             web_contents()->GetPrimaryMainFrame()->GetLastCommittedOrigin()) &&
++         !net::IsCertStatusError(entry->GetSSL().cert_status);
++}
++
++void SolenWebApps::Describe(Description done) {
++  web_contents()->GetPrimaryPage().GetManifest(base::BindOnce(
++      [](base::WeakPtr<SolenWebApps> self, Description answer,
++         blink::mojom::ManifestRequestResult result, const GURL& url,
++         std::optional<blink::Manifest> manifest) {
++        NSDictionary<NSString*, id>* app =
++            self ? ToDictionary(manifest, self->IsSecure()) : nil;
++        if (!app) {
++          answer(nil, nil);
++          return;
++        }
++        const GURL icon = IconOf(*manifest).first;
++        // May also ask for a picture that is larger than needed; it is scaled.
++        const bool begun =
++            icon.is_valid() &&
++            ManifestIconDownloader::Download(
++                self->web_contents(), icon, kIdealIcon, kLeastIcon, 2048,
++                base::BindOnce(
++                    [](Description last, NSDictionary<NSString*, id>* found,
++                       const SkBitmap& bitmap) {
++                      UIImage* image = nil;
++                      if (!bitmap.drawsNothing()) {
++                        CGColorSpaceRef space =
++                            CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++                        image = skia::SkBitmapToUIImageWithColorSpace(
++                            bitmap, 1, space);
++                        CGColorSpaceRelease(space);
++                      }
++                      last(found, image);
++                    },
++                    answer, app));
++        if (!begun) {
++          answer(app, nil);
++        }
++      },
++      page_.GetWeakPtr(), done));
++}
++
++void SolenWebApps::PrimaryPageChanged(Page& page) {
++  Forget();
++  loaded_ = false;
++}
++
++void SolenWebApps::DidFinishNavigation(NavigationHandle* handle) {
++  if (!handle->IsInPrimaryMainFrame() || !handle->HasCommitted() ||
++      handle->IsSameDocument()) {
++    return;
++  }
++  if (launch_.is_valid()) {
++    const GURL address = std::exchange(launch_, GURL());
++    if (!handle->IsErrorPage()) {
++      Enqueue(address, launch_began_, /*navigated=*/true);
++    }
++  }
++  if (handle->IsServedFromBackForwardCache()) {
++    loaded_ = true;
++    Look();
++  }
++}
++
++void SolenWebApps::DidFinishLoad(RenderFrameHost* frame, const GURL& url) {
++  if (frame->IsInPrimaryMainFrame()) {
++    loaded_ = true;
++    Look();
++  }
++}
++
++// Some pages add the manifest later with a script.
++void SolenWebApps::DidUpdateWebManifestURL(RenderFrameHost* frame,
++                                           const GURL& url) {
++  if (loaded_ && frame->IsInPrimaryMainFrame()) {
++    Forget();
++    Look();
++  }
++}
++
++void SolenWebApps::Forget() {
++  page_.InvalidateWeakPtrs();
++  service_.reset();
++  event_.reset();
++}
++
++void SolenWebApps::Look() {
++  if (web_contents()->GetPrivateSession() || !IsSecure()) {
++    return;
++  }
++  web_contents()->GetPrimaryPage().GetManifest(
++      base::BindOnce(&SolenWebApps::OnManifest, page_.GetWeakPtr()));
++}
++
++void SolenWebApps::OnManifest(blink::mojom::ManifestRequestResult result,
++                              const GURL& url,
++                              std::optional<blink::Manifest> manifest) {
++  NSDictionary<NSString*, id>* app = ToDictionary(manifest, IsSecure());
++  id<SolenUI> ui = SolenInterface();
++  id<SolenTab> tab = SolenTabOf(web_contents());
++  if (!app || ![app[@"installable"] boolValue] || !tab) {
++    return;
++  }
++  if ([ui respondsToSelector:@selector(tab:didFindApp:)]) {
++    [ui tab:tab didFindApp:app];
++  }
++  if ([ui respondsToSelector:@selector(tab:askToInstall:)] &&
++      [ui respondsToSelector:@selector(isAppInstalled:origin:)] &&
++      ![ui isAppInstalled:app[@"id"] origin:@""]) {
++    OfferToPage();
++  }
++}
++
++// The page gets a beforeinstallprompt event. It may keep it and call its
++// prompt() later, then DisplayAppBanner() is called. Solen shows nothing of its
++// own: the menu has the entry.
++void SolenWebApps::OfferToPage() {
++  service_.reset();
++  event_.reset();
++  mojo::Remote<blink::mojom::AppBannerController> controller;
++  web_contents()->GetPrimaryMainFrame()->GetRemoteInterfaces()->GetInterface(
++      controller.BindNewPipeAndPassReceiver());
++  blink::mojom::AppBannerController* page = controller.get();
++  page->BannerPromptRequest(
++      service_.BindNewPipeAndPassRemote(), event_.BindNewPipeAndPassReceiver(),
++      {"web"},
++      base::BindOnce([](mojo::Remote<blink::mojom::AppBannerController>,
++                        blink::mojom::AppBannerPromptReply) {},
++                     std::move(controller)));
++}
++
++void SolenWebApps::DisplayAppBanner() {
++  id<SolenTab> tab = SolenTabOf(web_contents());
++  if (!tab) {
++    OnAnswer(false);
++    return;
++  }
++  __block auto answer =
++      base::BindOnce(&SolenWebApps::OnAnswer, page_.GetWeakPtr());
++  [SolenInterface() tab:tab
++           askToInstall:^(BOOL accepted) {
++             if (answer) {
++               std::move(answer).Run(accepted);
++             }
++           }];
++}
++
++void SolenWebApps::OnAnswer(bool accepted) {
++  if (!event_) {
++    return;
++  }
++  if (accepted) {
++    event_->BannerAccepted("web");
++    return;
++  }
++  event_->BannerDismissed();
++  // As in Chrome: each event can be used once, so the page gets another.
++  OfferToPage();
++}
++
++void SolenWebApps::WasInstalled() {
++  mojo::Remote<blink::mojom::InstallationService> page;
++  web_contents()->GetPrimaryMainFrame()->GetRemoteInterfaces()->GetInterface(
++      page.BindNewPipeAndPassReceiver());
++  page->OnInstall();
++}
++
++void SolenWebApps::Launch(const GURL& address, bool loads) {
++  if (loads) {
++    launch_ = address;
++    launch_began_ = base::TimeTicks::Now();
++  } else {
++    Enqueue(address, base::TimeTicks::Now(), /*navigated=*/false);
++  }
++}
++
++// As in webapps::LaunchQueue: only a page of the app hears of it.
++void SolenWebApps::Enqueue(const GURL& address,
++                           base::TimeTicks began,
++                           bool navigated) {
++  const SolenAppMode* app = SolenAppModeFor(web_contents());
++  RenderFrameHost* frame = web_contents()->GetPrimaryMainFrame();
++  if (!app || frame->GetLastCommittedOrigin().opaque() ||
++      !base::StartsWith(frame->GetLastCommittedURL().spec(),
++                        app->scope.spec())) {
++    return;
++  }
++  mojo::AssociatedRemote<blink::mojom::WebLaunchService> service;
++  frame->GetRemoteAssociatedInterfaces()->GetInterface(&service);
++  service->EnqueueLaunchParams(address, began, navigated, {});
++}
++
++}  // namespace content
+diff --git a/third_party/blink/renderer/modules/badging/navigator_badge.cc b/third_party/blink/renderer/modules/badging/navigator_badge.cc
+index 9e70f63..994a551 100644
+--- a/third_party/blink/renderer/modules/badging/navigator_badge.cc
++++ b/third_party/blink/renderer/modules/badging/navigator_badge.cc
+@@ -111,7 +111,8 @@ ScriptPromise<IDLUndefined> NavigatorBadge::SetAppBadgeHelper(
+     return EmptyPromise();
+   }
+ 
+-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_FUCHSIA)
++// Solen: iOS has the service, see solen_web_apps_ios.mm.
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_FUCHSIA)
+   // TODO(crbug.com/1413916): The service is implemented in Chrome, so it may
+   // not be provided in other embedders. Ensure that case is handled properly.
+   From(script_state).badge_service()->SetBadge(std::move(badge_value));
+@@ -156,7 +157,8 @@ ScriptPromise<IDLUndefined> NavigatorBadge::ClearAppBadgeHelper(
+     return EmptyPromise();
+   }
+ 
+-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_FUCHSIA)
++// Solen: iOS has the service, see solen_web_apps_ios.mm.
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_FUCHSIA)
+   // TODO(crbug.com/1413916): The service is implemented in Chrome, so it may
+   // not be provided in other embedders. Ensure that case is handled properly.
+   From(script_state).badge_service()->ClearBadge();

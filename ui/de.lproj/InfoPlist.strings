@@ -1,0 +1,8 @@
+"NSBluetoothAlwaysUsageDescription" = "Damit meldet dich ein Gerät in der Nähe mit seinem Passkey an, und Websites, denen du es erlaubst, verbinden sich mit Bluetooth-Geräten.";
+"NSCameraUsageDescription" = "Für Websites, denen du die Kamera erlaubst.";
+"NSFaceIDUsageDescription" = "Schützt deine gesicherten Daten.";
+"NSLocalNetworkUsageDescription" = "Für Websites, die mit deiner Erlaubnis Geräte in deinem Netzwerk erreichen.";
+"NSLocationWhenInUseUsageDescription" = "Für Websites, denen du deinen Standort zeigst.";
+"NSMicrophoneUsageDescription" = "Für Websites, denen du das Mikrofon erlaubst.";
+"NSPhotoLibraryAddUsageDescription" = "Damit sicherst du Bilder von Websites in deinen Fotos.";
+"NSPhotoLibraryUsageDescription" = "Damit lädst du deine Fotos auf Websites hoch.";

@@ -1,0 +1,1841 @@
+diff --git a/base/BUILD.gn b/base/BUILD.gn
+index ce01ff2..4fc5f37 100644
+--- a/base/BUILD.gn
++++ b/base/BUILD.gn
+@@ -2400,7 +2400,8 @@ component("base") {
+         "message_loop/message_pump_kqueue.h",
+       ]
+       if (use_blink) {
+-        frameworks += [ "BrowserEngineCore.framework" ]
++        # Solen: this framework is absent on iOS 16.
++        weak_frameworks = [ "BrowserEngineCore.framework" ]
+       }
+     }
+ 
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_address_space.h b/base/allocator/partition_allocator/src/partition_alloc/partition_address_space.h
+index 8e78c2a..38b04ae 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_address_space.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_address_space.h
+@@ -308,6 +308,11 @@ class PA_COMPONENT_EXPORT(PARTITION_ALLOC) PartitionAddressSpace {
+ 
+  public:
+   PA_ALWAYS_INLINE static size_t CorePoolSize() {
++    // Solen: after reservation use the actual size, including the 256 and
++    // 512 MiB pools on small iOS maps. The reduced flag alone means half.
++    if (setup_.brp_pool_base_address_ != kUninitializedPoolBaseAddress) {
++      return setup_.brp_pool_base_address_ - setup_.regular_pool_base_address_;
++    }
+     if (IsIOSTestProcess()) {
+       return kCorePoolSizeForIOSTestProcess;
+     }
+diff --git a/base/apple/owned_objc_types.h b/base/apple/owned_objc_types.h
+index 63ffadb..4960324 100644
+--- a/base/apple/owned_objc_types.h
++++ b/base/apple/owned_objc_types.h
+@@ -28,11 +28,11 @@ GENERATE_STRONG_OBJC_TYPE(NSObject)
+ GENERATE_STRONG_OBJC_TYPE(UIEvent)
+ GENERATE_STRONG_OBJC_TYPE(UIImage)
+ #if BUILDFLAG(USE_BLINK)
+-#if BUILDFLAG(IS_IOS_TVOS)
++// Solen: iOS before BrowserEngineKit also delivers UIPress.
+ GENERATE_STRONG_OBJC_TYPE(UIPress)
+-#else
++#if !BUILDFLAG(IS_IOS_TVOS)
+ GENERATE_STRONG_OBJC_TYPE(BEKeyEntry)
+-#endif  // BUILDFLAG(IS_IOS_TVOS)
++#endif  // !BUILDFLAG(IS_IOS_TVOS)
+ #endif  // BUILDFLAG(USE_BLINK)
+ #endif
+ 
+diff --git a/base/message_loop/message_pump_kqueue.cc b/base/message_loop/message_pump_kqueue.cc
+index dac089f..0f39372 100644
+--- a/base/message_loop/message_pump_kqueue.cc
++++ b/base/message_loop/message_pump_kqueue.cc
+@@ -55,10 +55,12 @@ int platform_kevent64(int kq,
+                       int nevents,
+                       unsigned int flags) {
+ #if BUILDFLAG(IS_IOS) && BUILDFLAG(USE_BLINK)
+-  return be_kevent64(kq, changelist, nchanges, eventlist, nevents, flags);
+-#else
+-  return kevent64(kq, changelist, nchanges, eventlist, nevents, flags, nullptr);
++  // Solen: BrowserEngineCore gained this entry point in iOS 18.4.
++  if (__builtin_available(iOS 18.4, *)) {
++    return be_kevent64(kq, changelist, nchanges, eventlist, nevents, flags);
++  }
+ #endif
++  return kevent64(kq, changelist, nchanges, eventlist, nevents, flags, nullptr);
+ }
+ 
+ int ChangeOneEvent(const ScopedFD& kqueue, kevent64_s* event) {
+diff --git a/components/input/web_input_event_builders_ios.mm b/components/input/web_input_event_builders_ios.mm
+index d317733..b84aa25 100644
+--- a/components/input/web_input_event_builders_ios.mm
++++ b/components/input/web_input_event_builders_ios.mm
+@@ -236,31 +236,36 @@ blink::WebKeyboardEvent WebKeyboardEventBuilder::Build(gfx::NativeEvent event) {
+   ui::KeyboardCode key_code;
+   NSString* key_characters;
+   UIKeyModifierFlags flags;
+-#if BUILDFLAG(IS_IOS_TVOS)
+-  UIPress* press = std::get<base::apple::OwnedUIPress>(event).Get();
+-  CHECK(press);
+-
+-  // KeyCode from UIPress is UIKeyboardHIDUsage. Convert it to ui::KeyboardCode.
+-  key_code = ui::KeyboardCodeFromUIKeyCode(press.key.keyCode);
+-  dom_code = ui::DomCodeFromUIPress(press, key_code);
+-  is_key_up = press.phase == UIPressPhaseEnded;
+-  time_stamp_seconds = press.timestamp;
+-  dom_key = ui::DomKeyFromKeyboardCode(press, key_code);
+-  key_characters = press.key.characters;
+-  flags = press.key.modifierFlags;
+-#else
+-  BEKeyEntry* entry = std::get<base::apple::OwnedBEKeyEntry>(event).Get();
+-  CHECK(entry);
+-
+-  dom_code = ui::DomCodeFromBEKeyEntry(entry);
+-  is_key_up = entry.state == BEKeyPressStateUp;
+-  time_stamp_seconds = entry.timestamp;
+-  // the keyCode is the keyboard code in BEKeyEntry
+-  key_code = static_cast<ui::KeyboardCode>(entry.key.keyCode);
+-  dom_key = ui::DomKeyFromBEKeyEntry(entry);
+-  key_characters = entry.key.characters;
+-  flags = entry.key.modifierFlags;
++  // Solen: both kinds of key event can reach this build.
++#if !BUILDFLAG(IS_IOS_TVOS)
++  if (@available(iOS 17.4, *)) {
++    BEKeyEntry* entry = std::get<base::apple::OwnedBEKeyEntry>(event).Get();
++    CHECK(entry);
++
++    dom_code = ui::DomCodeFromBEKeyEntry(entry);
++    is_key_up = entry.state == BEKeyPressStateUp;
++    time_stamp_seconds = entry.timestamp;
++    // the keyCode is the keyboard code in BEKeyEntry
++    key_code = static_cast<ui::KeyboardCode>(entry.key.keyCode);
++    dom_key = ui::DomKeyFromBEKeyEntry(entry);
++    key_characters = entry.key.characters;
++    flags = entry.key.modifierFlags;
++  } else
+ #endif
++  {
++    UIPress* press = std::get<base::apple::OwnedUIPress>(event).Get();
++    CHECK(press);
++
++    // KeyCode from UIPress is UIKeyboardHIDUsage. Convert it to ui::KeyboardCode.
++    key_code = ui::KeyboardCodeFromUIKeyCode(press.key.keyCode);
++    dom_code = ui::DomCodeFromUIPress(press, key_code);
++    is_key_up = press.phase == UIPressPhaseEnded ||
++                press.phase == UIPressPhaseCancelled;
++    time_stamp_seconds = press.timestamp;
++    dom_key = ui::DomKeyFromKeyboardCode(press, key_code);
++    key_characters = press.key.characters;
++    flags = press.key.modifierFlags;
++  }
+   int modifiers =
+       ModifiersFromEvent(flags) | ui::DomCodeToWebInputEventModifiers(dom_code);
+ 
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+index 97ddb76..85f22d2 100644
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -2854,7 +2854,8 @@ source_set("browser") {
+         "renderer_host/solen_selection_handles_ios.h",
+         "renderer_host/solen_selection_handles_ios.mm",
+       ]
+-      frameworks += [ "BrowserEngineKit.framework" ]
++      # Solen: this framework is absent on iOS 16.
++      weak_frameworks = [ "BrowserEngineKit.framework" ]
+     } else {
+       sources += [
+         "child_process_launcher_helper_tvos.mm",
+diff --git a/content/browser/date_time_chooser/ios/date_time_chooser_view_controller.mm b/content/browser/date_time_chooser/ios/date_time_chooser_view_controller.mm
+index 73714e9..cc26cfb 100644
+--- a/content/browser/date_time_chooser/ios/date_time_chooser_view_controller.mm
++++ b/content/browser/date_time_chooser/ios/date_time_chooser_view_controller.mm
+@@ -85,7 +85,11 @@ const CGFloat kToolBarHeight = 44;
+       break;
+     case ui::TextInputType::TEXT_INPUT_TYPE_MONTH:
+       initValue = GetDateFromNumberOfMonths(self.initTime);
+-      mode = UIDatePickerModeYearAndMonth;
++      // Solen: before iOS 17.4 the day is shown too. It does not count.
++      mode = UIDatePickerModeDate;
++      if (@available(iOS 17.4, *)) {
++        mode = UIDatePickerModeYearAndMonth;
++      }
+       style = UIDatePickerStyleWheels;
+       break;
+     case ui::TextInputType::TEXT_INPUT_TYPE_WEEK:
+diff --git a/content/browser/renderer_host/ios_extended_text_input_traits.h b/content/browser/renderer_host/ios_extended_text_input_traits.h
+index 8bd2d55..0596753 100644
+--- a/content/browser/renderer_host/ios_extended_text_input_traits.h
++++ b/content/browser/renderer_host/ios_extended_text_input_traits.h
+@@ -16,7 +16,9 @@
+ @property(nonatomic) UITextSpellCheckingType spellCheckingType;
+ @property(nonatomic) UITextSmartQuotesType smartQuotesType;
+ @property(nonatomic) UITextSmartDashesType smartDashesType;
+-@property(nonatomic) UITextInlinePredictionType inlinePredictionType;
++// Solen: older keyboards have no inline predictions.
++@property(nonatomic) UITextInlinePredictionType inlinePredictionType
++    API_AVAILABLE(ios(17.0));
+ @property(nonatomic) UIKeyboardType keyboardType;
+ @property(nonatomic) UIKeyboardAppearance keyboardAppearance;
+ @property(nonatomic) UIReturnKeyType returnKeyType;
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios.h b/content/browser/renderer_host/render_widget_host_view_ios.h
+index e8a705f..56cc608 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios.h
++++ b/content/browser/renderer_host/render_widget_host_view_ios.h
+@@ -9,6 +9,7 @@
+ #include <string>
+ #include <vector>
+ 
++#include "base/i18n/rtl.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/time/time.h"
+@@ -225,6 +226,9 @@ class CONTENT_EXPORT RenderWidgetHostViewIOS
+   void ImeCommitText(const std::u16string& text,
+                      const gfx::Range& replacement_range,
+                      int relative_position);
++  // Solen: synchronous UITextInput edits target the focused frame.
++  void SetKeyboardSelection(const gfx::Range& range);
++  void SetKeyboardDirection(base::i18n::TextDirection direction);
+   void ImeFinishComposingText(bool keep_selection);
+   void OnFirstResponderChanged();
+ 
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios.mm b/content/browser/renderer_host/render_widget_host_view_ios.mm
+index 808bb88..5dc0c71 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios.mm
+@@ -890,6 +890,21 @@ void RenderWidgetHostViewIOS::ImeCommitText(const std::u16string& text,
+   }
+ }
+ 
++// Solen: use the same frame routing as other editing commands.
++void RenderWidgetHostViewIOS::SetKeyboardSelection(const gfx::Range& range) {
++  if (auto* handler = GetFrameWidgetInputHandlerForFocusedWidget()) {
++    handler->SetEditableSelectionOffsets(range.start(), range.end());
++  }
++}
++
++void RenderWidgetHostViewIOS::SetKeyboardDirection(
++    base::i18n::TextDirection direction) {
++  if (auto* widget = GetActiveWidget()) {
++    widget->UpdateTextDirection(direction);
++    widget->NotifyTextDirection();
++  }
++}
++
+ void RenderWidgetHostViewIOS::ImeFinishComposingText(bool keep_selection) {
+   if (auto* widget_host = GetActiveWidget()) {
+     widget_host->ImeFinishComposingText(keep_selection);
+@@ -944,7 +959,10 @@ void RenderWidgetHostViewIOS::OnTextSelectionChanged(
+   const TextInputManager::TextSelection* selection =
+       text_input_manager->GetTextSelection(updated_view);
+   if (selection && selection->selected_text().length()) {
+-    [[ui_view_->view_ textInteraction] refreshKeyboardUI];
++    // Solen: UIKit gets selection notifications directly on earlier systems.
++    if (@available(iOS 17.4, *)) {
++      [[ui_view_->view_ textInteraction] refreshKeyboardUI];
++    }
+   }
+   // Solen: the handles are drawn by SolenSelectionHandles, which gets their
+   // places with each frame.
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios_uiview.h b/content/browser/renderer_host/render_widget_host_view_ios_uiview.h
+index 8f13dc3..51cb703 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios_uiview.h
++++ b/content/browser/renderer_host/render_widget_host_view_ios_uiview.h
+@@ -5,7 +5,6 @@
+ #ifndef CONTENT_BROWSER_RENDERER_HOST_RENDER_WIDGET_HOST_VIEW_IOS_UIVIEW_H_
+ #define CONTENT_BROWSER_RENDERER_HOST_RENDER_WIDGET_HOST_VIEW_IOS_UIVIEW_H_
+ 
+-#import <BrowserEngineKit/BrowserEngineKit.h>
+ #import <UIKit/UIKit.h>
+ 
+ @class IOSExtendedTextInputTraits;
+@@ -21,14 +20,24 @@
+ #include "ui/gfx/geometry/vector2d_f.h"
+ #include "ui/gfx/range/range.h"
+ 
++// Solen: declare the native event wrappers before importing the 17.4 types.
++#import <BrowserEngineKit/BrowserEngineKit.h>
++
+ inline constexpr CGFloat kInputAccessoryToolbarBottomMargin = 8;
+ 
+ @interface RenderWidgetUIView
+     : CALayerFrameSinkProvider <BETextInput, UITextInput, SolenSelectionPage> {
+   base::WeakPtr<content::RenderWidgetHostViewIOS> _view;
+   IOSExtendedTextInputTraits* _extendedTextInputTraits;
+-  id<BETextInputDelegate> be_text_input_delegate_;
+-  BETextInteraction* text_interaction_;
++  // Solen: only the iOS 17.4 methods use the two BrowserEngineKit objects. The
++  // first is weak, as BETextInput declares it: it holds this view, which stayed
++  // in memory after its tab was closed.
++  __weak id be_text_input_delegate_;
++  id text_interaction_;
++  __weak id<UITextInputDelegate> _keyboardDelegate;
++  NSDictionary* _markedStyle;
++  int32_t _keyboardNode;
++  BOOL _legacyInput;
+   BOOL _isEditable;
+   UIView* _emptyInputView;
+   UIView* _inputAccessoryContainerView;
+@@ -61,7 +70,7 @@ inline constexpr CGFloat kInputAccessoryToolbarBottomMargin = 8;
+ - (void)showKeyboard:(bool)has_text withBounds:(CGRect)bounds;
+ - (CGFloat)keyboardHeight;
+ 
+-- (BETextInteraction*)textInteraction;
++- (BETextInteraction*)textInteraction API_AVAILABLE(ios(17.4));
+ - (SolenSelectionHandles*)selectionHandles;
+ - (void)updateView:(UIScrollView*)view;
+ - (void)removeView;
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm b/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
+index ea609de..3655ec5 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
+@@ -5,8 +5,10 @@
+ #include "content/browser/renderer_host/render_widget_host_view_ios_uiview.h"
+ 
+ #include <algorithm>
++#include <cmath>
+ 
+ #include "base/apple/foundation_util.h"
++#include "base/i18n/rtl.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "components/input/native_web_keyboard_event.h"
+ #include "components/input/web_input_event_builders_ios.h"
+@@ -162,6 +164,61 @@ constexpr NSUInteger kContextLength = 2000;
+ }
+ @end
+ 
++// Solen: UIKit and Blink both count UTF-16 code units. Keep positions as
++// offsets, never pointers into text which the next renderer update can move.
++@interface SolenPosition : UITextPosition
++@property(nonatomic) NSInteger offset;
++@end
++@implementation SolenPosition
++@end
++
++static SolenPosition* Position(NSInteger offset) {
++  SolenPosition* result = [[SolenPosition alloc] init];
++  result.offset = offset;
++  return result;
++}
++
++@interface SolenTextRange : UITextRange
++@property(nonatomic, strong) SolenPosition* first;
++@property(nonatomic, strong) SolenPosition* last;
++@end
++@implementation SolenTextRange
++- (UITextPosition*)start {
++  return _first;
++}
++- (UITextPosition*)end {
++  return _last;
++}
++- (BOOL)isEmpty {
++  return _first.offset == _last.offset;
++}
++@end
++
++static SolenTextRange* KeyboardRange(gfx::Range range) {
++  SolenTextRange* result = [[SolenTextRange alloc] init];
++  result.first = Position(range.GetMin());
++  result.last = Position(range.GetMax());
++  return result;
++}
++
++static NSInteger IndexOf(UITextPosition* position) {
++  SolenPosition* p = base::apple::ObjCCast<SolenPosition>(position);
++  return p ? p.offset : NSNotFound;
++}
++
++// Do not split a surrogate pair, flag or joined emoji when editing. For
++// relative offsets inside marked text the IME owns its own selection.
++static NSRange WholeCharacters(NSString* text, NSRange range) {
++  if (range.length) {
++    return [text rangeOfComposedCharacterSequencesForRange:range];
++  }
++  if (range.location < text.length) {
++    range.location =
++        [text rangeOfComposedCharacterSequenceAtIndex:range.location].location;
++  }
++  return range;
++}
++
+ @implementation RenderWidgetUIView
+ @synthesize tokenizer;
+ 
+@@ -173,8 +230,14 @@ constexpr NSUInteger kContextLength = 2000;
+     _extendedTextInputTraits = [[IOSExtendedTextInputTraits alloc] init];
+     _undoManager = [[SolenUndoManager alloc] init];
+     _undoManager.view = self;
+-    text_interaction_ = [[BETextInteraction alloc] init];
+-    [self addInteraction:text_interaction_];
++    // Solen: the older keyboard uses synchronous UITextInput.
++    if (@available(iOS 17.4, *)) {
++      text_interaction_ = [[BETextInteraction alloc] init];
++      [self addInteraction:text_interaction_];
++    } else {
++      _legacyInput = YES;
++      tokenizer = [[UITextInputStringTokenizer alloc] initWithTextInput:self];
++    }
+     _selectionHandles = [[SolenSelectionHandles alloc] initWithPage:self];
+     self.multipleTouchEnabled = YES;
+     _touches = [[NSMutableSet alloc] init];
+@@ -480,7 +543,7 @@ constexpr NSUInteger kContextLength = 2000;
+   _view->OnKeyboardVisibilityChanged();
+ }
+ 
+-- (BETextInteraction*)textInteraction {
++- (BETextInteraction*)textInteraction API_AVAILABLE(ios(17.4)) {
+   return text_interaction_;
+ }
+ 
+@@ -629,18 +692,22 @@ constexpr NSUInteger kContextLength = 2000;
+   return self;
+ }
+ 
+-- (id<BETextInputDelegate>)asyncInputDelegate {
++- (id<BETextInputDelegate>)asyncInputDelegate API_AVAILABLE(ios(17.4)) {
+   return be_text_input_delegate_;
+ }
+ 
+ - (id<UITextInputDelegate>)inputDelegate {
+-  return nil;
++  return _keyboardDelegate;
+ }
+ 
+ - (void)setInputDelegate:(id<UITextInputDelegate>)inputDelegate {
++  if (_legacyInput) {
++    _keyboardDelegate = inputDelegate;
++  }
+ }
+ 
+-- (void)setAsyncInputDelegate:(id<BETextInputDelegate>)delegate {
++- (void)setAsyncInputDelegate:(id<BETextInputDelegate>)delegate
++    API_AVAILABLE(ios(17.4)) {
+   be_text_input_delegate_ = delegate;
+ }
+ 
+@@ -677,7 +744,7 @@ constexpr NSUInteger kContextLength = 2000;
+   }
+ 
+   CHECK(_view);
+-  _view->ImeFinishComposingText(false);
++  _view->ImeFinishComposingText(_legacyInput);
+   _markedText.clear();
+   _knownMarked = gfx::Range();
+   [self noteOwnChange];
+@@ -693,7 +760,8 @@ constexpr NSUInteger kContextLength = 2000;
+   return CGRectMake(rect->x(), rect->y(), rect->width(), rect->height());
+ }
+ 
+-- (id<BEExtendedTextInputTraits>)extendedTextInputTraits {
++- (id<BEExtendedTextInputTraits>)extendedTextInputTraits
++    API_AVAILABLE(ios(17.4)) {
+   return _extendedTextInputTraits;
+ }
+ 
+@@ -755,7 +823,7 @@ constexpr NSUInteger kContextLength = 2000;
+ }
+ 
+ // What is written around the caret. Suggestions and corrections need it.
+-- (BETextDocumentContext*)documentContext {
++- (BETextDocumentContext*)documentContext API_AVAILABLE(ios(17.4)) {
+   const ui::mojom::TextInputState* state = [self editState];
+   if (!state || state->type == ui::TextInputType::TEXT_INPUT_TYPE_NONE ||
+       state->type == ui::TextInputType::TEXT_INPUT_TYPE_PASSWORD ||
+@@ -807,6 +875,46 @@ constexpr NSUInteger kContextLength = 2000;
+ // If the page or a touch changed the text or moved the caret, the keyboard has
+ // to ask again.
+ - (void)noteText:(const ui::mojom::TextInputState&)state {
++  // Solen: bracket only external edits. UIKit has already applied its own
++  // changes, and asking it to reload those would interrupt composition.
++  if (_legacyInput) {
++    bool blur = state.type == ui::TextInputType::TEXT_INPUT_TYPE_NONE;
++    bool changedField = _keyboardNode != state.node_id;
++    if (!blur && !changedField && _ownChanges) {
++      return;
++    }
++    std::u16string text = blur ? std::u16string() : state.value.value_or(u"");
++    gfx::Range selection = blur ? gfx::Range() : state.selection;
++    if (!selection.IsValid() || selection.GetMax() > text.size()) {
++      selection = gfx::Range(text.size());
++    }
++    gfx::Range mark = state.composition.value_or(gfx::Range());
++    if (mark.is_empty() || !selection.IsBoundedBy(mark) ||
++        mark.GetMax() > text.size()) {
++      mark = gfx::Range();
++    }
++    bool edited = text != _knownText || mark != _knownMarked;
++    bool moved = selection != _knownSelection || changedField;
++    id<UITextInputDelegate> delegate = _keyboardDelegate;
++    if (edited) {
++      [delegate textWillChange:self];
++    }
++    if (moved) {
++      [delegate selectionWillChange:self];
++    }
++    _keyboardNode = blur ? 0 : state.node_id;
++    _knownText = std::move(text);
++    _knownSelection = selection;
++    _knownMarked = mark;
++    _markedText = _knownText.substr(mark.start(), mark.length());
++    if (moved) {
++      [delegate selectionDidChange:self];
++    }
++    if (edited) {
++      [delegate textDidChange:self];
++    }
++    return;
++  }
+   if (state.type == ui::TextInputType::TEXT_INPUT_TYPE_NONE) {
+     _knownText.clear();
+     _knownSelection = gfx::Range();
+@@ -823,8 +931,11 @@ constexpr NSUInteger kContextLength = 2000;
+   }
+   _knownText = std::move(text);
+   _knownSelection = state.selection;
+-  [be_text_input_delegate_ selectionWillChangeForTextInput:self];
+-  [be_text_input_delegate_ selectionDidChangeForTextInput:self];
++  if (@available(iOS 17.4, *)) {
++    id<BETextInputDelegate> delegate = be_text_input_delegate_;
++    [delegate selectionWillChangeForTextInput:self];
++    [delegate selectionDidChangeForTextInput:self];
++  }
+ }
+ 
+ - (void)handleEditCommands:(const std::vector<std::string>&)commands {
+@@ -1042,7 +1153,8 @@ constexpr NSUInteger kContextLength = 2000;
+ 
+ - (void)handleKeyEntry:(BEKeyEntry*)entry
+     withCompletionHandler:
+-        (void (^)(BEKeyEntry* theEvent, BOOL wasHandled))completionHandler {
++        (void (^)(BEKeyEntry* theEvent, BOOL wasHandled))completionHandler
++    API_AVAILABLE(ios(17.4)) {
+   if (!_view) {
+     completionHandler(entry, NO);
+     return;
+@@ -1083,7 +1195,8 @@ constexpr NSUInteger kContextLength = 2000;
+ }
+ 
+ - (void)shiftKeyStateChangedFromState:(BEKeyModifierFlags)oldState
+-                              toState:(BEKeyModifierFlags)newState {
++                              toState:(BEKeyModifierFlags)newState
++    API_AVAILABLE(ios(17.4)) {
+ }
+ 
+ - (std::vector<std::string>)
+@@ -1163,7 +1276,8 @@ constexpr NSUInteger kContextLength = 2000;
+              withText:(NSString*)replacementText
+               options:(BETextReplacementOptions)options
+     completionHandler:
+-        (void (^)(NSArray<UITextSelectionRect*>* rects))completionHandler {
++        (void (^)(NSArray<UITextSelectionRect*>* rects))completionHandler
++    API_AVAILABLE(ios(17.4)) {
+   if (![self replaceText:originalText withText:replacementText]) {
+     completionHandler(@[]);
+     return;
+@@ -1174,7 +1288,8 @@ constexpr NSUInteger kContextLength = 2000;
+ }
+ 
+ - (void)requestTextContextForAutocorrectionWithCompletionHandler:
+-    (void (^)(BETextDocumentContext* context))completionHandler {
++    (void (^)(BETextDocumentContext* context))completionHandler
++    API_AVAILABLE(ios(17.4)) {
+   completionHandler([self documentContext]);
+ }
+ 
+@@ -1243,7 +1358,8 @@ constexpr NSUInteger kContextLength = 2000;
+ 
+ - (void)updateCurrentSelectionTo:(CGPoint)point
+                      fromGesture:(BEGestureType)gestureType
+-                         inState:(UIGestureRecognizerState)state {
++                         inState:(UIGestureRecognizerState)state
++    API_AVAILABLE(ios(17.4)) {
+   if (!_view) {
+     return;
+   }
+@@ -1255,13 +1371,15 @@ constexpr NSUInteger kContextLength = 2000;
+                       toPoint:(CGPoint)to
+                       gesture:(BEGestureType)gesture
+                         state:(UIGestureRecognizerState)state
+-    NS_SWIFT_NAME(setSelection(from:to:gesture:state:)) {
++    NS_SWIFT_NAME(setSelection(from:to:gesture:state:))
++    API_AVAILABLE(ios(17.4)) {
+ }
+ 
+ - (void)adjustSelectionBoundaryToPoint:(CGPoint)point
+                             touchPhase:(BESelectionTouchPhase)touch
+                            baseIsStart:(BOOL)boundaryIsStart
+-                                 flags:(BESelectionFlags)flags {
++                                 flags:(BESelectionFlags)flags
++    API_AVAILABLE(ios(17.4)) {
+   if (!_view) {
+     return;
+   }
+@@ -1308,13 +1426,14 @@ constexpr NSUInteger kContextLength = 2000;
+ 
+   // Tells the system the selection adjustment has been handled for the given
+   // `point` and touch.
+-  [text_interaction_ selectionBoundaryAdjustedToPoint:point
+-                                           touchPhase:touch
+-                                                flags:flags];
++  BETextInteraction* interaction = text_interaction_;
++  [interaction selectionBoundaryAdjustedToPoint:point
++                                    touchPhase:touch
++                                         flags:flags];
+ }
+ 
+ - (BOOL)textInteractionGesture:(BEGestureType)gestureType
+-            shouldBeginAtPoint:(CGPoint)point {
++            shouldBeginAtPoint:(CGPoint)point API_AVAILABLE(ios(17.4)) {
+   // Check if point is really selectable here.
+   return NO;
+ }
+@@ -1379,11 +1498,13 @@ constexpr NSUInteger kContextLength = 2000;
+ - (void)selectPositionAtPoint:(CGPoint)point
+            withContextRequest:(BETextDocumentRequest*)request
+             completionHandler:
+-                (void (^)(BETextDocumentContext*))completionHandler {
++                (void (^)(BETextDocumentContext*))completionHandler
++    API_AVAILABLE(ios(17.4)) {
+ }
+ 
+ - (void)adjustSelectionByRange:(BEDirectionalTextRange)range
+-             completionHandler:(void (^)(void))completionHandler {
++             completionHandler:(void (^)(void))completionHandler
++    API_AVAILABLE(ios(17.4)) {
+ }
+ 
+ - (void)moveByOffset:(NSInteger)offset {
+@@ -1415,7 +1536,8 @@ constexpr NSUInteger kContextLength = 2000;
+ 
+ - (void)requestDocumentContext:(BETextDocumentRequest*)request
+              completionHandler:
+-                 (void (^)(BETextDocumentContext*))completionHandler {
++                 (void (^)(BETextDocumentContext*))completionHandler
++    API_AVAILABLE(ios(17.4)) {
+   completionHandler([self documentContext]);
+ }
+ 
+@@ -1429,14 +1551,17 @@ constexpr NSUInteger kContextLength = 2000;
+ - (void)didInsertFinalDictationResult {
+ }
+ 
+-- (nullable NSArray<BETextAlternatives*>*)alternativesForSelectedText {
++- (nullable NSArray<BETextAlternatives*>*)alternativesForSelectedText
++    API_AVAILABLE(ios(17.4)) {
+   return nil;
+ }
+ 
+-- (void)addTextAlternatives:(BETextAlternatives*)alternatives {
++- (void)addTextAlternatives:(BETextAlternatives*)alternatives
++    API_AVAILABLE(ios(17.4)) {
+ }
+ 
+-- (void)insertTextAlternatives:(BETextAlternatives*)alternatives {
++- (void)insertTextAlternatives:(BETextAlternatives*)alternatives
++    API_AVAILABLE(ios(17.4)) {
+   auto text = alternatives.primaryString;
+   [self insertText:text];
+ }
+@@ -1451,7 +1576,8 @@ constexpr NSUInteger kContextLength = 2000;
+             completionHandler:(void (^)(void))completionHandler {
+ }
+ 
+-- (void)insertTextSuggestion:(BETextSuggestion*)textSuggestion {
++- (void)insertTextSuggestion:(BETextSuggestion*)textSuggestion
++    API_AVAILABLE(ios(17.4)) {
+ }
+ 
+ - (void)autoscrollToPoint:(CGPoint)point {
+@@ -1468,26 +1594,109 @@ constexpr NSUInteger kContextLength = 2000;
+   _view->StopAutoscroll();
+ }
+ 
++// Solen: before iOS 17.4, UIKit asks the view directly for its traits.
++- (UIKeyboardType)keyboardType {
++  return _extendedTextInputTraits.keyboardType;
++}
++- (UIReturnKeyType)returnKeyType {
++  return _extendedTextInputTraits.returnKeyType;
++}
++- (BOOL)isSecureTextEntry {
++  return _extendedTextInputTraits.secureTextEntry;
++}
++- (UITextContentType)textContentType {
++  return _extendedTextInputTraits.textContentType;
++}
++- (UITextAutocapitalizationType)autocapitalizationType {
++  return _extendedTextInputTraits.autocapitalizationType;
++}
++- (UITextAutocorrectionType)autocorrectionType {
++  return self.isSecureTextEntry ? UITextAutocorrectionTypeNo
++                                : _extendedTextInputTraits.autocorrectionType;
++}
++- (UITextSpellCheckingType)spellCheckingType {
++  return self.isSecureTextEntry ? UITextSpellCheckingTypeNo
++                                : _extendedTextInputTraits.spellCheckingType;
++}
++- (UITextSmartQuotesType)smartQuotesType {
++  return _extendedTextInputTraits.smartQuotesType;
++}
++- (UITextSmartDashesType)smartDashesType {
++  return _extendedTextInputTraits.smartDashesType;
++}
++
++// UIKit has first refusal for composition and system commands. Forward
++// unconsumed hardware keys once, leaving non-key presses to the responder.
++- (NSSet<UIPress*>*)remainingPresses:(NSSet<UIPress*>*)presses {
++  if (@available(iOS 17.4, *)) {
++    return presses;
++  }
++  NSMutableSet<UIPress*>* remaining = [presses mutableCopy];
++  for (UIPress* press in presses) {
++    if (!_view || !press.key) {
++      continue;
++    }
++    input::NativeWebKeyboardEvent event{base::apple::OwnedUIPress(press)};
++    if (press.phase == UIPressPhaseBegan) {
++      event.SetType(blink::WebInputEvent::Type::kKeyDown);
++    }
++    _view->SendKeyEvent(event);
++    [remaining removeObject:press];
++  }
++  return remaining;
++}
++
++- (void)pressesBegan:(NSSet<UIPress*>*)presses
++           withEvent:(UIPressesEvent*)event {
++  presses = [self remainingPresses:presses];
++  if (presses.count) {
++    [super pressesBegan:presses withEvent:event];
++  }
++}
++
++- (void)pressesEnded:(NSSet<UIPress*>*)presses
++           withEvent:(UIPressesEvent*)event {
++  presses = [self remainingPresses:presses];
++  if (presses.count) {
++    [super pressesEnded:presses withEvent:event];
++  }
++}
++
++- (void)pressesCancelled:(NSSet<UIPress*>*)presses
++               withEvent:(UIPressesEvent*)event {
++  presses = [self remainingPresses:presses];
++  if (presses.count) {
++    [super pressesCancelled:presses withEvent:event];
++  }
++}
++
+ - (UITextRange*)markedTextRange {
+-  return nil;
++  if (!_legacyInput || _knownMarked.is_empty()) {
++    return nil;
++  }
++  return KeyboardRange(_knownMarked);
+ }
+ 
+ - (NSDictionary*)markedTextStyle {
+-  return nil;
++  return _markedStyle;
+ }
+ 
+ - (void)setMarkedTextStyle:(NSDictionary*)styleDictionary {
++  _markedStyle = [styleDictionary copy];
+ }
+ 
+ - (UITextPosition*)beginningOfDocument {
+-  return nil;
++  return _legacyInput ? Position(0) : nil;
+ }
+ 
+ - (UITextPosition*)endOfDocument {
+-  return nil;
++  return _legacyInput ? Position(_knownText.size()) : nil;
+ }
+ 
+ - (BOOL)hasText {
++  if (_legacyInput) {
++    return !_knownText.empty();
++  }
+   const ui::mojom::TextInputState* state = [self editState];
+   if (state && state->value.has_value()) {
+     return state->value->size() > 0;
+@@ -1524,6 +1733,22 @@ constexpr NSUInteger kContextLength = 2000;
+ }
+ 
+ - (void)deleteBackward {
++  // Solen: deletion inside an IME session changes the marked string, not
++  // the entire candidate. The next conversion still replaces the same mark.
++  if (_legacyInput && !_knownMarked.is_empty() &&
++      _knownSelection.IsBoundedBy(_knownMarked)) {
++    NSMutableString* marked = [[self markedText] mutableCopy];
++    NSRange r = NSMakeRange(_knownSelection.GetMin() - _knownMarked.start(),
++                            _knownSelection.length());
++    if (!r.length && !r.location) {
++      return;
++    }
++    r = r.length ? WholeCharacters(marked, r)
++                 : [marked rangeOfComposedCharacterSequenceAtIndex:r.location - 1];
++    [marked deleteCharactersInRange:r];
++    [self setMarkedText:marked selectedRange:NSMakeRange(r.location, 0)];
++    return;
++  }
+   [self handleEditCommands:{"deleteBackward"}];
+   gfx::Range gone = [self knownTarget];
+   if (gone.is_empty() && gone.GetMin() > 0 &&
+@@ -1539,22 +1764,81 @@ constexpr NSUInteger kContextLength = 2000;
+   [self handleEditCommands:{"selectAll"}];
+ }
+ 
++// Solen: a script can shorten the field between a query and an edit.
++- (gfx::Range)keyboardRange:(UITextRange*)range {
++  NSInteger a = IndexOf(range.start);
++  NSInteger b = IndexOf(range.end);
++  if (!_legacyInput || a < 0 || b < a || b > NSInteger(_knownText.size())) {
++    return gfx::Range::InvalidRange();
++  }
++  return gfx::Range(a, b);
++}
++
+ - (void)setSelectedTextRange:(UITextRange*)range {
++  gfx::Range selection = [self keyboardRange:range];
++  if (!_view || !_isEditable || !selection.IsValid()) {
++    return;
++  }
++  if (!_knownMarked.is_empty() && !selection.IsBoundedBy(_knownMarked)) {
++    [self unmarkText];
++  }
++  if (_knownMarked.is_empty()) {
++    selection = gfx::Range(WholeCharacters(base::SysUTF16ToNSString(_knownText),
++                                           selection.ToNSRange()));
++  }
++  if (selection != _knownSelection) {
++    _knownSelection = selection;
++    _view->SetKeyboardSelection(selection);
++    [self noteOwnChange];
++  }
+ }
+ 
+ - (UITextRange*)selectedTextRange {
++  if (_legacyInput) {
++    return _isEditable ? KeyboardRange(_knownSelection) : nil;
++  }
+   auto* region = [self selectionRegion];
+   if (region) {
+     return [[BETextRange alloc] initWithRegion:region];
+   }
+-
+   return nil;
+ }
++
+ - (nullable NSString*)textInRange:(UITextRange*)range {
+-  return nil;
++  gfx::Range r = [self keyboardRange:range];
++  if (!r.IsValid() || self.isSecureTextEntry ||
++      !_extendedTextInputTraits.typingAdaptationEnabled) {
++    return nil;
++  }
++  return base::SysUTF16ToNSString(
++      std::u16string_view(_knownText).substr(r.start(), r.length()));
+ }
+ 
+ - (void)replaceRange:(UITextRange*)range withText:(NSString*)text {
++  gfx::Range r = [self keyboardRange:range];
++  if (!_view || !_isEditable || !r.IsValid() || (r.is_empty() && !text.length)) {
++    return;
++  }
++  r = gfx::Range(WholeCharacters(base::SysUTF16ToNSString(_knownText),
++                                 r.ToNSRange()));
++  if (!_knownMarked.is_empty()) {
++    [self unmarkText];
++  }
++  // Blink's ReplaceTextAndKeepSelection shifts a caret after the word by
++  // the size difference. A selection crossing the edit collapses at its end.
++  auto replacement = base::SysNSStringToUTF16(text);
++  gfx::Range old = _knownSelection;
++  _view->ImeCommitText(replacement, r, 0);
++  [self replaceKnown:r withText:replacement];
++  if (old.GetMin() >= r.end()) {
++    _knownSelection = gfx::Range(old.start() - r.length() + replacement.size(),
++                                 old.end() - r.length() + replacement.size());
++  } else if (old.GetMax() <= r.start()) {
++    _knownSelection = old;
++  } else {
++    _view->SetKeyboardSelection(_knownSelection);
++  }
++  [self noteOwnChange];
+ }
+ 
+ - (void)setMarkedText:(nullable NSString*)markedText
+@@ -1562,6 +1846,17 @@ constexpr NSUInteger kContextLength = 2000;
+   if (!_view) {
+     return;
+   }
++  // Solen: NSNotFound is not a valid Blink selection. A nil update
++  // cancels an existing composition without deleting unrelated text.
++  if (_legacyInput) {
++    if (!markedText.length && _knownMarked.is_empty()) {
++      return;
++    }
++    if (selectedRange.location > markedText.length ||
++        selectedRange.length > markedText.length - selectedRange.location) {
++      selectedRange = NSMakeRange(markedText.length, 0);
++    }
++  }
+   _markedText = base::SysNSStringToUTF16(markedText);
+   std::vector<ui::ImeTextSpan> imeTextSpans;
+   if (_markedText.length() > 0) {
+@@ -1585,7 +1880,9 @@ constexpr NSUInteger kContextLength = 2000;
+                            selectedRange.location + selectedRange.length);
+   const size_t start = [self knownTarget].GetMin();
+   [self replaceKnown:[self knownTarget] withText:_markedText];
+-  _knownMarked = gfx::Range(start, start + _markedText.length());
++  if (!_legacyInput || !_markedText.empty()) {
++    _knownMarked = gfx::Range(start, start + _markedText.length());
++  }
+   if (selectedRange.location != NSNotFound &&
+       NSMaxRange(selectedRange) <= _markedText.length()) {
+     _knownSelection = gfx::Range(start + selectedRange.location,
+@@ -1594,56 +1891,200 @@ constexpr NSUInteger kContextLength = 2000;
+   [self noteOwnChange];
+ }
+ 
++// Solen: offsets are UTF-16 distances. Visual moves and extensions walk
++// composed characters, so a family emoji is one step in either direction.
+ - (nullable UITextRange*)textRangeFromPosition:(UITextPosition*)fromPosition
+                                     toPosition:(UITextPosition*)toPosition {
+-  return nil;
++  NSInteger a = IndexOf(fromPosition);
++  NSInteger b = IndexOf(toPosition);
++  if (std::max(a, b) > NSInteger(_knownText.size())) {
++    return nil;
++  }
++  return KeyboardRange(gfx::Range(a, b));
+ }
+ 
+ - (nullable UITextPosition*)positionFromPosition:(UITextPosition*)position
+                                           offset:(NSInteger)offset {
+-  return nil;
++  NSInteger i = IndexOf(position);
++  NSInteger length = _knownText.size();
++  if (i > length || offset < -i || offset > length - i) {
++    return nil;
++  }
++  return Position(i + offset);
++}
++
++- (BOOL)backward:(UITextLayoutDirection)direction at:(UITextPosition*)position {
++  if (direction == UITextLayoutDirectionUp ||
++      direction == UITextLayoutDirectionDown) {
++    return direction == UITextLayoutDirectionUp;
++  }
++  BOOL rtl = [self baseWritingDirectionForPosition:position
++                                      inDirection:UITextStorageDirectionForward] ==
++             NSWritingDirectionRightToLeft;
++  return (direction == UITextLayoutDirectionLeft) != rtl;
+ }
+ 
+ - (nullable UITextPosition*)positionFromPosition:(UITextPosition*)position
+                                      inDirection:
+                                          (UITextLayoutDirection)direction
+                                           offset:(NSInteger)offset {
+-  return nil;
++  NSInteger i = IndexOf(position);
++  NSString* text = base::SysUTF16ToNSString(_knownText);
++  NSInteger length = text.length;
++  if (i > length || offset < -length || offset > length) {
++    return nil;
++  }
++  BOOL back = [self backward:direction at:position] != (offset < 0);
++  for (NSInteger steps = std::abs(offset); steps; --steps) {
++    if (direction == UITextLayoutDirectionUp ||
++        direction == UITextLayoutDirectionDown) {
++      NSRange line = [text lineRangeForRange:NSMakeRange(i, 0)];
++      NSUInteger contentsEnd;
++      [text getLineStart:nullptr end:nullptr contentsEnd:&contentsEnd
++                forRange:NSMakeRange(i, 0)];
++      if (back ? !line.location : contentsEnd == text.length) {
++        return nil;
++      }
++      NSUInteger next = back ? line.location - 1 : NSMaxRange(line);
++      NSUInteger start, end;
++      [text getLineStart:&start end:nullptr contentsEnd:&end
++                forRange:NSMakeRange(next, 0)];
++      i = WholeCharacters(text, NSMakeRange(
++          std::min(start + (i - line.location), end), 0)).location;
++    } else {
++      if (back ? !i : i == length) {
++        return nil;
++      }
++      NSRange character =
++          [text rangeOfComposedCharacterSequenceAtIndex:back ? i - 1 : i];
++      i = back ? character.location : NSMaxRange(character);
++    }
++  }
++  return Position(i);
+ }
+ 
+ - (NSComparisonResult)comparePosition:(UITextPosition*)position
+                            toPosition:(UITextPosition*)other {
+-  return NSOrderedSame;
++  NSInteger a = IndexOf(position);
++  NSInteger b = IndexOf(other);
++  if (a == b) {
++    return NSOrderedSame;
++  }
++  return a < b ? NSOrderedAscending : NSOrderedDescending;
+ }
+ 
+ - (NSInteger)offsetFromPosition:(UITextPosition*)from
+                      toPosition:(UITextPosition*)toPosition {
+-  return 0;
++  return _legacyInput ? IndexOf(toPosition) - IndexOf(from) : 0;
+ }
+ 
+ - (nullable UITextPosition*)positionWithinRange:(UITextRange*)range
+                             farthestInDirection:
+                                 (UITextLayoutDirection)direction {
+-  return nil;
++  if (!_legacyInput) {
++    return nil;
++  }
++  return [self backward:direction at:range.start] ? range.start : range.end;
++}
++
++// UIKit also asks for offsets in user-perceived characters. Unlike the
++// storage offsets above, these count a joined emoji or a combining sequence
++// once, even though it occupies several UTF-16 code units.
++- (nullable UITextPosition*)positionWithinRange:(UITextRange*)range
++                             atCharacterOffset:(NSInteger)offset {
++  auto r = [self keyboardRange:range];
++  if (!r.IsValid() || offset < 0 || size_t(offset) > r.length()) {
++    return nil;
++  }
++  NSString* text = base::SysUTF16ToNSString(_knownText);
++  NSUInteger i = r.start();
++  while (offset-- > 0) {
++    if (i >= r.end()) {
++      return nil;
++    }
++    i = NSMaxRange([text rangeOfComposedCharacterSequenceAtIndex:i]);
++  }
++  return i <= r.end() ? Position(i) : nil;
++}
++
++- (NSInteger)characterOffsetOfPosition:(UITextPosition*)position
++                           withinRange:(UITextRange*)range {
++  auto r = [self keyboardRange:range];
++  NSInteger index = IndexOf(position);
++  if (!r.IsValid() || index < NSInteger(r.start()) ||
++      index > NSInteger(r.end())) {
++    return NSNotFound;
++  }
++  NSString* text = base::SysUTF16ToNSString(_knownText);
++  NSInteger count = 0;
++  for (NSInteger i = r.start(); i < index; ++count) {
++    i = NSMaxRange([text rangeOfComposedCharacterSequenceAtIndex:i]);
++  }
++  return count;
+ }
+ 
+ - (nullable UITextRange*)
+     characterRangeByExtendingPosition:(UITextPosition*)position
+                           inDirection:(UITextLayoutDirection)direction {
+-  return nil;
++  NSInteger i = IndexOf(position);
++  if (i > NSInteger(_knownText.size())) {
++    return nil;
++  }
++  if ([self backward:direction at:position]) {
++    --i;
++  }
++  if (i < 0 || i == NSInteger(_knownText.size())) {
++    return nil;
++  }
++  return KeyboardRange(gfx::Range([base::SysUTF16ToNSString(_knownText)
++      rangeOfComposedCharacterSequenceAtIndex:i]));
+ }
+ 
+ - (NSWritingDirection)baseWritingDirectionForPosition:(UITextPosition*)position
+                                           inDirection:(UITextStorageDirection)
+                                                           direction {
+-  return NSWritingDirectionNatural;
++  NSInteger i = IndexOf(position);
++  if (i > NSInteger(_knownText.size())) {
++    return NSWritingDirectionNatural;
++  }
++  if (i && direction == UITextStorageDirectionBackward) {
++    --i;
++  }
++  NSRange p = [base::SysUTF16ToNSString(_knownText)
++      paragraphRangeForRange:NSMakeRange(i, 0)];
++  auto paragraph = std::u16string_view(_knownText).substr(p.location, p.length);
++  return base::i18n::GetFirstStrongCharacterDirection(paragraph) ==
++                 base::i18n::RIGHT_TO_LEFT
++             ? NSWritingDirectionRightToLeft
++             : NSWritingDirectionLeftToRight;
+ }
+ 
+ - (void)setBaseWritingDirection:(NSWritingDirection)writingDirection
+                        forRange:(UITextRange*)range {
++  if (_view && [self keyboardRange:range].IsValid()) {
++    _view->SetKeyboardDirection(
++        writingDirection == NSWritingDirectionRightToLeft
++            ? base::i18n::RIGHT_TO_LEFT
++            : writingDirection == NSWritingDirectionLeftToRight
++                  ? base::i18n::LEFT_TO_RIGHT
++                  : base::i18n::UNKNOWN_DIRECTION);
++  }
+ }
+ 
+ - (CGRect)caretRectForPosition:(UITextPosition*)position {
++  if (_legacyInput) {
++    auto* region = [self selectionRegion];
++    NSInteger i = IndexOf(position);
++    if (!region || i > NSInteger(_knownText.size())) {
++      return CGRectNull;
++    }
++    bool first = i <= NSInteger(_knownSelection.GetMin()) &&
++                 !_knownSelection.is_empty();
++    const auto& edge = first != _knownSelection.is_reversed() ? region->anchor
++                                                              : region->focus;
++    return CGRectMake(edge.edge_start_rounded().x(), edge.edge_start_rounded().y(),
++                      1, edge.GetHeight());
++  }
+   BETextPosition* be_position = base::apple::ObjCCast<BETextPosition>(position);
+   if (be_position) {
+     return [be_position rect];
+@@ -1653,6 +2094,18 @@ constexpr NSUInteger kContextLength = 2000;
+ 
+ - (NSArray<UITextSelectionRect*>*)selectionRectsForRange:(UITextRange*)range {
+   auto* region = [self selectionRegion];
++  if (_legacyInput) {
++    auto requested = [self keyboardRange:range];
++    if (!region || !requested.IsValid() || requested.is_empty()) {
++      return @[];
++    }
++    CGRect a = [self caretRectForPosition:range.start];
++    CGRect b = [self caretRectForPosition:range.end];
++    return @[
++      [[BETextSelectionHandles alloc] initWithCGRect:a atStart:YES],
++      [[BETextSelectionHandles alloc] initWithCGRect:b atStart:NO]
++    ];
++  }
+   // The following should instead use |range| rather than assuming
+   // GetSelectionRegion. Consider this proof-of-concept only.
+   if (!region || !region->focus.HasHandle() ||
+@@ -1675,17 +2128,42 @@ constexpr NSUInteger kContextLength = 2000;
+ 
+ #pragma mark - Hit testing
+ 
++// Solen: only Blink knows the layout. Use the nearest reported selection
++// edge, without waiting on the renderer from a synchronous UIKit callback.
+ - (nullable UITextPosition*)closestPositionToPoint:(CGPoint)point {
+-  return nil;
++  if (!_legacyInput) {
++    return nil;
++  }
++  UITextRange* selection = self.selectedTextRange;
++  if (!selection) {
++    return nil;
++  }
++  auto distance = [&](UITextPosition* p) {
++    CGRect r = [self caretRectForPosition:p];
++    return std::hypot(CGRectGetMidX(r) - point.x, CGRectGetMidY(r) - point.y);
++  };
++  return distance(selection.start) < distance(selection.end) ? selection.start
++                                                            : selection.end;
+ }
+ 
+ - (nullable UITextPosition*)closestPositionToPoint:(CGPoint)point
+                                        withinRange:(UITextRange*)range {
+-  return nil;
++  auto r = [self keyboardRange:range];
++  UITextPosition* p = [self closestPositionToPoint:point];
++  if (!r.IsValid() || !p) {
++    return nil;
++  }
++  return Position(std::clamp<size_t>(IndexOf(p), r.start(), r.end()));
+ }
+ 
+ - (nullable UITextRange*)characterRangeAtPoint:(CGPoint)point {
+-  return nil;
++  UITextPosition* p = [self closestPositionToPoint:point];
++  if (!p || _knownText.empty()) {
++    return nil;
++  }
++  size_t i = std::min<size_t>(IndexOf(p), _knownText.size() - 1);
++  return KeyboardRange(gfx::Range([base::SysUTF16ToNSString(_knownText)
++      rangeOfComposedCharacterSequenceAtIndex:i]));
+ }
+ 
+ - (NSArray*)accessibilityElements {
+@@ -1749,7 +2227,12 @@ constexpr NSUInteger kContextLength = 2000;
+ }
+ 
+ - (CGRect)firstRectForRange:(UITextRange*)range {
+-  return CGRectZero;
++  if (!_legacyInput) {
++    return CGRectZero;
++  }
++  CGRect a = [self caretRectForPosition:range.start];
++  CGRect b = [self caretRectForPosition:range.end];
++  return CGRectGetMinY(a) == CGRectGetMinY(b) ? CGRectUnion(a, b) : a;
+ }
+ 
+ - (void)onUpdateTextInputState:(const ui::mojom::TextInputState&)state
+@@ -1766,6 +2249,10 @@ constexpr NSUInteger kContextLength = 2000;
+   bool editable = state.type != ui::TextInputType::TEXT_INPUT_TYPE_NONE &&
+                   state.mode != ui::TextInputMode::TEXT_INPUT_MODE_NONE;
+   [self setIsEditable:editable];
++  // Solen: reloadInputViews can synchronously query the newly focused field.
++  if (_legacyInput) {
++    [self noteText:state];
++  }
+ 
+   // Check for the visibility request and policy if VK APIs are enabled.
+   if (state.vk_policy == ui::mojom::VirtualKeyboardPolicy::MANUAL) {
+@@ -1784,7 +2271,9 @@ constexpr NSUInteger kContextLength = 2000;
+     [self showKeyboard:(state.value && !state.value->empty())
+             withBounds:bounds];
+   }
+-  [self noteText:state];
++  if (!_legacyInput) {
++    [self noteText:state];
++  }
+ }
+ 
+ - (void)handlePreviousAccessoryAction {
+diff --git a/content/browser/renderer_host/solen_selection_handles_ios.mm b/content/browser/renderer_host/solen_selection_handles_ios.mm
+index 7d41f22..c08d838 100644
+--- a/content/browser/renderer_host/solen_selection_handles_ios.mm
++++ b/content/browser/renderer_host/solen_selection_handles_ios.mm
+@@ -78,7 +78,8 @@ constexpr CGFloat kReach = 16;
+   // Where the dragged end belongs, while a finger drags.
+   CGPoint _point;
+   BOOL _drags;
+-  UITextLoupeSession* _loupe;
++  // Solen: handles still work without the iOS 17 magnifier.
++  id _loupe;
+ }
+ 
+ - (instancetype)initWithPage:(UIView<SolenSelectionPage>*)page {
+@@ -150,9 +151,11 @@ constexpr CGFloat kReach = 16;
+       }
+       _point = moving;
+       _drags = YES;
+-      _loupe = [UITextLoupeSession beginLoupeSessionAtPoint:moving
+-                                    fromSelectionWidgetView:handle
+-                                                     inView:page];
++      if (@available(iOS 17.0, *)) {
++        _loupe = [UITextLoupeSession beginLoupeSessionAtPoint:moving
++                                      fromSelectionWidgetView:handle
++                                                       inView:page];
++      }
+       break;
+     }
+     case UIGestureRecognizerStateChanged: {
+@@ -164,10 +167,13 @@ constexpr CGFloat kReach = 16;
+       // The engine scrolls only when this is near the edge of the page.
+       [page autoscrollToPoint:finger];
+       CGFloat height = CGRectIsNull(handle.edge) ? 0 : handle.edge.size.height;
+-      [_loupe moveToPoint:_point
+-            withCaretRect:CGRectMake(_point.x - kBar / 2,
+-                                     _point.y - height / 2, kBar, height)
+-            trackingCaret:NO];
++      if (@available(iOS 17.0, *)) {
++        UITextLoupeSession* loupe = _loupe;
++        [loupe moveToPoint:_point
++              withCaretRect:CGRectMake(_point.x - kBar / 2,
++                                       _point.y - height / 2, kBar, height)
++              trackingCaret:NO];
++      }
+       break;
+     }
+     case UIGestureRecognizerStateEnded:
+@@ -176,8 +182,10 @@ constexpr CGFloat kReach = 16;
+         break;
+       }
+       _drags = NO;
+-      [_loupe invalidate];
+-      _loupe = nil;
++      if (@available(iOS 17.0, *)) {
++        [(UITextLoupeSession*)_loupe invalidate];
++        _loupe = nil;
++      }
+       [page cancelAutoscroll];
+       [page selectionMenuAt:finger];
+       break;
+diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -805,13 +805,8 @@ if (is_android) {
+ 
+     deps = [ ":content_shell_framework+link" ]
+ 
+-    if (target_platform == "iphoneos") {
+-      deps += [
+-        ":content_process_bundle",
+-        ":gpu_process_bundle",
+-        ":network_process_bundle",
+-      ]
+-    }
++    # Solen: without the extensions of BrowserEngineKit. They need iOS 17.4 and a
++    # permission from Apple; app/package.py adds the one that Solen uses.
+ 
+     bundle_deps = [
+       ":content_shell_framework+bundle",
+diff --git a/content/shell/browser/shell_web_contents_view_delegate_ios.mm b/content/shell/browser/shell_web_contents_view_delegate_ios.mm
+index 98df742..b5c159e 100644
+--- a/content/shell/browser/shell_web_contents_view_delegate_ios.mm
++++ b/content/shell/browser/shell_web_contents_view_delegate_ios.mm
+@@ -59,6 +59,10 @@ NSString* ShortAddress(NSString* address) {
+ 
+ }  // namespace
+ 
++@interface UIContextMenuInteraction (Solen)
++- (void)_presentMenuAtLocation:(CGPoint)location;
++@end
++
+ // A hidden button used only for creating context menus. The only way to
+ // programmatically trigger a context menu on iOS is to trigger the primary
+ // action of a button that shows a context menu as its primary action.
+@@ -388,7 +392,13 @@ void ShellWebContentsViewDelegate::ShowContextMenu(
+                              contextMenuParams:params
+                                 forWebContents:web_contents_];
+   [view addSubview:hidden_button_->button_];
+-  [hidden_button_->button_ performPrimaryAction];
++  if (@available(iOS 17.4, *)) {
++    [hidden_button_->button_ performPrimaryAction];
++  } else {
++    // Solen: what it does there, by its older name.
++    [hidden_button_->button_.contextMenuInteraction
++        _presentMenuAtLocation:CGPointZero];
++  }
+ }
+ 
+ }  // namespace content
+diff --git a/content/shell/browser/solen_overlay_window_ios.mm b/content/shell/browser/solen_overlay_window_ios.mm
+index e67b43d..a365448 100644
+--- a/content/shell/browser/solen_overlay_window_ios.mm
++++ b/content/shell/browser/solen_overlay_window_ios.mm
+@@ -168,9 +168,18 @@
+ }
+ 
+ - (void)enqueue:(CVPixelBufferRef)buffer {
+-  if (_layer.sampleBufferRenderer.status ==
+-      AVQueuedSampleBufferRenderingStatusFailed) {
+-    [_layer.sampleBufferRenderer flush];
++  // Solen: before iOS 17 the layer itself queues the samples.
++  id<AVQueuedSampleBufferRendering> renderer;
++  AVQueuedSampleBufferRenderingStatus status;
++  if (@available(iOS 17.0, *)) {
++    renderer = _layer.sampleBufferRenderer;
++    status = _layer.sampleBufferRenderer.status;
++  } else {
++    renderer = _layer;
++    status = _layer.status;
++  }
++  if (status == AVQueuedSampleBufferRenderingStatusFailed) {
++    [renderer flush];
+   }
+   CMVideoFormatDescriptionRef format = nullptr;
+   if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, buffer,
+@@ -195,7 +204,7 @@
+                          kCMSampleAttachmentKey_DisplayImmediately,
+                          kCFBooleanTrue);
+   }
+-  [_layer.sampleBufferRenderer enqueueSampleBuffer:sample];
++  [renderer enqueueSampleBuffer:sample];
+   CFRelease(sample);
+   _hasFrame = YES;
+   if (!_visible) {
+diff --git a/media/capture/video/apple/video_capture_device_factory_apple.mm b/media/capture/video/apple/video_capture_device_factory_apple.mm
+index fc477a6..c4e31fe 100644
+--- a/media/capture/video/apple/video_capture_device_factory_apple.mm
++++ b/media/capture/video/apple/video_capture_device_factory_apple.mm
+@@ -105,7 +105,8 @@ bool IsDeviceBlocked(const media::VideoCaptureDeviceDescriptor& descriptor) {
+ }
+ 
+ // TODO(crbug.com/436126054) remove these functions after issue is resolved.
+-void API_AVAILABLE(macos(14.0)) ListAvailableCaptureDevices() {
++// Solen: a macOS availability check alone always succeeds on iOS.
++void API_AVAILABLE(macos(14.0), ios(17.0)) ListAvailableCaptureDevices() {
+   NSArray* deviceTypes = @[
+     AVCaptureDeviceTypeBuiltInWideAngleCamera,
+     AVCaptureDeviceTypeContinuityCamera, AVCaptureDeviceTypeExternal,
+@@ -133,7 +134,7 @@ void API_AVAILABLE(macos(14.0)) ListAvailableCaptureDevices() {
+ }
+ 
+ // TODO(crbug.com/436126054) remove these functions after issue is resolved.
+-void API_AVAILABLE(macos(14.0)) ListAvailableCaptureDevicesNoMic() {
++void API_AVAILABLE(macos(14.0), ios(17.0)) ListAvailableCaptureDevicesNoMic() {
+   NSArray* deviceTypes = @[
+     AVCaptureDeviceTypeBuiltInWideAngleCamera,
+     AVCaptureDeviceTypeContinuityCamera, AVCaptureDeviceTypeExternal
+@@ -160,7 +161,7 @@ void API_AVAILABLE(macos(14.0)) ListAvailableCaptureDevicesNoMic() {
+ }
+ 
+ // TODO(crbug.com/436126054) remove these functions after issue is resolved.
+-void API_AVAILABLE(macos(14.0)) ListAvailableCaptureDevicesMediaType() {
++void API_AVAILABLE(macos(14.0), ios(17.0)) ListAvailableCaptureDevicesMediaType() {
+   NSArray* deviceTypes = @[
+     AVCaptureDeviceTypeBuiltInWideAngleCamera,
+     AVCaptureDeviceTypeContinuityCamera, AVCaptureDeviceTypeExternal
+@@ -251,7 +252,7 @@ void VideoCaptureDeviceFactoryApple::GetDevicesInfo(
+   bool default_set = false;
+ #endif
+   // available() must be in it's own separate if statement.
+-  if (@available(macOS 14.0, *)) {
++  if (@available(macOS 14.0, iOS 17.0, *)) {
+     if (debug_logging_enabled) {
+       ListAvailableCaptureDevices();
+       ListAvailableCaptureDevicesNoMic();
+diff --git a/media/gpu/mac/vt_video_encode_accelerator_mac.mm b/media/gpu/mac/vt_video_encode_accelerator_mac.mm
+index 466c3d0..2e92c63 100644
+--- a/media/gpu/mac/vt_video_encode_accelerator_mac.mm
++++ b/media/gpu/mac/vt_video_encode_accelerator_mac.mm
+@@ -1706,7 +1706,8 @@ void VTVideoEncodeAccelerator::ReturnBitstreamBuffer(
+   }
+ 
+   if (calculate_psnr_) {
+-    if (@available(macOS 14.4, *)) {
++    // Solen: a macOS availability check alone always succeeds on iOS.
++    if (@available(macOS 14.4, iOS 17.4, *)) {
+       NSDictionary* quality_metrics = [sample_attachments
+           objectForKey:CFToNSPtrCast(kVTSampleAttachmentKey_QualityMetrics)];
+       if (quality_metrics) {
+@@ -1870,7 +1871,7 @@ bool VTVideoEncodeAccelerator::ConfigureCompressionSession(VideoCodec codec) {
+     DLOG(WARNING) << "MaxFrameDelayCount is not supported";
+   }
+ 
+-  if (@available(macOS 14.4, *)) {
++  if (@available(macOS 14.4, iOS 17.4, *)) {
+     if (session_property_setter.IsSupported(
+             kVTCompressionPropertyKey_CalculateMeanSquaredError)) {
+       if (session_property_setter.Set(
+diff --git a/services/webnn/coreml/compiler_context_impl_coreml.h b/services/webnn/coreml/compiler_context_impl_coreml.h
+index f8dcdeb..e125186 100644
+--- a/services/webnn/coreml/compiler_context_impl_coreml.h
++++ b/services/webnn/coreml/compiler_context_impl_coreml.h
+@@ -35,7 +35,8 @@ namespace webnn::coreml {
+ // Manages CoreML graph compilation. Compiled results (.mlmodelc directory) are
+ // sent back to the GPU process for inference via Browser-brokered copy. Runs
+ // in the WebNN Compiler utility process.
+-class COMPONENT_EXPORT(WEBNN_SERVICE) API_AVAILABLE(macos(14.4))
++// Solen: a macOS availability check alone always succeeds on iOS.
++class COMPONENT_EXPORT(WEBNN_SERVICE) API_AVAILABLE(macos(14.4), ios(17.4))
+     CompilerContextImplCoreml final : public GraphBuilderContext,
+                                       public mojom::WebNNCompilerContext {
+  public:
+diff --git a/services/webnn/coreml/context_impl_coreml.h b/services/webnn/coreml/context_impl_coreml.h
+index 25daeb9..4831a0c 100644
+--- a/services/webnn/coreml/context_impl_coreml.h
++++ b/services/webnn/coreml/context_impl_coreml.h
+@@ -23,7 +23,8 @@ namespace coreml {
+ 
+ // `ContextImplCoreml` is created by `WebNNContextProviderImpl` and responsible
+ // for creating a `GraphImplCoreml` for the CoreML backend on macOS.
+-class API_AVAILABLE(macos(14.4)) ContextImplCoreml final
++// Solen: a macOS availability check alone always succeeds on iOS.
++class API_AVAILABLE(macos(14.4), ios(17.4)) ContextImplCoreml final
+     : public WebNNContextImpl,
+       public mojom::WebNNModelLoader {
+  public:
+diff --git a/services/webnn/coreml/graph_builder_coreml.cc b/services/webnn/coreml/graph_builder_coreml.cc
+index 8c5021f..e061d65 100644
+--- a/services/webnn/coreml/graph_builder_coreml.cc
++++ b/services/webnn/coreml/graph_builder_coreml.cc
+@@ -1420,7 +1420,8 @@ ContextProperties GraphBuilderCoreml::GetContextProperties() {
+        // https://apple.github.io/coremltools/source/coremltools.converters.mil.mil.ops.defs.html#coremltools.converters.mil.mil.ops.defs.iOS15.tensor_operation.transpose
+        /*where_value=*/{kFloatsAndInt32, kMaxRank}});
+ 
+-  if (__builtin_available(macOS 15, *)) {
++  // Solen: a macOS availability check alone always succeeds on iOS.
++  if (__builtin_available(macOS 15, iOS 18.0, *)) {
+     properties.data_type_limits.dequantize_linear_input.data_types =
+         DataTypeConstraint::kInts4Ints8Ints32;
+   }
+@@ -1467,7 +1468,7 @@ GraphBuilderCoreml::BuildCoreMLModel() {
+ 
+   // Use version 9 on macOS 15 for new op `constexpr_blockwise_shift_scale`.
+   std::string_view coreml_version = "CoreML7";
+-  if (__builtin_available(macOS 15, *)) {
++  if (__builtin_available(macOS 15, iOS 18.0, *)) {
+     coreml_version = "CoreML8";
+     support_blockwise_dequantize_ = true;
+     ml_model_.set_specificationversion(9);
+diff --git a/services/webnn/coreml/graph_impl_coreml.h b/services/webnn/coreml/graph_impl_coreml.h
+index 8b7c48f..b1a7a0b 100644
+--- a/services/webnn/coreml/graph_impl_coreml.h
++++ b/services/webnn/coreml/graph_impl_coreml.h
+@@ -40,7 +40,8 @@ class ContextImplCoreml;
+ // https://developer.apple.com/documentation/coreml/mlcomputeplan-1w21n
+ // CoreML returns bool tensors for logical operators which need to be cast to
+ // uint8 tensors to match WebNN expectations.
+-class API_AVAILABLE(macos(14.4)) GraphImplCoreml final : public WebNNGraphImpl {
++// Solen: a macOS availability check alone always succeeds on iOS.
++class API_AVAILABLE(macos(14.4), ios(17.4)) GraphImplCoreml final : public WebNNGraphImpl {
+  public:
+   static void CreateAndBuild(
+       ContextImplCoreml& context,
+diff --git a/services/webnn/webnn_compiler_service_impl.cc b/services/webnn/webnn_compiler_service_impl.cc
+index d52b946..1ae4bdb 100644
+--- a/services/webnn/webnn_compiler_service_impl.cc
++++ b/services/webnn/webnn_compiler_service_impl.cc
+@@ -53,7 +53,8 @@ void WebNNCompilerServiceImpl::CreateCompilerContext(
+                               base::PassKey<WebNNCompilerServiceImpl>());
+   std::move(callback).Run(true);
+ #elif BUILDFLAG(IS_APPLE)
+-  if (__builtin_available(macOS 14.4, *)) {
++  // Solen: a macOS availability check alone always succeeds on iOS.
++  if (__builtin_available(macOS 14.4, iOS 17.4, *)) {
+     auto compiler_context = std::make_unique<coreml::CompilerContextImplCoreml>(
+         *this, std::move(context_options), context_properties,
+         std::move(model_loader));
+@@ -79,7 +80,7 @@ void WebNNCompilerServiceImpl::RemoveCompilerContext(
+   compiler_contexts_.Remove(receiver_id);
+ }
+ #elif BUILDFLAG(IS_APPLE)
+-void API_AVAILABLE(macos(14.4)) WebNNCompilerServiceImpl::RemoveCompilerContext(
++void API_AVAILABLE(macos(14.4), ios(17.4)) WebNNCompilerServiceImpl::RemoveCompilerContext(
+     mojo::ReceiverId receiver_id,
+     base::PassKey<coreml::CompilerContextImplCoreml> /*pass_key*/) {
+   compiler_contexts_.Remove(receiver_id);
+diff --git a/services/webnn/webnn_compiler_service_impl.h b/services/webnn/webnn_compiler_service_impl.h
+index bb1144f..e9272fe 100644
+--- a/services/webnn/webnn_compiler_service_impl.h
++++ b/services/webnn/webnn_compiler_service_impl.h
+@@ -50,7 +50,8 @@ class COMPONENT_EXPORT(WEBNN_SERVICE) WebNNCompilerServiceImpl
+       base::PassKey<ort::CompilerContextImplOrt> pass_key);
+ #elif BUILDFLAG(IS_APPLE)
+   // Called by a compiler context to destroy itself.
+-  API_AVAILABLE(macos(14.4))
++  // Solen: a macOS availability check alone always succeeds on iOS.
++  API_AVAILABLE(macos(14.4), ios(17.4))
+   void RemoveCompilerContext(
+       mojo::ReceiverId receiver_id,
+       base::PassKey<coreml::CompilerContextImplCoreml> pass_key);
+diff --git a/services/webnn/webnn_context_provider_impl.cc b/services/webnn/webnn_context_provider_impl.cc
+index b5cebe7..995ca12 100644
+--- a/services/webnn/webnn_context_provider_impl.cc
++++ b/services/webnn/webnn_context_provider_impl.cc
+@@ -428,7 +428,8 @@ void WebNNContextProviderImpl::CreateWebNNContext(
+ 
+ #if BUILDFLAG(IS_APPLE)
+   bool should_create_coreml_context = false;
+-  if (__builtin_available(macOS 14.4, *)) {
++  // Solen: a macOS availability check alone always succeeds on iOS.
++  if (__builtin_available(macOS 14.4, iOS 17.4, *)) {
+     should_create_coreml_context =
+         base::FeatureList::IsEnabled(mojom::features::kWebNNCoreML) &&
+         !params.is_incognito
+@@ -508,7 +509,7 @@ void WebNNContextProviderImpl::CreateWebNNContext(
+ 
+ #if BUILDFLAG(IS_APPLE)
+   if (should_create_coreml_context) {
+-    if (__builtin_available(macOS 14.4, *)) {
++    if (__builtin_available(macOS 14.4, iOS 17.4, *)) {
+       if (base::FeatureList::IsEnabled(
+               mojom::features::kWebNNCompilerProcess)) {
+         // Create CompilerContext pipe: Renderer gets the remote, Compiler
+diff --git a/services/webnn/webnn_context_provider_impl.h b/services/webnn/webnn_context_provider_impl.h
+index 4a6abf4..9f15865 100644
+--- a/services/webnn/webnn_context_provider_impl.h
++++ b/services/webnn/webnn_context_provider_impl.h
+@@ -289,6 +289,7 @@ class COMPONENT_EXPORT(WEBNN_SERVICE) WebNNContextProviderImpl
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+ #if BUILDFLAG(IS_APPLE)
++  // Solen: a macOS availability check alone always succeeds on iOS.
+   void OnCoreMLCompilerContextRequested(
+       ScopedTrace scoped_trace,
+       mojom::CreateContextOptionsPtr options,
+@@ -301,7 +302,7 @@ class COMPONENT_EXPORT(WEBNN_SERVICE) WebNNContextProviderImpl
+       mojo::PendingRemote<mojom::WebNNCompilerContext> compiler_context_remote,
+       mojo::PendingReceiver<mojom::WebNNModelLoader> model_loader_receiver,
+       mojo::PendingRemote<mojom::WebNNCompilerHost> compiler_host_remote,
+-      bool success) API_AVAILABLE(macos(14.4));
++      bool success) API_AVAILABLE(macos(14.4), ios(17.4));
+ #endif  // BUILDFLAG(IS_APPLE)
+ 
+   const gpu::GpuFeatureInfo gpu_feature_info_;
+diff --git a/third_party/dawn/src/dawn/native/metal/PhysicalDeviceMTL.mm b/third_party/dawn/src/dawn/native/metal/PhysicalDeviceMTL.mm
+index 4b0b512..4c3e3a8 100644
+--- a/third_party/dawn/src/dawn/native/metal/PhysicalDeviceMTL.mm
++++ b/third_party/dawn/src/dawn/native/metal/PhysicalDeviceMTL.mm
+@@ -643,11 +643,13 @@ void PhysicalDevice::InitializeSupportedFeaturesImpl() {
+     }
+ #endif
+ 
+-#if DAWN_PLATFORM_IS(MACOS) || \
+-    (defined(__IPHONE_16_4) && __IPHONE_OS_VERSION_MIN_REQUIRED >= __IPHONE_16_4)
+-    if ([*mDevice supportsBCTextureCompression]) {
+-        EnableFeature(Feature::TextureCompressionBC);
+-        EnableFeature(Feature::TextureCompressionBCSliced3D);
++    // Solen: keep BC formats on newer devices with an iOS 16.0 target.
++#if DAWN_PLATFORM_IS(MACOS) || (DAWN_PLATFORM_IS(IOS) && !DAWN_PLATFORM_IS(TVOS))
++    if (@available(iOS 16.4, *)) {
++        if ([*mDevice supportsBCTextureCompression]) {
++            EnableFeature(Feature::TextureCompressionBC);
++            EnableFeature(Feature::TextureCompressionBCSliced3D);
++        }
+     }
+ #endif
+ 
+diff --git a/third_party/dawn/src/dawn/native/metal/TextureMTL.mm b/third_party/dawn/src/dawn/native/metal/TextureMTL.mm
+index 62aff1d..5198dc1 100644
+--- a/third_party/dawn/src/dawn/native/metal/TextureMTL.mm
++++ b/third_party/dawn/src/dawn/native/metal/TextureMTL.mm
+@@ -159,6 +159,20 @@ bool AllowFormatReinterpretationWithoutFlag(MTLPixelFormat origin,
+     case b:                           \
+         return reinterpretation == a
+ 
++    // Solen: keep BC formats on newer devices with an iOS 16.0 target.
++#if DAWN_PLATFORM_IS(MACOS) || (DAWN_PLATFORM_IS(IOS) && !DAWN_PLATFORM_IS(TVOS))
++    if (@available(iOS 16.4, *)) {
++        switch (origin) {
++            SRGB_PAIR(MTLPixelFormatBC1_RGBA, MTLPixelFormatBC1_RGBA_sRGB);
++            SRGB_PAIR(MTLPixelFormatBC2_RGBA, MTLPixelFormatBC2_RGBA_sRGB);
++            SRGB_PAIR(MTLPixelFormatBC3_RGBA, MTLPixelFormatBC3_RGBA_sRGB);
++            SRGB_PAIR(MTLPixelFormatBC7_RGBAUnorm, MTLPixelFormatBC7_RGBAUnorm_sRGB);
++            default:
++                break;
++        }
++    }
++#endif
++
+     switch (origin) {
+         case MTLPixelFormatRGBA8Unorm:
+             return reinterpretation == MTLPixelFormatBGRA8Unorm ||
+@@ -173,13 +187,7 @@ bool AllowFormatReinterpretationWithoutFlag(MTLPixelFormat origin,
+             return reinterpretation == MTLPixelFormatRGBA8Unorm_sRGB ||
+                    reinterpretation == MTLPixelFormatBGRA8Unorm;
+ 
+-#if DAWN_PLATFORM_IS(MACOS) || \
+-    (defined(__IPHONE_16_4) && __IPHONE_OS_VERSION_MIN_REQUIRED >= __IPHONE_16_4)
+-            SRGB_PAIR(MTLPixelFormatBC1_RGBA, MTLPixelFormatBC1_RGBA_sRGB);
+-            SRGB_PAIR(MTLPixelFormatBC2_RGBA, MTLPixelFormatBC2_RGBA_sRGB);
+-            SRGB_PAIR(MTLPixelFormatBC3_RGBA, MTLPixelFormatBC3_RGBA_sRGB);
+-            SRGB_PAIR(MTLPixelFormatBC7_RGBAUnorm, MTLPixelFormatBC7_RGBAUnorm_sRGB);
+-#endif
++
+         default:
+             switch (origin) {
+                 SRGB_PAIR(MTLPixelFormatEAC_RGBA8, MTLPixelFormatEAC_RGBA8_sRGB);
+diff --git a/third_party/dawn/src/dawn/native/metal/UtilsMetal.mm b/third_party/dawn/src/dawn/native/metal/UtilsMetal.mm
+index 8319377..932e3d9 100644
+--- a/third_party/dawn/src/dawn/native/metal/UtilsMetal.mm
++++ b/third_party/dawn/src/dawn/native/metal/UtilsMetal.mm
+@@ -298,6 +298,44 @@ MTLTextureType MetalTextureViewType(wgpu::TextureViewDimension dimension, bool m
+ }
+ 
+ MTLPixelFormat MetalPixelFormat(const DeviceBase* device, wgpu::TextureFormat format) {
++    // Solen: keep BC formats on newer devices with an iOS 16.0 target.
++#if DAWN_PLATFORM_IS(MACOS) || (DAWN_PLATFORM_IS(IOS) && !DAWN_PLATFORM_IS(TVOS))
++    if (@available(iOS 16.4, *)) {
++        switch (format) {
++            case wgpu::TextureFormat::BC1RGBAUnorm:
++                return MTLPixelFormatBC1_RGBA;
++            case wgpu::TextureFormat::BC1RGBAUnormSrgb:
++                return MTLPixelFormatBC1_RGBA_sRGB;
++            case wgpu::TextureFormat::BC2RGBAUnorm:
++                return MTLPixelFormatBC2_RGBA;
++            case wgpu::TextureFormat::BC2RGBAUnormSrgb:
++                return MTLPixelFormatBC2_RGBA_sRGB;
++            case wgpu::TextureFormat::BC3RGBAUnorm:
++                return MTLPixelFormatBC3_RGBA;
++            case wgpu::TextureFormat::BC3RGBAUnormSrgb:
++                return MTLPixelFormatBC3_RGBA_sRGB;
++            case wgpu::TextureFormat::BC4RSnorm:
++                return MTLPixelFormatBC4_RSnorm;
++            case wgpu::TextureFormat::BC4RUnorm:
++                return MTLPixelFormatBC4_RUnorm;
++            case wgpu::TextureFormat::BC5RGSnorm:
++                return MTLPixelFormatBC5_RGSnorm;
++            case wgpu::TextureFormat::BC5RGUnorm:
++                return MTLPixelFormatBC5_RGUnorm;
++            case wgpu::TextureFormat::BC6HRGBFloat:
++                return MTLPixelFormatBC6H_RGBFloat;
++            case wgpu::TextureFormat::BC6HRGBUfloat:
++                return MTLPixelFormatBC6H_RGBUfloat;
++            case wgpu::TextureFormat::BC7RGBAUnorm:
++                return MTLPixelFormatBC7_RGBAUnorm;
++            case wgpu::TextureFormat::BC7RGBAUnormSrgb:
++                return MTLPixelFormatBC7_RGBAUnorm_sRGB;
++            default:
++                break;
++        }
++    }
++#endif
++
+     switch (format) {
+         case wgpu::TextureFormat::R8Unorm:
+             return MTLPixelFormatR8Unorm;
+@@ -406,37 +444,6 @@ MTLPixelFormat MetalPixelFormat(const DeviceBase* device, wgpu::TextureFormat fo
+             }
+             return MTLPixelFormatStencil8;
+ 
+-#if DAWN_PLATFORM_IS(MACOS) || \
+-    (defined(__IPHONE_16_4) && __IPHONE_OS_VERSION_MIN_REQUIRED >= __IPHONE_16_4)
+-        case wgpu::TextureFormat::BC1RGBAUnorm:
+-            return MTLPixelFormatBC1_RGBA;
+-        case wgpu::TextureFormat::BC1RGBAUnormSrgb:
+-            return MTLPixelFormatBC1_RGBA_sRGB;
+-        case wgpu::TextureFormat::BC2RGBAUnorm:
+-            return MTLPixelFormatBC2_RGBA;
+-        case wgpu::TextureFormat::BC2RGBAUnormSrgb:
+-            return MTLPixelFormatBC2_RGBA_sRGB;
+-        case wgpu::TextureFormat::BC3RGBAUnorm:
+-            return MTLPixelFormatBC3_RGBA;
+-        case wgpu::TextureFormat::BC3RGBAUnormSrgb:
+-            return MTLPixelFormatBC3_RGBA_sRGB;
+-        case wgpu::TextureFormat::BC4RSnorm:
+-            return MTLPixelFormatBC4_RSnorm;
+-        case wgpu::TextureFormat::BC4RUnorm:
+-            return MTLPixelFormatBC4_RUnorm;
+-        case wgpu::TextureFormat::BC5RGSnorm:
+-            return MTLPixelFormatBC5_RGSnorm;
+-        case wgpu::TextureFormat::BC5RGUnorm:
+-            return MTLPixelFormatBC5_RGUnorm;
+-        case wgpu::TextureFormat::BC6HRGBFloat:
+-            return MTLPixelFormatBC6H_RGBFloat;
+-        case wgpu::TextureFormat::BC6HRGBUfloat:
+-            return MTLPixelFormatBC6H_RGBUfloat;
+-        case wgpu::TextureFormat::BC7RGBAUnorm:
+-            return MTLPixelFormatBC7_RGBAUnorm;
+-        case wgpu::TextureFormat::BC7RGBAUnormSrgb:
+-            return MTLPixelFormatBC7_RGBAUnorm_sRGB;
+-#else
+         case wgpu::TextureFormat::BC1RGBAUnorm:
+         case wgpu::TextureFormat::BC1RGBAUnormSrgb:
+         case wgpu::TextureFormat::BC2RGBAUnorm:
+@@ -452,7 +459,6 @@ MTLPixelFormat MetalPixelFormat(const DeviceBase* device, wgpu::TextureFormat fo
+         case wgpu::TextureFormat::BC7RGBAUnorm:
+         case wgpu::TextureFormat::BC7RGBAUnormSrgb:
+             DAWN_UNREACHABLE();
+-#endif
+ 
+         case wgpu::TextureFormat::ETC2RGB8Unorm:
+             return MTLPixelFormatETC2_RGB8;
+diff --git a/ui/accelerated_widget_mac/BUILD.gn b/ui/accelerated_widget_mac/BUILD.gn
+index 52c9192..e6e0f3e 100644
+--- a/ui/accelerated_widget_mac/BUILD.gn
++++ b/ui/accelerated_widget_mac/BUILD.gn
+@@ -39,7 +39,8 @@ component("accelerated_widget_mac") {
+     ]
+ 
+     if (target_platform == "iphoneos") {
+-      frameworks += [ "BrowserEngineKit.framework" ]
++      # Solen: this framework is absent on iOS 16.
++      weak_frameworks = [ "BrowserEngineKit.framework" ]
+     }
+ 
+     # TODO(crbug.com/40031409): Fix code that adds exit-time destructors and
+diff --git a/ui/events/keycodes/keyboard_code_conversion_ios.h b/ui/events/keycodes/keyboard_code_conversion_ios.h
+index 718c8e8..25adf63 100644
+--- a/ui/events/keycodes/keyboard_code_conversion_ios.h
++++ b/ui/events/keycodes/keyboard_code_conversion_ios.h
+@@ -9,9 +9,9 @@
+ #include "ui/events/keycodes/dom/dom_key.h"
+ #include "ui/events/keycodes/keyboard_codes_posix.h"
+ 
+-#if BUILDFLAG(IS_IOS_TVOS)
++// Solen: use the UIKit conversions on iOS before 17.4 too.
+ #import <UIKit/UIKit.h>
+-#else
++#if !BUILDFLAG(IS_IOS_TVOS)
+ @class BEKeyEntry;
+ #endif
+ 
+@@ -19,8 +19,6 @@ namespace ui {
+ 
+ enum class DomCode : uint32_t;
+ 
+-#if BUILDFLAG(IS_IOS_TVOS)
+-
+ EVENTS_BASE_EXPORT KeyboardCode
+ KeyboardCodeFromUIKeyCode(UIKeyboardHIDUsage key_code);
+ 
+@@ -30,11 +28,13 @@ EVENTS_BASE_EXPORT DomKey DomKeyFromKeyboardCode(UIPress* press,
+ EVENTS_BASE_EXPORT DomCode DomCodeFromUIPress(UIPress* press,
+                                               KeyboardCode key_code);
+ 
+-#else
++#if !BUILDFLAG(IS_IOS_TVOS)
+ 
+-EVENTS_BASE_EXPORT DomCode DomCodeFromBEKeyEntry(BEKeyEntry* event);
++EVENTS_BASE_EXPORT DomCode DomCodeFromBEKeyEntry(BEKeyEntry* event)
++    API_AVAILABLE(ios(17.4));
+ 
+-EVENTS_BASE_EXPORT DomKey DomKeyFromBEKeyEntry(BEKeyEntry* event);
++EVENTS_BASE_EXPORT DomKey DomKeyFromBEKeyEntry(BEKeyEntry* event)
++    API_AVAILABLE(ios(17.4));
+ 
+ #endif
+ 
+diff --git a/ui/events/keycodes/keyboard_code_conversion_ios.mm b/ui/events/keycodes/keyboard_code_conversion_ios.mm
+index 97c8442..28236fa 100644
+--- a/ui/events/keycodes/keyboard_code_conversion_ios.mm
++++ b/ui/events/keycodes/keyboard_code_conversion_ios.mm
+@@ -213,7 +213,7 @@ char32_t ReadLastUnicodeCharacter(NSString* characters) {
+ 
+ }  // namespace
+ 
+-#if BUILDFLAG(IS_IOS_TVOS)
++// Solen: UIKit sends USB keyboard usages on iOS before 17.4.
+ KeyboardCode KeyboardCodeFromUIKeyCode(UIKeyboardHIDUsage key_code) {
+   // Refer to:
+   // https://developer.apple.com/documentation/uikit/uikeyboardhidusage?language=objc
+@@ -262,12 +262,16 @@ KeyboardCode KeyboardCodeFromUIKeyCode(UIKeyboardHIDUsage key_code) {
+   if (it != kMap.end()) {
+     return it->second;
+   }
+-  return KeyboardCode::VKEY_UNKNOWN;
++  return DomCodeToUsLayoutKeyboardCode(
++      KeycodeConverter::UsbKeycodeToDomCode(0x70000 | key_code));
+ }
+ 
+ DomCode DomCodeFromUIPress(UIPress* press, KeyboardCode key_code) {
+   // TODO(https://crbug.com/391914246): Fix the assumption of the keyboard
+   // layout being the US layout.
++  if (press.key.keyCode) {
++    return KeycodeConverter::UsbKeycodeToDomCode(0x70000 | press.key.keyCode);
++  }
+   DomKey dom_key = DomKeyFromKeyboardCode(press, key_code);
+   return ui::UsLayoutDomKeyToDomCode(dom_key);
+ }
+@@ -294,7 +298,7 @@ DomKey DomKeyFromKeyboardCode(UIPress* press, KeyboardCode key_code) {
+   // Map non-character keys based on the physical key identifier.
+   return DomKeyFromKeyCode(key_code);
+ }
+-#else
++#if !BUILDFLAG(IS_IOS_TVOS)
+ DomCode DomCodeFromBEKeyEntry(BEKeyEntry* entry) {
+   // TODO(https://crbug.com/388320178): Fix the assumption of the keyboard
+   // layout being the US layout.
+@@ -318,6 +322,6 @@ DomKey DomKeyFromBEKeyEntry(BEKeyEntry* entry) {
+   // Map non-character keys based on the physical key identifier.
+   return DomKeyFromKeyCode(entry.key.keyCode);
+ }
+-#endif  // BUILDFLAG(IS_IOS_TVOS)
++#endif  // !BUILDFLAG(IS_IOS_TVOS)
+ 
+ }  // namespace ui
+diff --git a/ui/gfx/native_ui_types.h b/ui/gfx/native_ui_types.h
+index c629d69..d1e0eac 100644
+--- a/ui/gfx/native_ui_types.h
++++ b/ui/gfx/native_ui_types.h
+@@ -124,7 +124,9 @@ using NativeEvent =
+     std::variant<base::apple::OwnedUIEvent, base::apple::OwnedUIPress>;
+ #else
+ using NativeEvent =
+-    std::variant<base::apple::OwnedUIEvent, base::apple::OwnedBEKeyEntry>;
++    // Solen: iOS before 17.4 delivers UIPress instead of BEKeyEntry.
++    std::variant<base::apple::OwnedUIEvent, base::apple::OwnedBEKeyEntry,
++                 base::apple::OwnedUIPress>;
+ #endif  // BUILDFLAG(IS_IOS_TVOS)
+ #else
+ using NativeEvent = base::apple::OwnedUIEvent;

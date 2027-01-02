@@ -1,0 +1,503 @@
+diff --git a/cc/trees/layer_tree_impl.cc b/cc/trees/layer_tree_impl.cc
+index 79752f3104..b11a80f206 100644
+--- a/cc/trees/layer_tree_impl.cc
++++ b/cc/trees/layer_tree_impl.cc
+@@ -29,6 +29,7 @@
+ #include "base/timer/elapsed_timer.h"
+ #include "base/trace_event/trace_event.h"
+ #include "base/trace_event/traced_value.h"
++#include "build/build_config.h"
+ #include "cc/base/devtools_instrumentation.h"
+ #include "cc/base/features.h"
+ #include "cc/base/histograms.h"
+@@ -568,6 +569,32 @@ void LayerTreeImpl::UpdateViewportContainerSizes() {
+   // for changes in the size (e.g. browser controls) since the last resize from
+   // Blink.
+   gfx::Vector2dF bounds_delta(0.f, delta_from_top_controls);
++#if BUILDFLAG(IS_IOS)
++  // Solen: the bar below is glass, so the page is drawn behind it, too. Only
++  // the clip grows: what is fixed to the lower edge stays above the bar.
++  if (ClipNode* page_clip = OuterViewportClipNode();
++      page_clip && bottom_controls_height() > 0) {
++    const float scale =
++        min_page_scale_factor() > 0.f ? min_page_scale_factor() : 1.f;
++    const float height = outer_viewport_scroll_node->container_bounds.height() +
++                         (bounds_delta.y() + bottom_content_offset) / scale;
++    if (page_clip->clip.height() != height) {
++      ClipTree& clips = property_trees->clip_tree_mutable();
++      for (ClipNode* node = page_clip; node && node->id != kRootPropertyNodeId;
++           node = clips.HasParent(*node) ? &clips.MutableParent(*node)
++                                         : nullptr) {
++        if (node == page_clip) {
++          node->clip.set_height(height);
++        } else {
++          node->clip.Union(page_clip->clip);
++        }
++      }
++      clips.set_needs_update(true);
++      property_trees->set_full_tree_damaged(true);
++      set_needs_update_draw_properties();
++    }
++  }
++#endif  // BUILDFLAG(IS_IOS)
+   if (property_trees->inner_viewport_container_bounds_delta() == bounds_delta) {
+     return;
+   }
+@@ -593,6 +620,12 @@ void LayerTreeImpl::UpdateViewportContainerSizes() {
+     float adjusted_container_height =
+         OuterViewportScrollNode()->container_bounds.height() +
+         scaled_bounds_delta.y();
++#if BUILDFLAG(IS_IOS)
++    // Solen: with the part behind the bar, see above.
++    adjusted_container_height +=
++        bottom_content_offset /
++        (min_page_scale_factor() > 0.f ? min_page_scale_factor() : 1.f);
++#endif  // BUILDFLAG(IS_IOS)
+     outer_clip_node->clip.set_height(adjusted_container_height);
+ 
+     // Expand all clips between the outer viewport and the inner viewport.
+diff --git a/cc/trees/render_frame_metadata.cc b/cc/trees/render_frame_metadata.cc
+index 3094ce4425..73c04dd90b 100644
+--- a/cc/trees/render_frame_metadata.cc
++++ b/cc/trees/render_frame_metadata.cc
+@@ -101,8 +101,14 @@ bool BrowserControlsMetadata::RequiresNewLocalSurfaceId(
+   // situation without BCIV.
+ #endif  // BUILDFLAG(IS_ANDROID)
+ 
++#if BUILDFLAG(IS_IOS)
++  // Solen: the bar is a UIView, so there is no frame of the browser to wait
++  // for.
++  return false;
++#else
+   return top_controls_shown_ratio != previous.top_controls_shown_ratio ||
+          bottom_controls_shown_ratio != previous.bottom_controls_shown_ratio;
++#endif  // BUILDFLAG(IS_IOS)
+ #endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+ }
+ 
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios.h b/content/browser/renderer_host/render_widget_host_view_ios.h
+index edbb24ab52..b7d844fe7d 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios.h
++++ b/content/browser/renderer_host/render_widget_host_view_ios.h
+@@ -256,6 +256,10 @@ class CONTENT_EXPORT RenderWidgetHostViewIOS
+           callback);
+ 
+  private:
++  // Solen: how much of the view the bar of the browser takes from the page, in
++  // points.
++  int GetHeightOfBars();
++
+   friend class MockPointerLockRenderWidgetHostView;
+ 
+   RenderWidgetHostImpl* GetActiveWidget();
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios.mm b/content/browser/renderer_host/render_widget_host_view_ios.mm
+index b808968492..ff46625c2c 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios.mm
+@@ -9,6 +9,7 @@
+ #include <cstdint>
+ 
+ #include "base/command_line.h"
++#include "base/numerics/safe_conversions.h"
+ #include "build/ios_buildflags.h"
+ #include "cc/mojom/render_frame_metadata.mojom-shared.h"
+ #include "components/input/events_helper.h"
+@@ -361,14 +362,30 @@ gfx::Rect RenderWidgetHostViewIOS::GetBoundsInScreen() {
+ }
+ 
+ gfx::Size RenderWidgetHostViewIOS::GetRequestedRendererSize() {
+-  return GetViewBounds().size();
++  gfx::Rect rect(GetViewBounds().size());
++  rect.Inset(gfx::Insets::TLBR(0, 0, GetHeightOfBars(), 0));
++  return rect.size();
++}
++
++int RenderWidgetHostViewIOS::GetHeightOfBars() {
++  RenderViewHostDelegateView* bars =
++      host()->delegate() ? host()->delegate()->GetDelegateView() : nullptr;
++  // The lists that a page opens lie over it.
++  if (!bars || widget_type_ == WidgetType::kPopup ||
++      !bars->DoBrowserControlsShrinkRendererSize()) {
++    return 0;
++  }
++  return base::ClampRound(
++      (bars->GetTopControlsHeight() + bars->GetBottomControlsHeight()) /
++      GetDeviceScaleFactor());
+ }
+ 
+ #if !BUILDFLAG(IS_IOS_TVOS)
+ gfx::Size RenderWidgetHostViewIOS::GetVisibleViewportSize() {
+-  int bottom_adjust =
+-      std::max(0, static_cast<int>([ui_view_->view_ keyboardHeight]));
+-  gfx::Rect requested_rect(GetRequestedRendererSize());
++  // Solen: the keyboard covers the part that the bar takes from the page, too.
++  int bottom_adjust = std::max(
++      GetHeightOfBars(), static_cast<int>([ui_view_->view_ keyboardHeight]));
++  gfx::Rect requested_rect(GetViewBounds().size());
+   requested_rect.Inset(gfx::Insets::TLBR(0, 0, bottom_adjust, 0));
+   return requested_rect.size();
+ }
+@@ -1024,6 +1041,13 @@ void RenderWidgetHostViewIOS::OnRenderFrameMetadataChangedBeforeActivation(
+   if (metadata.root_scroll_offset) {
+     ApplyRootScrollOffsetChanged(*metadata.root_scroll_offset, /*force=*/false);
+   }
++  // Solen: the bar of the browser is above the page or below it.
++  if (host()->delegate()) {
++    const cc::BrowserControlsMetadata& bars = metadata.browser_controls_metadata;
++    host()->delegate()->SetTopControlsShownRatio(
++        host(), bars.top_controls_height > 0 ? bars.top_controls_shown_ratio
++                                             : bars.bottom_controls_shown_ratio);
++  }
+ }
+ 
+ void RenderWidgetHostViewIOS::OnRootScrollOffsetChanged(
+diff --git a/content/shell/browser/shell.cc b/content/shell/browser/shell.cc
+index dbe50ed185..33c194af3d 100644
+--- a/content/shell/browser/shell.cc
++++ b/content/shell/browser/shell.cc
+@@ -29,6 +29,8 @@
+ #include "content/shell/browser/solen_tabs_ios.h"
+ #include "third_party/blink/public/common/permissions/permission_utils.h"
+ #endif
++#include "cc/input/browser_controls_offset_tag_modifications.h"
++#include "cc/input/browser_controls_state.h"
+ #include "components/custom_handlers/protocol_handler.h"
+ #include "components/custom_handlers/protocol_handler_registry.h"
+ #include "components/custom_handlers/simple_protocol_handler_registry_factory.h"
+@@ -46,6 +48,7 @@
+ #include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/render_view_host.h"
+ #include "content/public/browser/render_widget_host.h"
++#include "content/public/browser/render_widget_host_view.h"
+ #include "content/public/browser/renderer_preferences_util.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/common/content_switches.h"
+@@ -316,6 +319,64 @@ Shell* Shell::CreateExtensionPage(BrowserContext* browser_context,
+ #endif
+ 
+ #if BUILDFLAG(IS_IOS)
++void Shell::SetBarRoom(int above, int below) {
++  if (above == bar_room_above_ && below == bar_room_below_) {
++    return;
++  }
++  bar_room_above_ = above;
++  bar_room_below_ = below;
++  if (RenderWidgetHostView* view = web_contents_->GetRenderWidgetHostView()) {
++    view->GetRenderWidgetHost()->SynchronizeVisualProperties();
++  }
++}
++
++void Shell::ShowBar(bool shown, bool animated) {
++  web_contents_->UpdateBrowserControlsState(
++      cc::BrowserControlsState::kBoth,
++      shown ? cc::BrowserControlsState::kShown
++            : cc::BrowserControlsState::kHidden,
++      animated, std::nullopt);
++}
++
++int Shell::GetTopControlsHeight() {
++  return bar_room_above_;
++}
++
++int Shell::GetBottomControlsHeight() {
++  return bar_room_below_;
++}
++
++bool Shell::DoBrowserControlsShrinkRendererSize(WebContents* web_contents) {
++  return bar_shrinks_page_;
++}
++
++void Shell::SetTopControlsShownRatio(WebContents* web_contents, float ratio) {
++  if (ratio == bar_shown_ || (!bar_room_above_ && !bar_room_below_)) {
++    return;
++  }
++  bar_shown_ = ratio;
++  SolenBarMoved(this, ratio);
++  UpdateBarShrinksPage();
++}
++
++void Shell::SetTopControlsGestureScrollInProgress(bool in_progress) {
++  is_page_scrolling_ = in_progress;
++  UpdateBarShrinksPage();
++}
++
++// The page is laid out for its new height only when nothing moves any more:
++// until then the compositor just shows more of it.
++void Shell::UpdateBarShrinksPage() {
++  if (is_page_scrolling_ || (bar_shown_ > 0 && bar_shown_ < 1) ||
++      bar_shrinks_page_ == (bar_shown_ == 1)) {
++    return;
++  }
++  bar_shrinks_page_ = bar_shown_ == 1;
++  if (RenderWidgetHostView* view = web_contents_->GetRenderWidgetHostView()) {
++    view->GetRenderWidgetHost()->SynchronizeVisualProperties();
++  }
++}
++
+ void Shell::UpdatePreferredSize(WebContents* web_contents,
+                                 const gfx::Size& pref_size) {
+   SolenTabChanged(this);
+diff --git a/content/shell/browser/shell.h b/content/shell/browser/shell.h
+index 8710be4c52..fd67c96fb9 100644
+--- a/content/shell/browser/shell.h
++++ b/content/shell/browser/shell.h
+@@ -180,6 +180,17 @@ class Shell : public WebContentsDelegate, public WebContentsObserver {
+ #if BUILDFLAG(IS_IOS)
+   void UpdatePreferredSize(WebContents* web_contents,
+                            const gfx::Size& pref_size) override;
++  // Solen: the bar of the interface leaves while the page is scrolled. The page
++  // has the size for that all the time, and `above` or `below` it that many
++  // pixels are covered while the bar is there.
++  void SetBarRoom(int above, int below);
++  void ShowBar(bool shown, bool animated);
++  int GetTopControlsHeight() override;
++  int GetBottomControlsHeight() override;
++  bool DoBrowserControlsShrinkRendererSize(WebContents* web_contents) override;
++  void SetTopControlsShownRatio(WebContents* web_contents,
++                                float ratio) override;
++  void SetTopControlsGestureScrollInProgress(bool in_progress) override;
+   void RequestMediaAccessPermission(WebContents* web_contents,
+                                     const MediaStreamRequest& request,
+                                     MediaResponseCallback callback) override;
+@@ -265,6 +276,16 @@ class Shell : public WebContentsDelegate, public WebContentsObserver {
+ 
+   std::unique_ptr<WebContents> web_contents_;
+ 
++#if BUILDFLAG(IS_IOS)
++  void UpdateBarShrinksPage();
++
++  int bar_room_above_ = 0;
++  int bar_room_below_ = 0;
++  float bar_shown_ = 1;
++  bool bar_shrinks_page_ = true;
++  bool is_page_scrolling_ = false;
++#endif
++
+   base::WeakPtr<ShellDevToolsFrontend> devtools_frontend_;
+ 
+   bool is_fullscreen_ = false;
+diff --git a/content/shell/browser/solen_tabs_ios.h b/content/shell/browser/solen_tabs_ios.h
+index 20f3851f81..70b49f9430 100644
+--- a/content/shell/browser/solen_tabs_ios.h
++++ b/content/shell/browser/solen_tabs_ios.h
+@@ -54,6 +54,8 @@ void SolenTabCreated(Shell* shell);
+ void SolenTabChanged(Shell* shell);
+ void SolenTabClosed(Shell* shell);
+ void SolenTabFullscreen(Shell* shell, bool fullscreen);
++// `part`: how much of the bar is there, from 0 to 1.
++void SolenBarMoved(Shell* shell, float part);
+ 
+ // The window is on screen. `incoming` is empty unless another app sent it.
+ void StartSolenUI(const GURL& incoming);
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index 622e7a456e..7beaaae1d9 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -24,6 +24,7 @@
+ #include "base/memory/ref_counted.h"
+ #include "base/memory/self_deleting.h"
+ #include "base/no_destructor.h"
++#include "base/numerics/safe_conversions.h"
+ #include "base/scoped_observation.h"
+ #include "base/memory/memory_pressure_level.h"
+ #include "base/memory/weak_ptr.h"
+@@ -52,11 +53,13 @@
+ #include "content/public/browser/render_widget_host_view.h"
+ #include "content/public/browser/screen_orientation_delegate.h"
+ #include "content/public/browser/ssl_status.h"
++#include "content/public/browser/storage_partition.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_observer.h"
+ #include "components/viz/common/frame_sinks/copy_output_result.h"
+ #include "content/public/common/isolated_world_ids.h"
+ #include "content/public/common/stop_find_action.h"
++#include "content/public/common/referrer.h"
+ #include "content/public/common/url_constants.h"
+ #include "content/shell/browser/shell.h"
+ #include "content/shell/browser/shell_browser_context.h"
+@@ -69,13 +72,21 @@
+ #include "mojo/public/cpp/bindings/callback_helpers.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+ #include "net/base/auth.h"
++#include "net/base/isolation_info.h"
++#include "net/base/load_flags.h"
+ #include "net/base/net_errors.h"
+ #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
+ #include "net/cert/cert_status_flags.h"
+ #include "net/cert/x509_certificate.h"
+ #include "net/ssl/ssl_info.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
+ #include "services/device/public/cpp/geolocation/geolocation_system_permission_manager.h"
+ #include "services/device/public/mojom/screen_orientation_lock_types.mojom.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/shared_url_loader_factory.h"
++#include "services/network/public/cpp/simple_url_loader.h"
++#include "services/network/public/mojom/fetch_api.mojom.h"
++#include "services/network/public/mojom/url_response_head.mojom.h"
+ #include "services/service_manager/public/cpp/interface_provider.h"
+ #include "third_party/blink/public/common/page/page_zoom.h"
+ #include "third_party/blink/public/common/permissions/permission_utils.h"
+@@ -108,6 +119,7 @@
+ - (void)removePage;
+ - (void)foundMatch:(NSInteger)match of:(NSInteger)count;
+ - (void)wantsToPrint:(content::RenderFrameHost*)frame;
++- (void)barMoved:(CGFloat)part;
+ @property(nonatomic) BOOL crashed;
+ // The address of a page that was removed because it needed too much memory.
+ @property(nonatomic, copy) NSString* removedAddress;
+@@ -181,6 +193,8 @@ class TabObserver : public WebContentsObserver {
+           tab_.wrongCertificate = nil;
+         }
+         tab_.icon = nil;
++        // Every page begins with the bar.
++        [tab_ showBar:YES animated:YES];
+       }
+       [tab_ changed];
+     }
+@@ -352,6 +366,10 @@ void SolenTabFullscreen(Shell* shell, bool fullscreen) {
+   }
+ }
+ 
++void SolenBarMoved(Shell* shell, float part) {
++  [TabFor(shell) barMoved:part];
++}
++
+ // Called on Blink's main thread.
+ void PageNeedsTooMuchMemory(blink::LocalFrameToken page) {
+   GetUIThreadTaskRunner({})->PostTask(
+@@ -802,7 +820,8 @@ NSArray<UIMenuElement*>* SolenMenu(WebContents* contents,
+                        : nil;
+   NSString* image =
+       params.media_type == blink::mojom::ContextMenuDataMediaType::kImage &&
+-              params.src_url.SchemeIsHTTPOrHTTPS()
++              (params.src_url.SchemeIsHTTPOrHTTPS() ||
++               params.src_url.SchemeIs(url::kDataScheme))
+           ? base::SysUTF8ToNSString(params.src_url.spec())
+           : nil;
+   return [GetUi().ui tab:tab menuForLink:link image:image];
+@@ -995,6 +1014,53 @@ class SolenDebugger : public DevToolsAgentHostClient {
+ }  // namespace
+ }  // namespace content
+ 
++namespace content {
++namespace {
++
++// Asks as the page itself would, so that its cookies and the cache count.
++void LoadPicture(RenderFrameHost* frame,
++                 const GURL& url,
++                 void (^done)(NSURL* _Nullable, NSString* _Nullable)) {
++  auto request = std::make_unique<network::ResourceRequest>();
++  request->url = url;
++  request->load_flags = net::LOAD_SKIP_CACHE_VALIDATION;
++  request->destination = network::mojom::RequestDestination::kImage;
++  // The network service refuses a request that tells more than it may.
++  const Referrer referrer = Referrer::SanitizeForRequest(
++      url, Referrer(frame->GetLastCommittedURL(),
++                    network::mojom::ReferrerPolicy::kDefault));
++  request->referrer = referrer.url;
++  request->referrer_policy =
++      Referrer::ReferrerPolicyForUrlRequest(referrer.policy);
++  const net::IsolationInfo& isolation =
++      frame->GetIsolationInfoForSubresources();
++  request->site_for_cookies = isolation.site_for_cookies();
++  request->request_initiator = frame->GetLastCommittedOrigin();
++  request->trusted_params = network::ResourceRequest::TrustedParams();
++  request->trusted_params->isolation_info = isolation;
++  std::unique_ptr<network::SimpleURLLoader> loader =
++      network::SimpleURLLoader::Create(std::move(request),
++                                       MISSING_TRAFFIC_ANNOTATION);
++  network::SimpleURLLoader* running = loader.get();
++  running->DownloadToTempFile(
++      frame->GetStoragePartition()
++          ->GetURLLoaderFactoryForBrowserProcess()
++          .get(),
++      base::BindOnce(
++          [](std::unique_ptr<network::SimpleURLLoader> finished,
++             void (^answer)(NSURL* _Nullable, NSString* _Nullable),
++             base::FilePath file) {
++            const network::mojom::URLResponseHead* head =
++                finished->ResponseInfo();
++            answer(file.empty() ? nil : base::apple::FilePathToNSURL(file),
++                   head ? base::SysUTF8ToNSString(head->mime_type) : nil);
++          },
++          std::move(loader), done));
++}
++
++}  // namespace
++}  // namespace content
++
+ @implementation SolenTabImpl {
+   std::unique_ptr<content::SolenDebugger> _debugger;
+   raw_ptr<content::Shell> _shell;
+@@ -1367,6 +1433,39 @@ class SolenDebugger : public DevToolsAgentHostClient {
+   }
+ }
+ 
++- (void)setBarRoomAbove:(CGFloat)above below:(CGFloat)below {
++  if (_shell) {
++    const CGFloat scale = UIScreen.mainScreen.scale;
++    _shell->SetBarRoom(base::ClampRound(above * scale),
++                       base::ClampRound(below * scale));
++  }
++}
++
++- (void)showBar:(BOOL)shown animated:(BOOL)animated {
++  if (_shell) {
++    _shell->ShowBar(shown, animated);
++  }
++}
++
++- (void)barMoved:(CGFloat)part {
++  id<SolenUI> ui = content::GetUi().ui;
++  if ([ui respondsToSelector:@selector(tab:barShown:)]) {
++    [ui tab:self barShown:part];
++  }
++}
++
++- (void)loadPicture:(NSString*)address
++         completion:(void (^)(NSURL* _Nullable, NSString* _Nullable))done {
++  const GURL url(base::SysNSStringToUTF8(address));
++  content::RenderFrameHost* frame =
++      _shell ? [self contents]->GetPrimaryMainFrame() : nullptr;
++  if (!frame || !url.SchemeIsHTTPOrHTTPS()) {
++    done(nil, nil);
++    return;
++  }
++  content::LoadPicture(frame, url, done);
++}
++
+ - (void)enterPictureInPicture {
+   if (_shell) {
+     if (auto* session = content::MediaSession::GetIfExists([self contents])) {
+diff --git a/content/shell/browser/solen_ui_api.h b/content/shell/browser/solen_ui_api.h
+index 190a802df6..248f9bcb66 100644
+--- a/content/shell/browser/solen_ui_api.h
++++ b/content/shell/browser/solen_ui_api.h
+@@ -90,6 +90,18 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ // For the page of the developer tools: `script` defines chrome.devtools in the
+ // frames of this extension.
+ - (void)setPanelScript:(NSString*)script forExtension:(NSString*)extensionId;
++// For a bar that leaves while the page is scrolled down and comes back when it
++// is scrolled up. The view always has the size for the page without the bar;
++// while the bar is there, it covers that many points of the view's end below,
++// or has pushed the view down by that many points. tab:barShown: tells where it
++// is.
++- (void)setBarRoomAbove:(CGFloat)above below:(CGFloat)below;
++- (void)showBar:(BOOL)shown animated:(BOOL)animated;
++// A picture that the page shows, as a file that the interface has to remove,
++// out of the cache if it is there. `type`: what the server calls it.
++- (void)loadPicture:(NSString*)address
++         completion:(void (^)(NSURL* _Nullable file,
++                              NSString* _Nullable type))completion;
+ @end
+ 
+ @protocol SolenEngine <NSObject>
+@@ -211,6 +223,8 @@ typedef NS_ENUM(NSInteger, SolenFiles) {
+                              image:(nullable NSString*)image;
+ 
+ @optional
++// The page moved the bar: 1 is all of it, 0 nothing.
++- (void)tab:(id<SolenTab>)tab barShown:(CGFloat)part;
+ // While something is downloaded: id, name, path, address, original (the address
+ // before redirects), referrer, type (all text), received,
+ // total (bytes, 0 if unknown), and state: "running", "paused", "done",

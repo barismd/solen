@@ -1,0 +1,15 @@
+name: Processes
+# Starts, ends and breaks the processes of pages on a simulator, without the engine. Takes a few minutes.
+on:
+  workflow_dispatch:
+  push:
+    paths: ["app/processes.*", "app/helper.m", "app/box.m", "app/common.*", "app/objc.h", "app/signed_code.h", "app/tests/**", ".github/workflows/processes.yml"]
+permissions:
+  contents: read
+jobs:
+  processes:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: app/tests/run.sh

@@ -1,0 +1,8 @@
+"NSBluetoothAlwaysUsageDescription" = "Для входа с ключом доступа устройства поблизости и для сайтов, которым вы разрешили использовать устройства Bluetooth.";
+"NSCameraUsageDescription" = "Для сайтов, которым вы разрешили использовать камеру.";
+"NSFaceIDUsageDescription" = "Защищает сохранённые данные.";
+"NSLocalNetworkUsageDescription" = "Для сайтов, которым вы разрешили доступ к устройствам в вашей сети.";
+"NSLocationWhenInUseUsageDescription" = "Для сайтов, которым вы разрешили видеть вашу геопозицию.";
+"NSMicrophoneUsageDescription" = "Для сайтов, которым вы разрешили использовать микрофон.";
+"NSPhotoLibraryAddUsageDescription" = "Чтобы сохранять изображения с сайтов в ваши фото.";
+"NSPhotoLibraryUsageDescription" = "Чтобы загружать ваши фото на сайты.";

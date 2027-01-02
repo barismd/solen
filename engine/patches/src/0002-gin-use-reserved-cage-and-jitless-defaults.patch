@@ -1,0 +1,46 @@
+diff --git a/gin/v8_initializer.cc b/gin/v8_initializer.cc
+index 87a0e90..8449026 100644
+--- a/gin/v8_initializer.cc
++++ b/gin/v8_initializer.cc
+@@ -44,8 +44,10 @@
+ #include "gin/gin_features.h"
+ #include "partition_alloc/page_allocator.h"
+ #include "partition_alloc/partition_address_space.h"
++#include "partition_alloc/small_address_space.h"
+ #include "tools/v8_context_snapshot/buildflags.h"
+ #include "v8/include/v8-initialization.h"
++#include "v8/include/v8-reserved-cage.h"
+ #include "v8/include/v8-snapshot.h"
+ 
+ #if BUILDFLAG(IS_FUCHSIA)
+@@ -330,6 +332,19 @@ void SetFlags(IsolateHolder::ScriptMode mode,
+     SetV8Flags("--use_strict");
+   }
+ 
++#if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS)
++  // Ordinary apps cannot create executable memory. Set here rather than on the
++  // command line so that every process that runs V8 gets it. V8 turns on its
++  // WebAssembly interpreter by itself only on tvOS.
++  SetV8Flags("--jitless");
++  SetV8Flags("--wasm-jitless");
++  if (partition_alloc::HasSmallAddressSpace()) {
++    // A Wasm memory without a declared maximum would otherwise reserve all the
++    // address space that is left. 8192 pages are 512 MiB.
++    SetV8Flags("--wasm-max-mem-pages=8192");
++  }
++#endif
++
+   // Apply any --js-flags explicitly specified by the caller.
+   if (!js_command_line_flags.empty()) {
+     std::vector<std::string_view> flag_list = base::SplitStringPiece(
+@@ -594,6 +609,10 @@ void V8Initializer::Initialize(IsolateHolder::ScriptMode mode,
+   }
+ #endif  // V8_USE_EXTERNAL_STARTUP_DATA
+ 
++  // Solen: the address space for V8's heap was set aside at the start.
++  if (const auto cage = partition_alloc::TakeReservedV8Cage(); cage.size) {
++    v8::SetReservedCage(cage.begin, static_cast<size_t>(cage.size));
++  }
+   v8::V8::Initialize();
+ 
+   v8_is_initialized = true;

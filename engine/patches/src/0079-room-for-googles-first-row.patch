@@ -1,0 +1,34 @@
+diff --git a/content/shell/renderer/shell_content_renderer_client.cc b/content/shell/renderer/shell_content_renderer_client.cc
+index 44ebbe05d7..bc120144f9 100644
+--- a/content/shell/renderer/shell_content_renderer_client.cc
++++ b/content/shell/renderer/shell_content_renderer_client.cc
+@@ -47,6 +47,7 @@
+ #include "third_party/blink/public/platform/url_loader_throttle_provider.h"
+ #include "third_party/blink/public/platform/web_url_error.h"
+ #include "third_party/blink/public/web/modules/credentialmanagement/throttle_helper.h"
++#include "third_party/blink/public/web/web_document.h"
+ #include "third_party/blink/public/web/web_local_frame.h"
+ #include "third_party/blink/public/web/web_testing_support.h"
+ #include "third_party/blink/public/web/web_view.h"
+@@ -511,6 +512,21 @@ void ShellContentRendererClient::WillSendRequest(
+ 
+ void ShellContentRendererClient::RunScriptsAtDocumentStart(
+     RenderFrame* render_frame) {
++  // Solen: signed out, Google's front page is 8 px too narrow for its own first
++  // row in Turkish on a screen of 390 px, in Chrome as well: the second link
++  // falls below the first. Narrower gaps give the row its place.
++  blink::WebLocalFrame* frame = render_frame->GetWebFrame();
++  const GURL page(frame->GetDocument().Url());
++  if (frame->IsOutermostMainFrame() && page.SchemeIs("https") &&
++      page.host().starts_with("www.google.") &&
++      (page.path() == "/" || page.path() == "/webhp")) {
++    frame->GetDocument().InsertStyleSheet(
++        blink::WebString::FromUtf8(
++            "@media (max-width:401px){#SBmmZd>a,.SBmmZd>a{margin-right:0!"
++            "important;padding-left:6px!important;padding-right:6px!"
++            "important}}"),
++        nullptr, blink::WebCssOrigin::kUser);
++  }
+   if (solen::ExtensionsEnabled()) {
+     extensions::ExtensionsRendererClient::Get()->RunScriptsAtDocumentStart(
+         render_frame);

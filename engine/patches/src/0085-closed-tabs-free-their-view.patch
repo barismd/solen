@@ -1,0 +1,18 @@
+diff --git a/ui/accelerated_widget_mac/ca_layer_frame_sink_provider.mm b/ui/accelerated_widget_mac/ca_layer_frame_sink_provider.mm
+index 432e90797d2d33b67bc06ed5c0280e8d5fbb9faf..9c42c8687025fdef15ecdfed40955cf0033806a3 100644
+--- a/ui/accelerated_widget_mac/ca_layer_frame_sink_provider.mm
++++ b/ui/accelerated_widget_mac/ca_layer_frame_sink_provider.mm
+@@ -8,9 +8,11 @@
+ 
+ namespace {
+ 
+-std::map<gfx::AcceleratedWidget, CALayerFrameSinkProvider*>&
++// Solen: weak. A view leaves this map when it is freed, and the map kept every
++// view of every closed tab from being freed.
++std::map<gfx::AcceleratedWidget, CALayerFrameSinkProvider* __weak>&
+ WidgetToSinkProviderMap() {
+-  static std::map<gfx::AcceleratedWidget, CALayerFrameSinkProvider*> map;
++  static std::map<gfx::AcceleratedWidget, CALayerFrameSinkProvider* __weak> map;
+   return map;
+ }
+ 

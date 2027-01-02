@@ -1,0 +1,11 @@
+
+# Added to args.gn for releases: Google's recorded profile tells the compiler which code is hot.
+is_official_build=true
+# Linking with ThinLTO needs more memory than GitHub's Macs have.
+use_thin_lto=false
+enable_dsyms=false
+enable_stripping=false
+# Brings tables that do not fit into an iPhone's address space. V8's own profiles do not help either: Google's does
+# not fit a build without the sandbox, one recorded without JIT made Speedometer 5 % slower (measured 2026-12-25), and one recorded with
+# JIT changed nothing in JetStream (2026-12-29).
+v8_enable_builtins_optimization=false

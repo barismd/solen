@@ -1,0 +1,136 @@
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios.h b/content/browser/renderer_host/render_widget_host_view_ios.h
+index 04404d4918..b9124393a8 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios.h
++++ b/content/browser/renderer_host/render_widget_host_view_ios.h
+@@ -175,6 +175,8 @@ class CONTENT_EXPORT RenderWidgetHostViewIOS
+   // ui::CALayerFrameSink overrides:
+   void UpdateCALayerTree(gfx::CALayerParams ca_layer_params) override;
+ 
++  void DidOverscroll(const ui::DidOverscrollParams& params) override;
++
+   // ui::GestureProviderClient implementation.
+   void OnGestureEvent(const ui::GestureEventData& gesture) override;
+   bool RequiresDoubleTapGestureEvents() const override;
+@@ -307,6 +309,10 @@ class CONTENT_EXPORT RenderWidgetHostViewIOS
+ 
+   std::optional<gfx::PointF> last_root_scroll_offset_;
+   bool is_scrolling_ = false;
++  // Solen: how far a finger has pulled the top of the page down.
++  float pulled_ = 0;
++  bool may_pull_ = false;
++  void Pull(float distance, bool released);
+   bool use_fixed_size_for_testing_;
+ 
+   // This stores the underlying view bounds. The UIView might change size but
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios.mm b/content/browser/renderer_host/render_widget_host_view_ios.mm
+index 51e919b14e..a85deb0ad5 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios.mm
+@@ -35,6 +35,7 @@
+ #include "ui/base/ime/text_input_mode.h"
+ #include "ui/base/ime/text_input_type.h"
+ #include "ui/display/screen.h"
++#include "ui/events/blink/did_overscroll_params.h"
+ #include "ui/events/gesture_detection/gesture_provider_config_helper.h"
+ #include "ui/gfx/geometry/size_conversions.h"
+ #include "ui/gfx/native_ui_types.h"
+@@ -918,6 +919,34 @@ ui::Compositor* RenderWidgetHostViewIOS::GetCompositor() {
+   return browser_compositor_->GetCompositor();
+ }
+ 
++// Solen: as in ui/android/overscroll_refresh.cc: only what a finger does to a
++// page that already was at its top, and only if the page lets it.
++void RenderWidgetHostViewIOS::DidOverscroll(
++    const ui::DidOverscrollParams& params) {
++  if (!may_pull_ || !is_scrolling_ ||
++      params.source_device != blink::WebGestureDevice::kTouchscreen ||
++      params.overscroll_behavior.y != cc::OverscrollBehavior::Type::kAuto ||
++      !params.current_fling_velocity.IsZero()) {
++    return;
++  }
++  const float down = -params.accumulated_overscroll.y();
++  if (pulled_ == 0 && down < std::abs(params.accumulated_overscroll.x())) {
++    may_pull_ = false;
++    return;
++  }
++  Pull(std::max(down, 0.f), /*released=*/false);
++}
++
++void RenderWidgetHostViewIOS::Pull(float distance, bool released) {
++  if (pulled_ == 0 && distance == 0) {
++    return;
++  }
++  pulled_ = released ? 0 : distance;
++#if !BUILDFLAG(IS_IOS_TVOS)
++  [ui_view_->view_ page:ui_view_->view_ pulledBy:distance released:released];
++#endif
++}
++
+ void RenderWidgetHostViewIOS::GestureEventAck(
+     const blink::WebGestureEvent& event,
+     blink::mojom::InputEventResultSource ack_source,
+@@ -930,6 +959,8 @@ void RenderWidgetHostViewIOS::GestureEventAck(
+   switch (event.GetType()) {
+     case blink::WebInputEvent::Type::kGestureScrollBegin:
+       is_scrolling_ = true;
++      may_pull_ =
++          !last_root_scroll_offset_ || last_root_scroll_offset_->y() <= 0;
+       if (host()->delegate()) {
+         host()->delegate()->SetTopControlsGestureScrollInProgress(true);
+       }
+@@ -941,8 +972,18 @@ void RenderWidgetHostViewIOS::GestureEventAck(
+       // has also been eliminated for now. We should address the
+       // GestureScrollUpdate event after examining how the bug implements
+       // GestureEventAck.
++      // Solen: the finger went back up and the page scrolls.
++      if (last_root_scroll_offset_ && last_root_scroll_offset_->y() > 0) {
++        may_pull_ = false;
++        Pull(0, /*released=*/false);
++      }
++      break;
++    case blink::WebInputEvent::Type::kGesturePinchBegin:
++      may_pull_ = false;
++      Pull(0, /*released=*/false);
+       break;
+     case blink::WebInputEvent::Type::kGestureScrollEnd: {
++      Pull(pulled_, /*released=*/true);
+       // Make sure our cached view bounds gets updated.
+       is_scrolling_ = false;
+       UpdateViewBounds(gfx::Rect([ui_view_->view_ bounds]));
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios_uiview.h b/content/browser/renderer_host/render_widget_host_view_ios_uiview.h
+index ff4de9b19c..bea606ff1a 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios_uiview.h
++++ b/content/browser/renderer_host/render_widget_host_view_ios_uiview.h
+@@ -63,6 +63,9 @@ inline constexpr CGFloat kInputAccessoryToolbarBottomMargin = 8;
+ - (SolenSelectionHandles*)selectionHandles;
+ - (void)updateView:(UIScrollView*)view;
+ - (void)removeView;
++- (void)page:(UIView*)page
++    pulledBy:(CGFloat)distance
++    released:(BOOL)released;
+ - (void)undo:(id)sender;
+ - (void)redo:(id)sender;
+ @end
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm b/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
+index 6b428f4eaa..ec20a55dd1 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
+@@ -484,6 +484,18 @@ constexpr NSUInteger kContextLength = 2000;
+   return text_interaction_;
+ }
+ 
++// Solen: whoever shows the page decides what this does.
++- (void)page:(UIView*)page
++    pulledBy:(CGFloat)distance
++    released:(BOOL)released {
++  SEL action = @selector(page:pulledBy:released:);
++  UIResponder* next = self.nextResponder;
++  while (next && ![next respondsToSelector:action]) {
++    next = next.nextResponder;
++  }
++  [(RenderWidgetUIView*)next page:page pulledBy:distance released:released];
++}
++
+ - (SolenSelectionHandles*)selectionHandles {
+   return _selectionHandles;
+ }

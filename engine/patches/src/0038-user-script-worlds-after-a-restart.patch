@@ -1,0 +1,17 @@
+diff --git a/extensions/browser/renderer_startup_helper.cc b/extensions/browser/renderer_startup_helper.cc
+index 76d660a571..1c56868052 100644
+--- a/extensions/browser/renderer_startup_helper.cc
++++ b/extensions/browser/renderer_startup_helper.cc
+@@ -515,6 +515,12 @@ void RendererStartupHelper::OnExtensionLoaded(const Extension& extension) {
+         process->GetBrowserContext()));
+     mojom::Renderer* renderer = GetRenderer(process);
+     if (renderer) {
++      // Solen: extensions load after the only renderer has begun, so it has not
++      // heard of their user script worlds yet. Without this, scripts of the
++      // user have no messaging after a restart.
++      renderer->UpdateUserScriptWorlds(
++          UserScriptWorldConfigurationManager::Get(browser_context_)
++              ->GetAllUserScriptWorlds(extension.id()));
+       renderer->LoadExtensions(std::move(params));
+     }
+ 

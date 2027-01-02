@@ -1,0 +1,24 @@
+diff --git a/gin/v8_initializer.cc b/gin/v8_initializer.cc
+index a47ebdbeae..048ff3a630 100644
+--- a/gin/v8_initializer.cc
++++ b/gin/v8_initializer.cc
+@@ -341,17 +341,17 @@ void SetFlags(IsolateHolder::ScriptMode mode,
+   // command line so that every process that runs V8 gets it. V8 turns on its
+   // WebAssembly interpreter by itself only on tvOS.
+   // Solen: compiled code can still run if the app brought a signer for it
+-  // (V8's src/codegen/signed-code.h). WebAssembly stays interpreted.
++  // (V8's src/codegen/signed-code.h and src/wasm/signed-wasm-code.h).
+   if (g_code_signer) {
+     SetV8Flags("--signed-code");
+   } else {
+     SetV8Flags("--jitless");
++    SetV8Flags("--wasm-jitless");
+   }
+-  SetV8Flags("--wasm-jitless");
+   if (partition_alloc::HasSmallAddressSpace()) {
+     // A Wasm memory without a declared maximum would otherwise reserve all the
+     // address space that is left. 8192 pages are 512 MiB.
+     SetV8Flags("--wasm-max-mem-pages=8192");
+   }
+ #endif
+ 

@@ -1,0 +1,557 @@
+diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
+index 27ed24d69f..0c87ae2142 100644
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -235,6 +235,8 @@ static_library("content_shell_lib") {
+     "renderer/shell_content_renderer_client.h",
+     "renderer/shell_render_frame_observer.cc",
+     "renderer/shell_render_frame_observer.h",
++    "renderer/solen_printer.cc",
++    "renderer/solen_printer.h",
+     "utility/shell_content_utility_client.cc",
+     "utility/shell_content_utility_client.h",
+   ]
+@@ -344,6 +346,13 @@ static_library("content_shell_lib") {
+   ]
+   deps = [
+     ":content_browsertests_mojom",
++    "//cc/paint",
++    "//printing/common",
++    "//printing/mojom",
++    "//services/service_manager/public/cpp",
++    "//skia",
++    "//ui/accessibility",
++    "//ui/gfx:gfx_skia",
+     ":resources",
+     ":rust_test_mojom",
+     ":rust_test_mojom_js",
+@@ -1189,6 +1198,7 @@ mojom("content_browsertests_mojom") {
+     "common/memory_coordinator/memory_coordinator_test.mojom",
+     "common/power_monitor_test.mojom",
+     "common/render_frame_test_helper.mojom",
++    "common/solen_printer.mojom",
+   ]
+   public_deps = [
+     "//content/common/memory_coordinator/mojom",
+diff --git a/content/shell/browser/shell_content_browser_client.cc b/content/shell/browser/shell_content_browser_client.cc
+index 169bd91e25..a55ebe8015 100644
+--- a/content/shell/browser/shell_content_browser_client.cc
++++ b/content/shell/browser/shell_content_browser_client.cc
+@@ -85,6 +85,7 @@
+ #include "content/shell/common/shell_controller.test-mojom.h"
+ #include "content/shell/common/shell_paths.h"
+ #include "content/shell/common/shell_switches.h"
++#include "content/shell/common/solen_printer.mojom.h"
+ #include "extensions/buildflags/buildflags.h"
+ #include "media/mojo/buildflags.h"
+ #include "media/mojo/mojom/media_service.mojom.h"
+@@ -726,6 +727,7 @@ void ShellContentBrowserClient::RegisterBrowserInterfaceBindersForFrame(
+       base::BindRepeating(&BindRustTestServiceReceiver));
+ #if BUILDFLAG(IS_IOS)
+   map->Add<blink::mojom::ShareService>(&BindSolenShare);
++  map->Add<mojom::SolenPrinterHost>(&BindSolenPrinterHost);
+ #endif
+ #if BUILDFLAG(IS_WIN)
+   map->Add<media::mojom::MediaFoundationPreferences>(
+diff --git a/content/shell/browser/solen_tabs_ios.h b/content/shell/browser/solen_tabs_ios.h
+index de19c657c4..dc887209b5 100644
+--- a/content/shell/browser/solen_tabs_ios.h
++++ b/content/shell/browser/solen_tabs_ios.h
+@@ -15,6 +15,8 @@
+ 
+ #include "base/functional/callback.h"
+ #include "content/public/browser/login_delegate.h"
++#include "content/shell/common/solen_printer.mojom-forward.h"
++#include "mojo/public/cpp/bindings/pending_receiver.h"
+ #include "third_party/blink/public/mojom/permissions/permission_status.mojom-shared.h"
+ 
+ class GURL;
+@@ -34,6 +36,7 @@ class DownloadItem;
+ 
+ namespace content {
+ 
++class RenderFrameHost;
+ class Shell;
+ class WebContents;
+ struct ContextMenuParams;
+@@ -74,6 +77,10 @@ std::unique_ptr<LoginDelegate> CreateSolenLogin(
+     LoginDelegate::LoginAuthRequiredCallback callback);
+ 
+ void SolenTabWantsFocus(WebContents* contents);
++// For window.print().
++void BindSolenPrinterHost(
++    RenderFrameHost* frame,
++    mojo::PendingReceiver<mojom::SolenPrinterHost> receiver);
+ // Lets pages lock the screen's orientation, on iPhones.
+ void SupportOrientationLock();
+ 
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index 44b8674a53..843a4f30f5 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -22,6 +22,7 @@
+ #include "base/logging.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/ref_counted.h"
++#include "base/memory/self_deleting.h"
+ #include "base/no_destructor.h"
+ #include "base/scoped_observation.h"
+ #include "base/memory/memory_pressure_level.h"
+@@ -40,6 +41,7 @@
+ #include "content/public/browser/context_menu_params.h"
+ #include "content/public/browser/devtools_agent_host.h"
+ #include "content/public/browser/devtools_agent_host_client.h"
++#include "content/public/browser/document_service.h"
+ #include "content/public/browser/download_manager.h"
+ #include "content/public/browser/host_zoom_map.h"
+ #include "content/public/browser/media_session.h"
+@@ -59,10 +61,13 @@
+ #include "content/shell/browser/shell.h"
+ #include "content/shell/browser/shell_browser_context.h"
+ #include "content/shell/browser/shell_content_browser_client.h"
++#include "content/shell/common/solen_printer.mojom.h"
+ #include "content/shell/browser/solen_services_ios.h"
+ #import "content/shell/browser/solen_ui_api.h"
+ #include "extensions/buildflags/buildflags.h"
++#include "mojo/public/cpp/base/big_buffer.h"
+ #include "mojo/public/cpp/bindings/callback_helpers.h"
++#include "mojo/public/cpp/bindings/remote.h"
+ #include "net/base/auth.h"
+ #include "net/base/net_errors.h"
+ #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
+@@ -71,6 +76,7 @@
+ #include "net/ssl/ssl_info.h"
+ #include "services/device/public/cpp/geolocation/geolocation_system_permission_manager.h"
+ #include "services/device/public/mojom/screen_orientation_lock_types.mojom.h"
++#include "services/service_manager/public/cpp/interface_provider.h"
+ #include "third_party/blink/public/common/page/page_zoom.h"
+ #include "third_party/blink/public/common/permissions/permission_utils.h"
+ #include "skia/ext/skia_utils_ios.h"
+@@ -100,6 +106,7 @@
+ - (void)changed;
+ - (void)removePage;
+ - (void)foundMatch:(NSInteger)match of:(NSInteger)count;
++- (void)wantsToPrint:(content::RenderFrameHost*)frame;
+ @property(nonatomic) BOOL crashed;
+ // The address of a page that was removed because it needed too much memory.
+ @property(nonatomic, copy) NSString* removedAddress;
+@@ -674,6 +681,37 @@ void SolenTabWantsFocus(WebContents* contents) {
+   }
+ }
+ 
++namespace {
++
++class PrinterHost final : public DocumentService<mojom::SolenPrinterHost> {
++ public:
++  PrinterHost(RenderFrameHost& frame,
++              mojo::PendingReceiver<mojom::SolenPrinterHost> receiver,
++              base::SelfDeletingPassKey key)
++      : DocumentService(frame, std::move(receiver), key) {}
++
++  void WantsToPrint() override {
++    RenderFrameHost& frame = render_frame_host();
++    if (SolenTabImpl* tab = frame.IsActive()
++                                ? TabFor(WebContents::FromRenderFrameHost(&frame))
++                                : nil) {
++      [tab wantsToPrint:&frame];
++    }
++  }
++
++ private:
++  ~PrinterHost() override = default;
++};
++
++}  // namespace
++
++void BindSolenPrinterHost(
++    RenderFrameHost* frame,
++    mojo::PendingReceiver<mojom::SolenPrinterHost> receiver) {
++  // Deletes itself with the document or when the pipe is closed.
++  base::MakeSelfDeleting<PrinterHost>(*frame, std::move(receiver));
++}
++
+ bool SolenAcceptsCertificate(WebContents* contents,
+                              const net::SSLInfo& info,
+                              const GURL& url,
+@@ -915,6 +953,9 @@ class SolenDebugger : public DevToolsAgentHostClient {
+   std::unique_ptr<content::TabObserver> _observer;
+   UIView* _view;
+   BOOL _changePending;
++  mojo::Remote<content::mojom::SolenPrinter> _printer;
++  // Only while the interface hears about its window.print().
++  raw_ptr<content::RenderFrameHost> _printingFrame;
+ }
+ 
+ @synthesize desktopSite = _desktopSite;
+@@ -1196,6 +1237,42 @@ class SolenDebugger : public DevToolsAgentHostClient {
+   _debugger.reset();
+ }
+ 
++- (void)wantsToPrint:(content::RenderFrameHost*)frame {
++  const id<SolenUI> ui = content::GetUi().ui;
++  if (_shell && [ui respondsToSelector:@selector(tabWantsToPrint:)]) {
++    _printingFrame = frame;
++    [ui tabWantsToPrint:self];
++    _printingFrame = nullptr;
++  }
++}
++
++- (void)printOnPaper:(CGSize)paper
++              margin:(CGFloat)margin
++          completion:(void (^)(NSData* _Nullable pdf))completion {
++  content::RenderFrameHost* frame = _printingFrame;
++  if (!frame && _shell) {
++    frame = [self contents]->GetPrimaryMainFrame();
++  }
++  if (!frame || !frame->IsRenderFrameLive()) {
++    completion(nil);
++    return;
++  }
++  _printer.reset();
++  frame->GetRemoteInterfaces()->GetInterface(
++      _printer.BindNewPipeAndPassReceiver());
++  _printer.reset_on_disconnect();
++  _printer->Print(
++      paper.width, paper.height, margin,
++      // Null if the page goes away before it is printed.
++      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++          base::BindOnce(^(std::optional<mojo_base::BigBuffer> pdf) {
++            completion(pdf ? [NSData dataWithBytes:pdf->data()
++                                            length:pdf->size()]
++                           : nil);
++          }),
++          std::optional<mojo_base::BigBuffer>()));
++}
++
+ - (void)setPanelScript:(NSString*)script forExtension:(NSString*)extensionId {
+   if (_shell && solen::ExtensionsEnabled()) {
+     solen::SetPanelScript([self contents], base::SysNSStringToUTF8(extensionId),
+diff --git a/content/shell/browser/solen_ui_api.h b/content/shell/browser/solen_ui_api.h
+index ffd6497d85..ae25dfa364 100644
+--- a/content/shell/browser/solen_ui_api.h
++++ b/content/shell/browser/solen_ui_api.h
+@@ -83,6 +83,10 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ - (BOOL)attachTools:(void (^)(NSString* _Nullable message))receive;
+ - (void)sendToDebugger:(NSString*)message;
+ - (void)detachDebugger;
++// The page as a PDF file, with text and links. Lengths are points.
++- (void)printOnPaper:(CGSize)paper
++              margin:(CGFloat)margin
++          completion:(void (^)(NSData* _Nullable pdf))completion;
+ // For the page of the developer tools: `script` defines chrome.devtools in the
+ // frames of this extension.
+ - (void)setPanelScript:(NSString*)script forExtension:(NSString*)extensionId;
+@@ -197,6 +201,9 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ // total (bytes, 0 if unknown), and state: "running", "paused", "done",
+ // "interrupted" (can be resumed), "failed" or "cancelled".
+ - (void)downloadDidChange:(NSDictionary<NSString*, id>*)download;
++// The page called window.print(). A printOnPaper: from within this call prints
++// the frame that did.
++- (void)tabWantsToPrint:(id<SolenTab>)tab;
+ // A page in full screen wants to be seen this way; all orientations end that.
+ - (void)holdOrientations:(UIInterfaceOrientationMask)orientations;
+ // While something is searched on the page. `match` counts from 1, 0 is none.
+diff --git a/content/shell/common/solen_printer.mojom b/content/shell/common/solen_printer.mojom
+new file mode 100644
+index 0000000000..21fd16f18a
+--- /dev/null
++++ b/content/shell/common/solen_printer.mojom
+@@ -0,0 +1,20 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++module content.mojom;
++
++import "mojo/public/mojom/base/big_buffer.mojom";
++
++// In the renderer, one for each frame that is printed.
++interface SolenPrinter {
++  // All lengths are points. `pdf` is null if the document cannot be printed.
++  Print(float width, float height, float margin)
++      => (mojo_base.mojom.BigBuffer? pdf);
++};
++
++// In the browser, for each frame.
++interface SolenPrinterHost {
++  // The page called window.print().
++  WantsToPrint();
++};
+diff --git a/content/shell/renderer/DEPS b/content/shell/renderer/DEPS
+index 78e65f2d7a..ff35f4fbf0 100644
+--- a/content/shell/renderer/DEPS
++++ b/content/shell/renderer/DEPS
+@@ -1,6 +1,10 @@
+ include_rules = [
++  "+cc/paint",
+   "+components/cdm",
+   "+components/network_hints/renderer",
+   "+components/surface_embed/renderer",
+   "+components/web_cache/renderer",
++  "+printing/common",
++  "+printing/mojom",
++  "+ui/accessibility",
+ ]
+diff --git a/content/shell/renderer/shell_content_renderer_client.cc b/content/shell/renderer/shell_content_renderer_client.cc
+index 592591e2dc..44ebbe05d7 100644
+--- a/content/shell/renderer/shell_content_renderer_client.cc
++++ b/content/shell/renderer/shell_content_renderer_client.cc
+@@ -36,6 +36,7 @@
+ #include "content/shell/common/shell_switches.h"
+ #include "content/shell/renderer/memory_coordinator/memory_coordinator_test_impl.h"
+ #include "content/shell/renderer/shell_render_frame_observer.h"
++#include "content/shell/renderer/solen_printer.h"
+ #include "mojo/public/cpp/bindings/binder_map.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+ #include "mojo/public/cpp/bindings/receiver.h"
+@@ -357,6 +358,7 @@ void ShellContentRendererClient::RenderFrameCreated(RenderFrame* render_frame) {
+   // browser tests. If we only create that for browser tests then the override
+   // of this method in WebTestContentRendererClient would not be needed.
+   new ShellRenderFrameObserver(render_frame);
++  new SolenPrinter(render_frame);
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+   if (solen::ExtensionsEnabled()) {
+     solen::ExtensionsRenderFrameCreated(render_frame);
+diff --git a/content/shell/renderer/solen_printer.cc b/content/shell/renderer/solen_printer.cc
+new file mode 100644
+index 0000000000..059c1df9a5
+--- /dev/null
++++ b/content/shell/renderer/solen_printer.cc
+@@ -0,0 +1,167 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "content/shell/renderer/solen_printer.h"
++
++#include <cstdint>
++#include <optional>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/time/time.h"
++#include "cc/paint/paint_canvas.h"
++#include "cc/paint/paint_recorder.h"
++#include "cc/paint/skia_paint_canvas.h"
++#include "content/public/renderer/render_frame.h"
++#include "mojo/public/cpp/base/big_buffer.h"
++#include "mojo/public/cpp/bindings/pending_receiver.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "printing/common/metafile_utils.h"
++#include "printing/mojom/print.mojom.h"
++#include "third_party/blink/public/platform/browser_interface_broker_proxy.h"
++#include "third_party/blink/public/web/web_document.h"
++#include "third_party/blink/public/web/web_local_frame.h"
++#include "third_party/blink/public/web/web_node.h"
++#include "third_party/blink/public/web/web_print_client.h"
++#include "third_party/blink/public/web/web_print_page_description.h"
++#include "third_party/blink/public/web/web_print_params.h"
++#include "third_party/skia/include/core/SkData.h"
++#include "third_party/skia/include/core/SkDocument.h"
++#include "third_party/skia/include/core/SkRefCnt.h"
++#include "third_party/skia/include/core/SkStream.h"
++#include "ui/accessibility/ax_tree_update.h"
++#include "ui/gfx/geometry/size_f.h"
++#include "ui/gfx/skia_span_util.h"
++
++namespace content {
++
++namespace {
++
++constexpr float kPointsPerPixel = 72.0f / 96.0f;
++
++// Pictures further down may still be loaded, but a server that does not answer
++// cannot hold up the user for longer.
++constexpr base::TimeDelta kLongestLoad = base::Seconds(5);
++
++}  // namespace
++
++SolenPrinter::SolenPrinter(RenderFrame* render_frame)
++    : RenderFrameObserver(render_frame),
++      blink::WebLocalFrameObserver(render_frame->GetWebFrame()) {}
++
++SolenPrinter::~SolenPrinter() = default;
++
++void SolenPrinter::OnInterfaceRequestForFrame(
++    const std::string& interface_name,
++    mojo::ScopedMessagePipeHandle* interface_pipe) {
++  if (interface_name != mojom::SolenPrinter::Name_) {
++    return;
++  }
++  // Ends printing for the one who asked before.
++  timer_.Stop();
++  receiver_.reset();
++  callback_.Reset();
++  receiver_.Bind(mojo::PendingReceiver<mojom::SolenPrinter>(
++      std::move(*interface_pipe)));
++}
++
++void SolenPrinter::OnDestruct() {
++  delete this;
++}
++
++void SolenPrinter::OnFrameDetached() {}
++
++void SolenPrinter::ScriptedPrint(bool user_initiated) {
++  mojo::Remote<mojom::SolenPrinterHost> host;
++  render_frame()->GetBrowserInterfaceBroker().GetInterface(
++      host.BindNewPipeAndPassReceiver());
++  host->WantsToPrint();
++}
++
++void SolenPrinter::Print(float width,
++                         float height,
++                         float margin,
++                         PrintCallback callback) {
++  blink::WebLocalFrame* frame = GetWebLocalFrame();
++  if (!frame || callback_ || !(margin >= 0) || !(width > 2 * margin) ||
++      !(height > 2 * margin)) {
++    std::move(callback).Run(std::nullopt);
++    return;
++  }
++  width_ = width;
++  height_ = height;
++  margin_ = margin;
++  callback_ = std::move(callback);
++  if (frame->WillPrintSoon()) {
++    timer_.Start(FROM_HERE, kLongestLoad,
++                 base::BindOnce(&SolenPrinter::PrintLoaded,
++                                base::Unretained(this)));
++    return;
++  }
++  PrintLoaded();
++}
++
++void SolenPrinter::DidFinishLoadForPrinting() {
++  if (callback_) {
++    PrintLoaded();
++  }
++}
++
++void SolenPrinter::PrintLoaded() {
++  timer_.Stop();
++  // The page's own scripts run here, and they can remove the frame.
++  const base::WeakPtr<SolenPrinter> alive = weak_factory_.GetWeakPtr();
++  if (blink::WebLocalFrame* const frame = GetWebLocalFrame()) {
++    frame->DispatchBeforePrintEvent(/*print_client=*/nullptr);
++  }
++  if (!alive) {
++    return;
++  }
++  blink::WebLocalFrame* const frame = GetWebLocalFrame();
++  if (!frame) {
++    std::move(callback_).Run(std::nullopt);
++    return;
++  }
++
++  blink::WebPrintParams params(
++      gfx::SizeF(width_ / kPointsPerPixel, height_ / kPointsPerPixel));
++  // The paper is what the printer has; the page still decides whether it lies
++  // or stands.
++  params.ignore_page_size = true;
++  params.default_page_description.margin_top =
++      params.default_page_description.margin_right =
++          params.default_page_description.margin_bottom =
++              params.default_page_description.margin_left =
++                  margin_ / kPointsPerPixel;
++  const uint32_t count = frame->PrintBegin(params, blink::WebNode());
++
++  SkDynamicMemoryWStream stream;
++  const sk_sp<SkDocument> document = printing::MakePdfDocument(
++      "Solen", frame->GetDocument().Title().Utf8(), ui::AXTreeUpdate(),
++      printing::mojom::GenerateDocumentOutline::kNone, &stream);
++  for (uint32_t index = 0; index < count; index++) {
++    const gfx::SizeF size = frame->GetPageDescription(index).size;
++    cc::PaintRecorder recorder;
++    cc::PaintCanvas* const canvas = recorder.beginRecording();
++    canvas->scale(kPointsPerPixel, kPointsPerPixel);
++    frame->PrintPage(index, canvas);
++    cc::SkiaPaintCanvas page(document->beginPage(
++        size.width() * kPointsPerPixel, size.height() * kPointsPerPixel));
++    page.drawPicture(recorder.finishRecordingAsPicture());
++    document->endPage();
++  }
++  document->close();
++  frame->PrintEnd();
++
++  std::optional<mojo_base::BigBuffer> pdf;
++  if (count > 0) {
++    // Not in one line: a temporary would be gone before it is copied.
++    const sk_sp<SkData> data = stream.detachAsData();
++    pdf.emplace(gfx::SkDataToSpan(data.get()));
++  }
++  std::move(callback_).Run(std::move(pdf));
++  frame->DispatchAfterPrintEvent();
++}
++
++}  // namespace content
+diff --git a/content/shell/renderer/solen_printer.h b/content/shell/renderer/solen_printer.h
+new file mode 100644
+index 0000000000..5a00a42b26
+--- /dev/null
++++ b/content/shell/renderer/solen_printer.h
+@@ -0,0 +1,64 @@
++// Copyright 2026 The Solen Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CONTENT_SHELL_RENDERER_SOLEN_PRINTER_H_
++#define CONTENT_SHELL_RENDERER_SOLEN_PRINTER_H_
++
++#include <string>
++
++#include "base/memory/weak_ptr.h"
++#include "base/timer/timer.h"
++#include "content/public/renderer/render_frame_observer.h"
++#include "content/shell/common/solen_printer.mojom.h"
++#include "mojo/public/cpp/bindings/receiver.h"
++#include "mojo/public/cpp/system/message_pipe.h"
++#include "third_party/blink/public/web/web_local_frame_observer.h"
++
++namespace content {
++
++// Writes the document of a frame into a PDF file, with text, links and the
++// styles for printing. Lives as long as the frame.
++class SolenPrinter final : public RenderFrameObserver,
++                           public blink::WebLocalFrameObserver,
++                           public mojom::SolenPrinter {
++ public:
++  explicit SolenPrinter(RenderFrame* render_frame);
++  SolenPrinter(const SolenPrinter&) = delete;
++  SolenPrinter& operator=(const SolenPrinter&) = delete;
++
++ private:
++  ~SolenPrinter() override;
++
++  // RenderFrameObserver:
++  void OnInterfaceRequestForFrame(
++      const std::string& interface_name,
++      mojo::ScopedMessagePipeHandle* interface_pipe) override;
++  void OnDestruct() override;
++
++  // blink::WebLocalFrameObserver:
++  void OnFrameDetached() override;
++  void ScriptedPrint(bool user_initiated) override;
++  void DidFinishLoadForPrinting() override;
++
++  // mojom::SolenPrinter:
++  void Print(float width,
++             float height,
++             float margin,
++             PrintCallback callback) override;
++
++  void PrintLoaded();
++
++  // What Print() asked for, until everything is loaded.
++  float width_ = 0;
++  float height_ = 0;
++  float margin_ = 0;
++  PrintCallback callback_;
++  base::OneShotTimer timer_;
++  mojo::Receiver<mojom::SolenPrinter> receiver_{this};
++  base::WeakPtrFactory<SolenPrinter> weak_factory_{this};
++};
++
++}  // namespace content
++
++#endif  // CONTENT_SHELL_RENDERER_SOLEN_PRINTER_H_

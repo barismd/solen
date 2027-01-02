@@ -1,0 +1,155 @@
+diff --git a/content/browser/renderer_host/ios_extended_text_input_traits.mm b/content/browser/renderer_host/ios_extended_text_input_traits.mm
+index b22c47fdfc..e5e638da5d 100644
+--- a/content/browser/renderer_host/ios_extended_text_input_traits.mm
++++ b/content/browser/renderer_host/ios_extended_text_input_traits.mm
+@@ -124,7 +124,9 @@ UIKeyboardType KeyboardTypeForState(const ui::mojom::TextInputState& state) {
+     case ui::TextInputType::TEXT_INPUT_TYPE_EMAIL:
+       return UIKeyboardTypeEmailAddress;
+     case ui::TextInputType::TEXT_INPUT_TYPE_NUMBER:
+-      return UIKeyboardTypeNumberPad;
++      // Solen: the pad of numbers has no sign for minus and none for decimals,
++      // and both are allowed here. The pads belong to `inputmode`.
++      return UIKeyboardTypeNumbersAndPunctuation;
+     case ui::TextInputType::TEXT_INPUT_TYPE_TELEPHONE:
+       return UIKeyboardTypePhonePad;
+     case ui::TextInputType::TEXT_INPUT_TYPE_URL:
+diff --git a/content/browser/renderer_host/render_widget_host_impl.cc b/content/browser/renderer_host/render_widget_host_impl.cc
+index 90afe8d7fd..a29de867e8 100644
+--- a/content/browser/renderer_host/render_widget_host_impl.cc
++++ b/content/browser/renderer_host/render_widget_host_impl.cc
+@@ -1399,6 +1399,7 @@ bool RenderWidgetHostImpl::SynchronizeVisualProperties(
+ 
+   // Throttle to one update at a time.
+   if (visual_properties_ack_pending_) {
++    scroll_focused_node_after_ack_ |= scroll_focused_node_into_view;
+     return false;
+   }
+ 
+@@ -1414,7 +1415,11 @@ bool RenderWidgetHostImpl::SynchronizeVisualProperties(
+ 
+   auto visual_properties = std::make_unique<blink::VisualProperties>();
+   *visual_properties = GetVisualProperties();
+-  if (!StoredVisualPropertiesNeedsUpdate(old_visual_properties_,
++  // Solen: a scroll that was asked for goes out even if nothing changed.
++  scroll_focused_node_into_view |=
++      std::exchange(scroll_focused_node_after_ack_, false);
++  if (!scroll_focused_node_into_view &&
++      !StoredVisualPropertiesNeedsUpdate(old_visual_properties_,
+                                          *visual_properties)) {
+     return false;
+   }
+diff --git a/content/browser/renderer_host/render_widget_host_impl.h b/content/browser/renderer_host/render_widget_host_impl.h
+index 653c18e2ca..ceb63dfd45 100644
+--- a/content/browser/renderer_host/render_widget_host_impl.h
++++ b/content/browser/renderer_host/render_widget_host_impl.h
+@@ -1535,6 +1535,10 @@ class CONTENT_EXPORT RenderWidgetHostImpl
+   // True when waiting for visual_properties_ack.
+   bool visual_properties_ack_pending_ = false;
+ 
++  // Solen: the focused node was to be scrolled into view while that was so. The
++  // next visual properties take the wish along.
++  bool scroll_focused_node_after_ack_ = false;
++
+   // Visual properties that were most recently sent to the renderer.
+   std::unique_ptr<blink::VisualProperties> old_visual_properties_;
+ 
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios.mm b/content/browser/renderer_host/render_widget_host_view_ios.mm
+index c71868f378..7b512b0be4 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios.mm
+@@ -1080,14 +1080,11 @@ void RenderWidgetHostViewIOS::ContentInsetChanged() {
+ 
+ #if !BUILDFLAG(IS_IOS_TVOS)
+ void RenderWidgetHostViewIOS::OnKeyboardVisibilityChanged() {
+-  host()->SynchronizeVisualProperties();
+-
+-  if ([ui_view_->view_ keyboardHeight] > 0) {
+-    auto* input_handler = GetFrameWidgetInputHandlerForFocusedWidget();
+-    if (input_handler) {
+-      input_handler->ScrollFocusedEditableNodeIntoView();
+-    }
+-  }
++  // Solen: in one message with the new size. By itself the request takes
++  // another way and may arrive first, when the page does not know yet what the
++  // keyboard covers.
++  host()->SynchronizeVisualProperties(
++      /*scroll_focused_node_into_view=*/[ui_view_->view_ keyboardHeight] > 0);
+ }
+ #endif  // !BUILDFLAG(IS_IOS_TVOS)
+ 
+diff --git a/content/shell/browser/shell_javascript_dialog_manager.cc b/content/shell/browser/shell_javascript_dialog_manager.cc
+index 3082a95fa3..0ff3dbc191 100644
+--- a/content/shell/browser/shell_javascript_dialog_manager.cc
++++ b/content/shell/browser/shell_javascript_dialog_manager.cc
+@@ -16,6 +16,10 @@
+ #include "content/shell/browser/shell_javascript_dialog.h"
+ #include "content/shell/common/shell_switches.h"
+ 
++#if BUILDFLAG(IS_IOS)
++#include "content/shell/browser/solen_tabs_ios.h"
++#endif
++
+ namespace content {
+ 
+ ShellJavaScriptDialogManager::ShellJavaScriptDialogManager()
+@@ -99,7 +103,12 @@ void ShellJavaScriptDialogManager::RunBeforeUnloadDialog(
+     return;
+   }
+ 
++#if BUILDFLAG(IS_IOS)
++  std::u16string message_text =
++      SolenText("Leave this page? Changes you made may not be saved.");
++#else
+   std::u16string message_text = u"Is it OK to leave/reload this page?";
++#endif
+ 
+   gfx::NativeWindow parent_window = web_contents->GetTopLevelNativeWindow();
+ 
+diff --git a/content/shell/browser/solen_tabs_ios.h b/content/shell/browser/solen_tabs_ios.h
+index fc85dfaff7..234dc04509 100644
+--- a/content/shell/browser/solen_tabs_ios.h
++++ b/content/shell/browser/solen_tabs_ios.h
+@@ -44,6 +44,8 @@ struct ContextMenuParams;
+ // Connects content::Shell, one per tab, to the user interface. Without
+ // SolenUI.framework every function but HasSolenUI() does nothing.
+ bool HasSolenUI();
++// The words of the interface for `english`, in the user's language.
++std::u16string SolenText(const std::string& english);
+ // Whether the system is dark, whatever style the interface itself has.
+ bool SolenIsDark();
+ #ifdef __OBJC__
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index ec1920ef4e..4e1eeb0ffd 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -342,6 +342,14 @@ bool HasSolenUI() {
+   return GetUi().ui != nil;
+ }
+ 
++std::u16string SolenText(const std::string& english) {
++  NSString* key = base::SysUTF8ToNSString(english);
++  NSBundle* words = [NSBundle bundleForClass:[(NSObject*)GetUi().ui class]];
++  return base::SysNSStringToUTF16([words localizedStringForKey:key
++                                                         value:key
++                                                         table:nil]);
++}
++
+ UIWindow* SolenWindow() {
+   return GetUi().window;
+ }
+diff --git a/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc b/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc
+index c2567e37ce..7d5cb9b952 100644
+--- a/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc
++++ b/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc
+@@ -2903,7 +2903,10 @@ bool WebFrameWidgetImpl::ScrollFocusedEditableElementIntoView() {
+                                             absolute_caret_bounds.offset);
+   gfx::SizeF editable_size(absolute_element_bounds.size);
+ 
+-  if (editable_size.IsEmpty()) {
++  // Solen: nor is there a place to go to without a caret, which editors take
++  // away for a moment while they get the focus. Its height of 0 would become the
++  // largest possible zoom.
++  if (editable_size.IsEmpty() || absolute_caret_bounds.IsEmpty()) {
+     return false;
+   }
+ 

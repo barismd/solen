@@ -1,0 +1,161 @@
+diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
+index a249579414..b165354245 100644
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -637,6 +637,55 @@ repack("pak") {
+   output = "$root_out_dir/content_shell.pak"
+ }
+ 
++if (is_ios) {
++  # Solen: the words of form controls and pages' messages. What is missing here
++  # is found in English in content_shell.pak.
++  solen_locales = [
++    "ar",
++    "de",
++    "es",
++    "fr",
++    "hi",
++    "id",
++    "it",
++    "ja",
++    "ko",
++    "nl",
++    "pl",
++    "pt",
++    "ru",
++    "tr",
++    "uk",
++    "vi",
++    "zh-CN",
++    "zh-TW",
++  ]
++  foreach(locale, solen_locales) {
++    repack("solen_locale_$locale") {
++      testonly = true
++      sources = [
++        "$root_gen_dir/third_party/blink/public/strings/blink_strings_$locale.pak",
++        "$root_gen_dir/ui/strings/ui_strings_$locale.pak",
++      ]
++      deps = [
++        "//third_party/blink/public/strings",
++        "//ui/strings",
++      ]
++      output = "$root_out_dir/solen_locales/$locale.pak"
++    }
++  }
++  bundle_data("solen_locales") {
++    testonly = true
++    sources = []
++    public_deps = []
++    foreach(locale, solen_locales) {
++      sources += [ "$root_out_dir/solen_locales/$locale.pak" ]
++      public_deps += [ ":solen_locale_$locale" ]
++    }
++    outputs = [ "{{bundle_resources_dir}}/locales/{{source_file_part}}" ]
++  }
++}
++
+ if (is_android) {
+   group("content_shell") {
+     testonly = true
+@@ -864,6 +912,9 @@ if (is_apple) {
+     sources = [ "$root_out_dir/content_shell.pak" ]
+ 
+     public_deps = [ ":pak" ]
++    if (is_ios) {
++      public_deps += [ ":solen_locales" ]
++    }
+ 
+     if (is_mac && icu_use_data_file) {
+       sources += [ "$root_out_dir/icudtl.dat" ]
+diff --git a/content/shell/app/paths_apple.h b/content/shell/app/paths_apple.h
+index cd88583f7f..d0f6b46500 100644
+--- a/content/shell/app/paths_apple.h
++++ b/content/shell/app/paths_apple.h
+@@ -25,6 +25,9 @@ void OverrideSourceRootPath();
+ // Gets the path to the content shell's pak file.
+ base::FilePath GetResourcesPakFilePath();
+ 
++// Solen: the words in the phone's language. Empty for English.
++base::FilePath GetLocalePakFilePath();
++
+ // Gets the path to content shell's Info.plist file.
+ base::FilePath GetInfoPlistPath();
+ 
+diff --git a/content/shell/app/paths_apple.mm b/content/shell/app/paths_apple.mm
+index 98c49f8163..5c6359e55d 100644
+--- a/content/shell/app/paths_apple.mm
++++ b/content/shell/app/paths_apple.mm
+@@ -94,6 +94,31 @@ base::FilePath GetResourcesPakFilePath() {
+   return base::FilePath([pak_path fileSystemRepresentation]);
+ }
+ 
++base::FilePath GetLocalePakFilePath() {
++  NSArray<NSString*>* paths =
++      [base::apple::FrameworkBundle() pathsForResourcesOfType:@"pak"
++                                                  inDirectory:@"locales"];
++  NSMutableDictionary<NSString*, NSString*>* languages =
++      [NSMutableDictionary dictionaryWithObject:@"" forKey:@"en"];
++  for (NSString* path in paths) {
++    languages[path.lastPathComponent.stringByDeletingPathExtension] = path;
++  }
++  // Without a match iOS returns the first one.
++  NSArray<NSString*>* names = [@[ @"en" ]
++      arrayByAddingObjectsFromArray:
++          [languages.allKeys filteredArrayUsingPredicate:
++                                 [NSPredicate predicateWithFormat:
++                                                  @"SELF != 'en'"]]];
++  NSString* best = [NSBundle preferredLocalizationsFromArray:names
++                                              forPreferences:
++                                                  NSLocale.preferredLanguages]
++                       .firstObject;
++  // An empty path is an exception for -fileSystemRepresentation.
++  NSString* path = languages[best];
++  return path.length ? base::FilePath(path.fileSystemRepresentation)
++                     : base::FilePath();
++}
++
+ base::FilePath GetInfoPlistPath() {
+   return GetContentsPath().Append("Info.plist");
+ }
+diff --git a/content/shell/app/shell_main_delegate.cc b/content/shell/app/shell_main_delegate.cc
+index 5d8b70445e..911b5c246e 100644
+--- a/content/shell/app/shell_main_delegate.cc
++++ b/content/shell/app/shell_main_delegate.cc
+@@ -42,6 +42,7 @@
+ #include "content/shell/utility/shell_content_utility_client.h"
+ #include "net/cookies/cookie_monster.h"
+ #include "ui/base/resource/resource_bundle.h"
++#include "ui/base/ui_base_switches.h"
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+ #include "content/web_test/browser/web_test_browser_main_runner.h"  // nogncheck
+@@ -321,15 +322,23 @@ void ShellMainDelegate::PreSandboxStartup() {
+   InitializeResourceBundle();
+ 
+ #if BUILDFLAG(IS_IOS)
+-  // Solen: dates and numbers of pages follow the phone's language.
++  // Solen: words, dates and numbers of pages follow the phone's language.
++  if (base::FilePath words = GetLocalePakFilePath(); !words.empty()) {
++    ui::ResourceBundle::GetSharedInstance().OverrideLocalePakForTest(words);
++    ui::ResourceBundle::GetSharedInstance().ReloadLocaleResources("en-US");
++  }
+   base::apple::ScopedCFTypeRef<CFArrayRef> languages(
+       CFLocaleCopyPreferredLanguages());
+   if (languages && CFArrayGetCount(languages.get())) {
+     UErrorCode status = U_ZERO_ERROR;
+-    icu::Locale locale = icu::Locale::forLanguageTag(
+-        base::SysCFStringRefToUTF8(static_cast<CFStringRef>(
+-            CFArrayGetValueAtIndex(languages.get(), 0))),
+-        status);
++    const std::string tag = base::SysCFStringRefToUTF8(
++        static_cast<CFStringRef>(CFArrayGetValueAtIndex(languages.get(), 0)));
++    // Blink writes the dates of form fields in this language.
++    base::CommandLine& command_line = *base::CommandLine::ForCurrentProcess();
++    if (!command_line.HasSwitch(switches::kLang)) {
++      command_line.AppendSwitchASCII(switches::kLang, tag);
++    }
++    icu::Locale locale = icu::Locale::forLanguageTag(tag, status);
+     if (U_SUCCESS(status)) {
+       icu::Locale::setDefault(locale, status);
+     }

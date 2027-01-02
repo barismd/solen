@@ -1,0 +1,485 @@
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios.mm b/content/browser/renderer_host/render_widget_host_view_ios.mm
+index 3364569187..b808968492 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios.mm
+@@ -990,7 +990,10 @@ void RenderWidgetHostViewIOS::UpdateFrameBounds() {
+ }
+ 
+ bool RenderWidgetHostViewIOS::UpdateViewBounds(const gfx::Rect& bounds) {
+-  if (is_scrolling_ || use_fixed_size_for_testing_ || view_bounds_ == bounds) {
++  // Solen: the bar of the browser leaves while the page is scrolled, and the
++  // page has to fill the new room at once, not after the scrolling.
++  if ((is_scrolling_ && view_bounds_.size() == bounds.size()) ||
++      use_fixed_size_for_testing_ || view_bounds_ == bounds) {
+     return false;
+   }
+   view_bounds_ = bounds;
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm b/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
+index 633fd29af9..cf4b93d60c 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm
+@@ -4,6 +4,8 @@
+ 
+ #include "content/browser/renderer_host/render_widget_host_view_ios_uiview.h"
+ 
++#include <algorithm>
++
+ #include "base/apple/foundation_util.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "components/input/native_web_keyboard_event.h"
+@@ -375,7 +377,15 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ }
+ 
+ - (CGFloat)keyboardHeight {
+-  return _keyboardHeight;
++  // Solen: below the page there may be a bar or another page, so only what
++  // the keyboard covers of this view counts.
++  UIWindow* window = self.window;
++  if (!window || _keyboardHeight <= 0) {
++    return _keyboardHeight;
++  }
++  CGRect own = [self convertRect:self.bounds toView:window];
++  CGFloat below = CGRectGetMaxY(window.bounds) - CGRectGetMaxY(own);
++  return std::clamp<CGFloat>(_keyboardHeight - below, 0.0, own.size.height);
+ }
+ 
+ - (void)keyboardWillChangeFrame:(NSNotification*)notification {
+@@ -673,8 +683,8 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+               byGranularity:(UITextGranularity)granularity {
+   if (granularity == UITextGranularityCharacter) {
+     return direction == UITextStorageDirectionForward
+-               ? std::vector<std::string>{"moveBackwardAndModifySelection"}
+-               : std::vector<std::string>{"moveForwardAndModifySelection"};
++               ? std::vector<std::string>{"moveForwardAndModifySelection"}
++               : std::vector<std::string>{"moveBackwardAndModifySelection"};
+   }
+   if (granularity == UITextGranularityWord) {
+     return direction == UITextStorageDirectionForward
+@@ -716,7 +726,33 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
+ }
+ 
+ - (BOOL)canPerformAction:(SEL)action withSender:(nullable id)sender {
+-  return YES;
++  // Solen: UIKit calls what is allowed here without asking again, so an action
++  // that is not there would end the browser, for example Cmd+V on a keyboard.
++  return [self respondsToSelector:action];
++}
++
++- (void)copy:(nullable id)sender {
++  [self handleEditCommands:{"copy"}];
++}
++
++- (void)cut:(nullable id)sender {
++  [self handleEditCommands:{"cut"}];
++}
++
++- (void)paste:(nullable id)sender {
++  [self handleEditCommands:{"paste"}];
++}
++
++- (void)pasteAndMatchStyle:(nullable id)sender {
++  [self handleEditCommands:{"pasteAndMatchStyle"}];
++}
++
++- (void)undo:(nullable id)sender {
++  [self handleEditCommands:{"undo"}];
++}
++
++- (void)redo:(nullable id)sender {
++  [self handleEditCommands:{"redo"}];
+ }
+ 
+ - (BOOL)shouldInsertCharacter:(const blink::WebKeyboardEvent&)webKeyboardEvent {
+diff --git a/content/browser/renderer_host/text_input_manager.cc b/content/browser/renderer_host/text_input_manager.cc
+index cb4741f1ce..1136b2662e 100644
+--- a/content/browser/renderer_host/text_input_manager.cc
++++ b/content/browser/renderer_host/text_input_manager.cc
+@@ -190,7 +190,9 @@ const TextInputManager::SelectionRegion* TextInputManager::GetSelectionRegion(
+   DCHECK(!view || IsRegistered(view));
+   if (!view)
+     view = active_view_;
+-  if (!view) {
++  // Solen: iOS asks for the selection also while a page is being closed, when
++  // its view is already gone from here.
++  if (!view || !IsRegistered(view)) {
+     return nullptr;
+   }
+   const ViewState& view_state = view_map_.at(view);
+@@ -226,7 +228,7 @@ TextInputManager::GetProximateCharacterBoundsInfo(
+ 
+ const TextInputManager::TextSelection* TextInputManager::GetTextSelection(
+     RenderWidgetHostViewBase* view) const {
+-  CHECK(!view || IsRegistered(view), base::NotFatalUntil::M153);
++  // Solen: iOS asks also while a page is being closed.
+   if (!view)
+     view = active_view_;
+   // A crash occurs when we end up here with an unregistered view.
+diff --git a/content/shell/browser/solen_services_ios.mm b/content/shell/browser/solen_services_ios.mm
+index dd1b1ccd17..e7f5f63ace 100644
+--- a/content/shell/browser/solen_services_ios.mm
++++ b/content/shell/browser/solen_services_ios.mm
+@@ -8,6 +8,7 @@
+ #import <UIKit/UIKit.h>
+ #import <UserNotifications/UserNotifications.h>
+ 
++#include <memory>
+ #include <optional>
+ #include <set>
+ #include <string>
+@@ -21,6 +22,7 @@
+ #include "base/memory/self_deleting.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/strings/sys_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/document_service.h"
+ #include "content/public/browser/media_capture_devices.h"
+@@ -29,12 +31,17 @@
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/shell/browser/solen_tabs_ios.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "mojo/public/cpp/system/data_pipe.h"
++#include "mojo/public/cpp/system/data_pipe_drainer.h"
+ #include "skia/ext/skia_utils_ios.h"
+ #include "solen/extensions/solen_capture.h"
+ #include "third_party/blink/public/common/mediastream/media_stream_request.h"
+ #include "third_party/blink/public/common/notifications/notification_resources.h"
+ #include "third_party/blink/public/common/notifications/platform_notification_data.h"
+ #include "third_party/blink/public/common/permissions/permission_utils.h"
++#include "third_party/blink/public/mojom/blob/blob.mojom.h"
++#include "third_party/blink/public/mojom/blob/serialized_blob.mojom.h"
+ #include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
+ #include "third_party/blink/public/mojom/notifications/notification.mojom.h"
+ #include "third_party/skia/include/core/SkBitmap.h"
+@@ -301,6 +308,90 @@ class Notifications : public PlatformNotificationService {
+       [NSMutableSet set];
+ };
+ 
++// Writes the files that a page shares into a new folder, because other apps take
++// files and no bytes. Blink allows ten of them with 50 MB together.
++class SharedFiles final : public mojo::DataPipeDrainer::Client {
++ public:
++  // With null if one could not be read. Must not delete the caller at once.
++  using Callback = base::OnceCallback<void(NSArray<NSURL*>*)>;
++
++  SharedFiles(std::vector<blink::mojom::SharedFilePtr> files, Callback done)
++      : files_(std::move(files)), done_(std::move(done)) {
++    folder_ = [[NSURL fileURLWithPath:NSTemporaryDirectory()]
++        URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
++    [NSFileManager.defaultManager createDirectoryAtURL:folder_
++                           withIntermediateDirectories:YES
++                                            attributes:nil
++                                                 error:nil];
++    ReadNextSoon();
++  }
++  ~SharedFiles() override {
++    [NSFileManager.defaultManager removeItemAtURL:folder_ error:nil];
++  }
++
++ private:
++  // Not at once: the owner does not have this yet, or the drainer still runs.
++  void ReadNextSoon() {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE,
++        base::BindOnce(&SharedFiles::ReadNext, weak_factory_.GetWeakPtr()));
++  }
++
++  void ReadNext() {
++    mojo::ScopedDataPipeProducerHandle producer;
++    mojo::ScopedDataPipeConsumerHandle consumer;
++    if (mojo::CreateDataPipe(nullptr, producer, consumer) != MOJO_RESULT_OK) {
++      std::move(done_).Run(nil);
++      return;
++    }
++    data_ = [NSMutableData data];
++    blob_.reset();
++    blob_.Bind(std::move(files_[urls_.count]->blob->blob));
++    blob_->ReadAll(std::move(producer), mojo::NullRemote());
++    drainer_ =
++        std::make_unique<mojo::DataPipeDrainer>(this, std::move(consumer));
++  }
++
++  // mojo::DataPipeDrainer::Client:
++  void OnDataAvailable(base::span<const uint8_t> data) override {
++    [data_ appendBytes:data.data() length:data.size()];
++  }
++  void OnDataComplete() override {
++    const auto& file = *files_[urls_.count];
++    // Two may have the same name.
++    NSURL* folder = [folder_
++        URLByAppendingPathComponent:@(urls_.count).stringValue];
++    NSURL* url = [folder URLByAppendingPathComponent:
++                             base::SysUTF8ToNSString(
++                                 file.name.path().AsUTF8Unsafe())];
++    if (data_.length != file.blob->size ||
++        ![NSFileManager.defaultManager createDirectoryAtURL:folder
++                                withIntermediateDirectories:YES
++                                                 attributes:nil
++                                                      error:nil] ||
++        ![data_ writeToURL:url atomically:NO]) {
++      std::move(done_).Run(nil);
++      return;
++    }
++    [urls_ addObject:url];
++    if (urls_.count == files_.size()) {
++      data_ = nil;
++      std::move(done_).Run(urls_);
++      return;
++    }
++    ReadNextSoon();
++  }
++
++  std::vector<blink::mojom::SharedFilePtr> files_;
++  Callback done_;
++  NSURL* __strong folder_;
++  NSMutableArray<NSURL*>* __strong urls_ = [NSMutableArray array];
++  NSMutableData* __strong data_;
++  mojo::Remote<blink::mojom::Blob> blob_;
++  std::unique_ptr<mojo::DataPipeDrainer> drainer_;
++  base::WeakPtrFactory<SharedFiles> weak_factory_{this};
++};
++
+ class ShareSheet : public DocumentService<blink::mojom::ShareService> {
+  public:
+   ShareSheet(RenderFrameHost& frame,
+@@ -310,8 +401,11 @@ class ShareSheet : public DocumentService<blink::mojom::ShareService> {
+ 
+   void Show(NSArray* items, ShareCallback callback) {
+     __block ShareCallback done = std::move(callback);
++    // The files have to stay until the other app has taken them.
++    std::shared_ptr<SharedFiles> files = std::move(files_);
+     SolenShare(WebContents::FromRenderFrameHost(&render_frame_host()), items,
+                ^(BOOL shared) {
++                 (void)files;
+                  if (done) {
+                    std::move(done).Run(
+                        shared ? blink::mojom::ShareError::OK
+@@ -336,8 +430,14 @@ class ShareSheet : public DocumentService<blink::mojom::ShareService> {
+       [items addObject:[NSURL URLWithString:base::SysUTF8ToNSString(
+                                                 url.spec())]];
+     }
++    if (!files.empty() && !files_) {
++      files_ = std::make_unique<SharedFiles>(
++          std::move(files),
++          base::BindOnce(&ShareSheet::ShowFiles, base::Unretained(this), items,
++                         std::move(callback)));
++      return;
++    }
+     if (!files.empty() || !items.count) {
+-      // Sharing files is not built yet.
+       std::move(callback).Run(blink::mojom::ShareError::PERMISSION_DENIED);
+       return;
+     }
+@@ -346,6 +446,26 @@ class ShareSheet : public DocumentService<blink::mojom::ShareService> {
+ 
+  private:
+   ~ShareSheet() override = default;
++
++  void ShowFiles(NSMutableArray* items,
++                 ShareCallback callback,
++                 NSArray<NSURL*>* files) {
++    if (!files) {
++      // Later, because this runs inside of `files_`.
++      base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
++          FROM_HERE, std::move(files_));
++      std::move(callback).Run(blink::mojom::ShareError::INTERNAL_ERROR);
++      return;
++    }
++    [items addObjectsFromArray:files];
++    // Not from inside of `files_`, which the sheet takes over.
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&ShareSheet::Show, weak_factory_.GetWeakPtr(),
++                                  items, std::move(callback)));
++  }
++
++  std::unique_ptr<SharedFiles> files_;
++  base::WeakPtrFactory<ShareSheet> weak_factory_{this};
+ };
+ 
+ // Recording needs another kind of audio session, which can lower the sound
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index ad62bc7025..44b8674a53 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -6,6 +6,7 @@
+ 
+ #import <UserNotifications/UserNotifications.h>
+ 
++#include <algorithm>
+ #include <map>
+ #include <memory>
+ #include <optional>
+@@ -61,6 +62,7 @@
+ #include "content/shell/browser/solen_services_ios.h"
+ #import "content/shell/browser/solen_ui_api.h"
+ #include "extensions/buildflags/buildflags.h"
++#include "mojo/public/cpp/bindings/callback_helpers.h"
+ #include "net/base/auth.h"
+ #include "net/base/net_errors.h"
+ #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
+@@ -124,6 +126,8 @@ void FreeCaches() {
+   base::SetMemoryPressureLevel(base::MEMORY_PRESSURE_LEVEL_NONE);
+ }
+ 
++// Large enough for the tiles of the start page.
++constexpr int kIconSize = 120;
+ constexpr NSInteger kNoTabId = -1;
+ 
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+@@ -194,15 +198,31 @@ class TabObserver : public WebContentsObserver {
+       RenderFrameHost* frame,
+       const std::vector<blink::mojom::FaviconURLPtr>& candidates,
+       blink::mojom::FaviconUpdateReason reason) override {
+-    // Touch icons are the sharpest; any other icon is better than none.
++    // The one nearest to the size of an app's icon. Touch icons are that large
++    // without saying it, other icons without a size are small.
+     const blink::mojom::FaviconURL* best = nullptr;
++    int best_distance = 0;
+     for (const auto& icon : candidates) {
+-      if (icon->icon_url.is_valid() &&
+-          (!best || (icon->icon_type !=
+-                         blink::mojom::FaviconIconType::kFavicon &&
+-                     best->icon_type ==
+-                         blink::mojom::FaviconIconType::kFavicon))) {
++      if (!icon->icon_url.is_valid()) {
++        continue;
++      }
++      const bool touch =
++          icon->icon_type != blink::mojom::FaviconIconType::kFavicon;
++      int size = touch ? 180 : 32;
++      if (!icon->icon_sizes.empty()) {
++        size = 0;
++        for (const gfx::Size& one : icon->icon_sizes) {
++          // "any" arrives as an empty size: a drawing without pixels.
++          size = std::max(size, one.IsEmpty() ? kIconSize : one.width());
++        }
++      }
++      // Too small is worse than too large.
++      const int distance = (size >= kIconSize ? size - kIconSize
++                                              : (kIconSize - size) * 4) +
++                           (touch ? 0 : 1);
++      if (!best || distance < best_distance) {
+         best = icon.get();
++        best_distance = distance;
+       }
+     }
+     if (!best) {
+@@ -210,14 +230,17 @@ class TabObserver : public WebContentsObserver {
+     }
+     __weak SolenTabImpl* tab = tab_;
+     web_contents()->DownloadImage(
+-        best->icon_url, /*is_favicon=*/true, gfx::Size(64, 64),
++        best->icon_url, /*is_favicon=*/true, gfx::Size(kIconSize, kIconSize),
+         /*max_bitmap_size=*/256, /*bypass_cache=*/false,
+         base::BindOnce(
+             [](SolenTabImpl* __weak target, int, int, const GURL&,
+                const std::vector<SkBitmap>& bitmaps,
+                const std::vector<gfx::Size>&) {
+-              if (target && !bitmaps.empty()) {
+-                target.icon = ToImage(bitmaps.front(), 2);
++              // A .ico file has several.
++              auto largest = std::ranges::max_element(
++                  bitmaps, {}, [](const SkBitmap& one) { return one.width(); });
++              if (target && largest != bitmaps.end()) {
++                target.icon = ToImage(*largest, 2);
+                 [target changed];
+               }
+             },
+@@ -1133,10 +1156,14 @@ class SolenDebugger : public DevToolsAgentHostClient {
+   }
+   frame->ExecuteJavaScriptInIsolatedWorld(
+       base::SysNSStringToUTF16(script),
+-      base::BindOnce(^(base::Value value) {
+-        const std::optional<std::string> text = base::WriteJson(value);
+-        completion((text ? base::SysUTF8ToNSString(*text) : nil) ?: @"null");
+-      }),
++      // Null if the page goes away before the script has an answer.
++      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++          base::BindOnce(^(base::Value value) {
++            const std::optional<std::string> text = base::WriteJson(value);
++            completion((text ? base::SysUTF8ToNSString(*text) : nil)
++                           ?: @"null");
++          }),
++          base::Value()),
+       content::ISOLATED_WORLD_ID_CONTENT_END + 7);
+ }
+ 
+diff --git a/extensions/browser/api/content_settings/content_settings_helpers.cc b/extensions/browser/api/content_settings/content_settings_helpers.cc
+index ea484a282d..531aaaa843 100644
+--- a/extensions/browser/api/content_settings/content_settings_helpers.cc
++++ b/extensions/browser/api/content_settings/content_settings_helpers.cc
+@@ -102,9 +102,9 @@ ContentSettingsType StringToContentSettingsType(
+ }
+ 
+ std::string ContentSettingsTypeToString(ContentSettingsType type) {
+-  return content_settings::WebsiteSettingsRegistry::GetInstance()
+-      ->Get(type)
+-      ->name();
++  const content_settings::WebsiteSettingsInfo* info =
++      content_settings::WebsiteSettingsRegistry::GetInstance()->Get(type);
++  return info ? info->name() : std::string();
+ }
+ 
+ }  // namespace content_settings_helpers
+diff --git a/gin/v8_initializer.cc b/gin/v8_initializer.cc
+index 986a28906e..4181c8af0c 100644
+--- a/gin/v8_initializer.cc
++++ b/gin/v8_initializer.cc
+@@ -788,4 +788,10 @@ extern "C" __attribute__((visibility("default"), used)) void SolenSetCodeSigner(
+   gin::g_code_signer = signer;
+   v8::SetSignCodeCallback(signer);
+ }
++
++// Solen: the same for code that is kept between two starts.
++extern "C" __attribute__((visibility("default"), used)) void SolenSetCodeLibrary(
++    const v8::CodeLibraryFunctions* functions) {
++  v8::SetCodeLibraryFunctions(functions);
++}
+ #endif
+diff --git a/solen/extensions/api/BUILD.gn b/solen/extensions/api/BUILD.gn
+index c2210fec89..a9a4cdfaef 100644
+--- a/solen/extensions/api/BUILD.gn
++++ b/solen/extensions/api/BUILD.gn
+@@ -49,6 +49,10 @@ action("generate_schemas") {
+     "//chrome/common/extensions/api/web_authentication_proxy.webidl",
+     "//chrome/common/extensions/api/web_navigation.json",
+     "//chrome/common/extensions/api/windows.json",
++    "//extensions/common/api/system_cpu.webidl",
++    "//extensions/common/api/system_display.webidl",
++    "//extensions/common/api/system_memory.webidl",
++    "//extensions/common/api/system_storage.webidl",
+     "//extensions/common/api/webstore_private.json",
+   ]
+   inputs = compiler_sources
+diff --git a/solen/extensions/solen_bridge.cc b/solen/extensions/solen_bridge.cc
+index b861337435..5dcd739a3f 100644
+--- a/solen/extensions/solen_bridge.cc
++++ b/solen/extensions/solen_bridge.cc
+@@ -286,8 +286,10 @@ SolenBrowserAPIProvider::~SolenBrowserAPIProvider() = default;
+ void SolenBrowserAPIProvider::RegisterExtensionFunctions(
+     ExtensionFunctionRegistry* registry) {
+   for (const char* name : solen::GetSchemaFunctions()) {
+-    // The core of the extension system implements some itself.
+-    if (!registry->GetFactoriesForTesting().contains(name)) {
++    // The core of the extension system implements some itself. What it has for
++    // displays needs a part that exists only for desktop systems.
++    if (!registry->GetFactoriesForTesting().contains(name) ||
++        std::string_view(name).starts_with("system.display.")) {
+       registry->Register(ExtensionFunctionRegistry::FactoryEntry(
+           &NewExtensionFunction<SolenBridgeFunction>, name,
+           functions::UNKNOWN));
+diff --git a/third_party/blink/renderer/core/frame/local_frame_mojo_handler.cc b/third_party/blink/renderer/core/frame/local_frame_mojo_handler.cc
+index ae25786974..9579c88b19 100644
+--- a/third_party/blink/renderer/core/frame/local_frame_mojo_handler.cc
++++ b/third_party/blink/renderer/core/frame/local_frame_mojo_handler.cc
+@@ -1049,7 +1049,8 @@ void LocalFrameMojoHandler::JavaScriptExecuteRequestInIsolatedWorld(
+       wants_result
+           ? mojom::blink::WantResultOption::kWantResultDateAndRegExpAllowed
+           : mojom::blink::WantResultOption::kNoResult,
+-      mojom::blink::PromiseResultOption::kDoNotWait,
++      // Solen: a script can answer later, when something happens on the page.
++      mojom::blink::PromiseResultOption::kAwait,
+       /*script_injector_id=*/String());
+ }
+ 

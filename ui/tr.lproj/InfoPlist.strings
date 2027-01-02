@@ -1,0 +1,8 @@
+"NSBluetoothAlwaysUsageDescription" = "Yakındaki başka bir cihaz, geçiş anahtarıyla giriş yapmanı sağlar. İzin verdiğin siteler Bluetooth aygıtlarına bağlanabilir.";
+"NSCameraUsageDescription" = "İzin verdiğin siteler kamerayı kullanabilir.";
+"NSFaceIDUsageDescription" = "Kayıtlı bilgilerini korur.";
+"NSLocalNetworkUsageDescription" = "İzin verdiğin siteler ağındaki aygıtlara ulaşabilir.";
+"NSLocationWhenInUseUsageDescription" = "İzin verdiğin siteler konumunu görebilir.";
+"NSMicrophoneUsageDescription" = "İzin verdiğin siteler mikrofonu kullanabilir.";
+"NSPhotoLibraryAddUsageDescription" = "Sitelerden kaydettiğin resimler fotoğraflarına eklenir.";
+"NSPhotoLibraryUsageDescription" = "Fotoğraflarını sitelere yükleyebilirsin.";

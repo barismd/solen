@@ -1,0 +1,14 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index f4445b4..972b463 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -5990,7 +5990,8 @@ v8_header_set("v8_internal_headers") {
+   # BrowserEngineKit only exists on iOS itself, not on tvOS and other
+   # iOS-derived platforms, so we need to check `target_platform` here.
+   if (is_ios && target_platform == "iphoneos") {
+-    frameworks += [ "BrowserEngineKit.framework" ]
++    # Solen: this framework is absent on iOS 16.
++    weak_frameworks = [ "BrowserEngineKit.framework" ]
+   }
+ 
+   public_deps = [

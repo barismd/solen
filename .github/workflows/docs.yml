@@ -1,0 +1,16 @@
+name: Documents
+# Fails if a patch is not described in docs/CHANGES.md or the list of changed files is old.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 tools/docs.py --check

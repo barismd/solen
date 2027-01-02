@@ -1,0 +1,43 @@
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -344,7 +344,23 @@
+     case blink::PermissionType::AUDIO_CAPTURE:
+       return @"microphone";
+     case blink::PermissionType::VIDEO_CAPTURE:
++    case blink::PermissionType::CAMERA_PAN_TILT_ZOOM:
+       return @"camera";
++    case blink::PermissionType::MIDI:
++    case blink::PermissionType::MIDI_SYSEX:
++      return @"midi";
++    case blink::PermissionType::IDLE_DETECTION:
++      return @"idle-detection";
++    case blink::PermissionType::WINDOW_MANAGEMENT:
++      return @"window-management";
++    case blink::PermissionType::LOCAL_FONTS:
++      return @"local-fonts";
++    case blink::PermissionType::STORAGE_ACCESS_GRANT:
++      return @"storage-access";
++    case blink::PermissionType::LOCAL_NETWORK_ACCESS:
++    case blink::PermissionType::LOCAL_NETWORK:
++    case blink::PermissionType::LOOPBACK_NETWORK:
++      return @"local-network";
+     default:
+       return nil;
+   }
+diff --git a/content/shell/browser/shell_permission_manager.cc b/content/shell/browser/shell_permission_manager.cc
+--- a/content/shell/browser/shell_permission_manager.cc
++++ b/content/shell/browser/shell_permission_manager.cc
+@@ -39,7 +39,11 @@
+       permission == PermissionType::NFC) {
+     return false;
+   }
+-  if (permission == PermissionType::CLIPBOARD_SANITIZED_WRITE) {
++  // Chrome does not ask for these either.
++  if (permission == PermissionType::CLIPBOARD_SANITIZED_WRITE ||
++      permission == PermissionType::PERSISTENT_STORAGE ||
++      permission == PermissionType::POINTER_LOCK ||
++      permission == PermissionType::KEYBOARD_LOCK) {
+     return true;
+   }
+ #endif

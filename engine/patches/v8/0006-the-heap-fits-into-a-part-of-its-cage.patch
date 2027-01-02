@@ -1,0 +1,158 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index b6964a4b..f4445b41 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -1415,10 +1415,14 @@ config("features") {
+   }
+ 
+   if (v8_enable_pointer_compression) {
+-    defines += [
+-      "V8_CONTIGUOUS_COMPRESSED_RO_SPACE",
+-      "V8_CONTIGUOUS_COMPRESSED_RO_SPACE_SIZE_MB=${v8_contiguous_compressed_ro_space_size_mb}",
+-    ]
++    # Solen: without static roots nothing has to be at the base of the cage,
++    # which may belong to someone else, see include/v8-reserved-cage.h.
++    if (v8_enable_static_roots || v8_enable_static_roots_generation) {
++      defines += [
++        "V8_CONTIGUOUS_COMPRESSED_RO_SPACE",
++        "V8_CONTIGUOUS_COMPRESSED_RO_SPACE_SIZE_MB=${v8_contiguous_compressed_ro_space_size_mb}",
++      ]
++    }
+     if (!v8_enable_pointer_compression_shared_cage) {
+       defines += [ "V8_COMPRESS_POINTERS_IN_MULTIPLE_CAGES" ]
+     }
+@@ -4102,6 +4106,7 @@ v8_header_set("v8_headers") {
+     "include/v8-regexp.h",
+     "include/v8-sandbox.h",
+     "include/v8-script.h",
++    "include/v8-reserved-cage.h",
+     "include/v8-signed-code.h",
+     "include/v8-snapshot.h",
+     "include/v8-statistics.h",
+diff --git a/include/v8-reserved-cage.h b/include/v8-reserved-cage.h
+new file mode 100644
+index 00000000..07b5780b
+--- /dev/null
++++ b/include/v8-reserved-cage.h
+@@ -0,0 +1,28 @@
++// Copyright 2027 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef INCLUDE_V8_RESERVED_CAGE_H_
++#define INCLUDE_V8_RESERVED_CAGE_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "v8config.h"  // NOLINT(build/include_directory)
++
++namespace v8 {
++
++/**
++ * Solen: address space for the heap that the embedder set aside, inaccessible,
++ * before anything else could take it. It lies in one cage, 4 GiB that begin at
++ * a multiple of 4 GiB, but does not have to fill it: the heap only needs the
++ * upper halves of its addresses to be the same. Whatever else is in the cage is
++ * left alone. V8 becomes the owner. Call it before V8::Initialize().
++ *
++ * In a header of its own: nearly all of Chromium includes the others.
++ */
++V8_EXPORT void SetReservedCage(uintptr_t begin, size_t size);
++
++}  // namespace v8
++
++#endif  // INCLUDE_V8_RESERVED_CAGE_H_
+diff --git a/src/init/isolate-group.cc b/src/init/isolate-group.cc
+index ac5ada72..029d642e 100644
+--- a/src/init/isolate-group.cc
++++ b/src/init/isolate-group.cc
+@@ -5,7 +5,9 @@
+ #include "src/init/isolate-group.h"
+ 
+ #include <memory>
++#include <utility>
+ 
++#include "include/v8-reserved-cage.h"
+ #include "src/base/bounded-page-allocator.h"
+ #include "src/base/once.h"
+ #include "src/base/platform/memory.h"
+@@ -26,6 +28,10 @@
+ namespace v8 {
+ namespace internal {
+ 
++namespace {
++base::AddressRegion g_reserved_cage;
++}  // namespace
++
+ #ifdef V8_COMPRESS_POINTERS_IN_MULTIPLE_CAGES
+ thread_local IsolateGroup* IsolateGroup::current_ = nullptr;
+ 
+@@ -224,6 +230,9 @@ void IsolateGroup::Initialize(bool process_wide) {
+   DCHECK(!reservation_.IsReserved());
+   process_wide_ = process_wide;
+   PtrComprCageReservationParams params;
++#if !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
++  params.owned_part = std::exchange(g_reserved_cage, {});
++#endif  // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+   if (!reservation_.InitReservation(params)) {
+     V8::FatalProcessOutOfMemory(
+         nullptr,
+@@ -478,4 +487,9 @@ IsolateGroup::optimizing_compile_task_executor() {
+ }
+ 
+ }  // namespace internal
++
++void SetReservedCage(uintptr_t begin, size_t size) {
++  internal::g_reserved_cage = base::AddressRegion(begin, size);
++}
++
+ }  // namespace v8
+diff --git a/src/utils/allocation.cc b/src/utils/allocation.cc
+index 4b6deaa3..cd8445c9 100644
+--- a/src/utils/allocation.cc
++++ b/src/utils/allocation.cc
+@@ -335,7 +335,13 @@ bool VirtualMemoryCage::InitReservation(
+   CHECK(params.base_alignment == ReservationParams::kAnyBaseAlignment ||
+         IsAligned(params.base_alignment, allocate_page_size));
+ 
+-  if (!existing_reservation.is_empty()) {
++  if (!params.owned_part.is_empty()) {
++    const base::AddressRegion& part = params.owned_part;
++    base_ = RoundDown(part.begin(), params.base_alignment);
++    CHECK_LE(part.end() - base_, params.reservation_size);
++    reservation_ =
++        VirtualMemory(params.page_allocator, part.begin(), part.size());
++  } else if (!existing_reservation.is_empty()) {
+     CHECK_EQ(existing_reservation.size(), params.reservation_size);
+     CHECK(params.base_alignment == ReservationParams::kAnyBaseAlignment ||
+           IsAligned(existing_reservation.begin(), params.base_alignment));
+@@ -362,9 +368,10 @@ bool VirtualMemoryCage::InitReservation(
+   CHECK_NE(base_, kNullAddress);
+   CHECK(IsAligned(base_, params.base_alignment));
+ 
+-  const Address allocatable_base = RoundUp(base_, params.page_size);
+-  const size_t allocatable_size = RoundDown(
+-      params.reservation_size - (allocatable_base - base_), params.page_size);
++  const Address allocatable_base =
++      RoundUp(reservation_.address(), params.page_size);
++  const size_t allocatable_size =
++      RoundDown(reservation_.end() - allocatable_base, params.page_size);
+   size_ = allocatable_base + allocatable_size - base_;
+ 
+   page_allocator_ = std::make_unique<base::BoundedPageAllocator>(
+diff --git a/src/utils/allocation.h b/src/utils/allocation.h
+index 634b7e84..ba6ad207 100644
+--- a/src/utils/allocation.h
++++ b/src/utils/allocation.h
+@@ -395,6 +395,10 @@ class V8_EXPORT_PRIVATE VirtualMemoryCage {
+     PageAllocator::Permission permissions;
+     base::PageInitializationMode page_initialization_mode;
+     base::PageFreeingMode page_freeing_mode;
++    // Solen: memory that is already reserved and becomes the cage's, instead
++    // of a new reservation. It may be only a part of the cage, whose base is
++    // the multiple of base_alignment below it.
++    base::AddressRegion owned_part;
+ 
+     static constexpr size_t kAnyBaseAlignment = 1;
+   };

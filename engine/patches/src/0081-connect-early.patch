@@ -1,0 +1,97 @@
+diff --git a/content/shell/browser/shell_content_browser_client.cc b/content/shell/browser/shell_content_browser_client.cc
+index ad6708ec6f..e8d4f5a055 100644
+--- a/content/shell/browser/shell_content_browser_client.cc
++++ b/content/shell/browser/shell_content_browser_client.cc
+@@ -1370,6 +1370,13 @@ void ShellContentBrowserClient::WillCreateURLLoaderFactory(
+   }
+ }
+ 
++bool ShellContentBrowserClient::ShouldPreconnectNavigation(
++    RenderFrameHost* render_frame_host) {
++  // Solen: as in Chrome, unless an extension may block the connection.
++  return !WillInterceptWebSocket(render_frame_host,
++                                 render_frame_host->GetBrowserContext());
++}
++
+ bool ShellContentBrowserClient::WillInterceptWebSocket(
+     RenderFrameHost* frame,
+     BrowserContext* browser_context) {
+diff --git a/content/shell/browser/shell_content_browser_client.h b/content/shell/browser/shell_content_browser_client.h
+index eeb4c96549..b892cea428 100644
+--- a/content/shell/browser/shell_content_browser_client.h
++++ b/content/shell/browser/shell_content_browser_client.h
+@@ -268,6 +268,7 @@ class ShellContentBrowserClient : public ContentBrowserClient {
+       network::mojom::URLLoaderFactoryOverridePtr* factory_override,
+       scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
+       bool is_for_network_service) override;
++  bool ShouldPreconnectNavigation(RenderFrameHost* render_frame_host) override;
+   bool WillInterceptWebSocket(RenderFrameHost* frame,
+                               BrowserContext* browser_context) override;
+   void CreateWebSocket(
+diff --git a/content/shell/browser/solen_tabs_ios.mm b/content/shell/browser/solen_tabs_ios.mm
+index d8c105fd75..5d0e804826 100644
+--- a/content/shell/browser/solen_tabs_ios.mm
++++ b/content/shell/browser/solen_tabs_ios.mm
+@@ -83,17 +83,21 @@
+ #include "net/base/isolation_info.h"
+ #include "net/base/load_flags.h"
+ #include "net/base/net_errors.h"
++#include "net/base/network_anonymization_key.h"
+ #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
++#include "net/base/schemeful_site.h"
+ #include "net/cert/cert_status_flags.h"
+ #include "net/cert/x509_certificate.h"
+ #include "net/ssl/ssl_info.h"
+ #include "net/traffic_annotation/network_traffic_annotation.h"
+ #include "services/device/public/cpp/geolocation/geolocation_system_permission_manager.h"
+ #include "services/device/public/mojom/screen_orientation_lock_types.mojom.h"
++#include "services/network/public/cpp/constants.h"
+ #include "services/network/public/cpp/resource_request.h"
+ #include "services/network/public/cpp/shared_url_loader_factory.h"
+ #include "services/network/public/cpp/simple_url_loader.h"
+ #include "services/network/public/mojom/fetch_api.mojom.h"
++#include "services/network/public/mojom/network_context.mojom.h"
+ #include "services/network/public/mojom/url_response_head.mojom.h"
+ #include "services/service_manager/public/cpp/interface_provider.h"
+ #include "third_party/blink/public/common/notifications/platform_notification_data.h"
+@@ -1930,6 +1934,26 @@ void LoadPicture(RenderFrameHost* frame,
+   return base::SysUTF8ToNSString(version_info::GetVersionNumber());
+ }
+ 
++- (void)connectTo:(NSString*)address {
++  const GURL url =
++      GURL(base::SysNSStringToUTF8(address)).DeprecatedGetOriginAsURL();
++  if (!url.SchemeIsHTTPOrHTTPS()) {
++    return;
++  }
++  // The same as for a navigation, see NavigationRequest.
++  content::ShellContentBrowserClient::Get()
++      ->browser_context()
++      ->GetDefaultStoragePartition()
++      ->GetNetworkContext()
++      ->PreconnectSockets(
++          1, url, network::mojom::CredentialsMode::kInclude,
++          net::NetworkAnonymizationKey::CreateSameSite(
++              net::SchemefulSite(url)),
++          network::GetNoOpNetworkRestrictionsId(),
++          net::MutableNetworkTrafficAnnotationTag(MISSING_TRAFFIC_ANNOTATION),
++          /*keepalive_config=*/std::nullopt, mojo::NullRemote());
++}
++
+ - (id<SolenTab>)openTab:(NSString*)address private:(BOOL)isPrivate {
+   content::Ui& ui = content::GetUi();
+   content::BrowserContext* context =
+diff --git a/content/shell/browser/solen_ui_api.h b/content/shell/browser/solen_ui_api.h
+index 89cb8ac0b4..7a7c5c88ba 100644
+--- a/content/shell/browser/solen_ui_api.h
++++ b/content/shell/browser/solen_ui_api.h
+@@ -136,6 +136,9 @@ typedef NS_ENUM(NSInteger, SolenPermission) {
+ // Cookies, storage and cache of the normal tabs.
+ - (void)clearBrowsingData:(void (^)(void))completion;
+ @optional
++// A normal tab is likely to go to this address next: its server is connected
++// already, nothing is asked of it.
++- (void)connectTo:(NSString*)address;
+ // A tab that goes on where another one ended. `address`: what that one showed
+ // last. Nil if `past` cannot be read.
+ - (nullable id<SolenTab>)openTabWithPast:(NSData*)past
